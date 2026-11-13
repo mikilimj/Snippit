@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import type { ClipRow, Folder } from "./api";
 import type { LibraryView } from "./libraryView";
 
@@ -65,6 +65,38 @@ export default function ClipContextMenu({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [onClose]);
 
+  // The enabled items, in DOM order — the arrow keys walk this list.
+  function items(): HTMLButtonElement[] {
+    const el = menuRef.current;
+    if (!el) return [];
+    return Array.from(el.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'));
+  }
+
+  // A menu opened from the keyboard (Shift+F10 / the menu key) must land focus
+  // inside itself, mirroring what a pointer right-click does implicitly.
+  useEffect(() => {
+    items()[0]?.focus();
+  }, []);
+
+  // Arrow keys and Home/End walk the items; Tab leaves the menu, and a popup
+  // that focus has escaped from should not stay on screen.
+  function onMenuKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    const list = items();
+    if (list.length === 0) return;
+    const at = list.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const next = at < 0 ? 0 : (at + delta + list.length) % list.length;
+      list[next].focus();
+    } else if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      list[e.key === "Home" ? 0 : list.length - 1].focus();
+    } else if (e.key === "Tab") {
+      onClose();
+    }
+  }
+
   function run(action: () => void) {
     action();
     onClose();
@@ -79,6 +111,7 @@ export default function ClipContextMenu({
         role="menu"
         aria-label={`Actions for ${entry.displayName}`}
         onMouseDown={e => e.stopPropagation()}
+        onKeyDown={onMenuKeyDown}
       >
         <div className="ctx-title" title={entry.displayName}>{entry.displayName}</div>
 

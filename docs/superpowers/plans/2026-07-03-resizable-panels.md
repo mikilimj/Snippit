@@ -250,6 +250,8 @@ git commit -m "feat: add useResizable drag hook"
 > shell redesign (`docs/design/shell-redesign-brief.md`, phase 3). `useResizable` and
 > the pure resize math from Tasks 1–2 are still in use — for the video player height
 > (`snippit:videoMaxHeightVh` in `src/App.tsx`) — so only this task's wiring is gone.
+> Its steps below are kept as history and are deliberately left unticked, because none
+> of this wiring is in the tree.
 
 **Files:**
 - Modify: `src/App.css:11-20` (`.library-panel` block)
@@ -258,7 +260,7 @@ git commit -m "feat: add useResizable drag hook"
 **Interfaces:**
 - Consumes: `useResizable` from `./useResizable` (Task 2).
 
-- [x] **Step 1: Drop the fixed width from `.library-panel` and add the handle style**
+- [ ] **Step 1: Drop the fixed width from `.library-panel` and add the handle style**
 
 In `src/App.css`, the current block (lines 11-20) is:
 
@@ -304,7 +306,7 @@ JS now drives the actual width):
 }
 ```
 
-- [x] **Step 2: Import the hook in `App.tsx`**
+- [ ] **Step 2: Import the hook in `App.tsx`**
 
 In `src/App.tsx`, after the existing local import on line 12:
 
@@ -319,7 +321,7 @@ import { Timeline } from "./Timeline";
 import { useResizable } from "./useResizable";
 ```
 
-- [x] **Step 3: Call the hook**
+- [ ] **Step 3: Call the hook**
 
 In `src/App.tsx`, after line 51:
 
@@ -340,7 +342,7 @@ add:
   });
 ```
 
-- [x] **Step 4: Bind the width and add the handle**
+- [ ] **Step 4: Bind the width and add the handle**
 
 In `src/App.tsx` line 652, change:
 
@@ -373,12 +375,12 @@ sidebar and the editor panel:
       <main className="editor-panel">
 ```
 
-- [x] **Step 5: Type-check**
+- [ ] **Step 5: Type-check**
 
 Run: `npm run build`
 Expected: succeeds with no TypeScript errors.
 
-- [x] **Step 6: Manual verification**
+- [ ] **Step 6: Manual verification**
 
 Run: `npm run tauri dev`
 - Confirm the sidebar renders at 224px as before.
@@ -389,7 +391,7 @@ Run: `npm run tauri dev`
 - Reload the app (or restart `tauri dev`) — the sidebar should reopen at the last
   dragged width (confirms the `localStorage` round-trip).
 
-- [x] **Step 7: Commit**
+- [ ] **Step 7: Commit**
 
 ```bash
 git add src/App.css src/App.tsx

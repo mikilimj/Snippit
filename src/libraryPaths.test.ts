@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canRemoveIndexOnly, clipRelName, isInClipsFolder } from "./libraryPaths";
+import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 
 const ROOT = "/home/me/Snippit";
 
@@ -25,13 +25,6 @@ describe("clipRelName", () => {
   it("is null without a configured root", () => {
     expect(clipRelName(null, "/videos/clip.mp4")).toBeNull();
     expect(clipRelName(undefined, `${ROOT}/Clips/clip.mp4`)).toBeNull();
-  });
-});
-
-describe("isInClipsFolder", () => {
-  it("flags imported clips", () => {
-    expect(isInClipsFolder(ROOT, `${ROOT}/Clips/clip.mp4`)).toBe(true);
-    expect(isInClipsFolder(ROOT, "/videos/clip.mp4")).toBe(false);
   });
 });
 

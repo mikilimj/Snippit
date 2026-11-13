@@ -2,6 +2,7 @@ import { useState, useRef } from "react";
 import type { ClipRow, Folder } from "./api";
 import type { LibraryView } from "./libraryView";
 import { clipRelName } from "./libraryPaths";
+import { useRenameDraft } from "./useRenameDraft";
 import FolderRail from "./FolderRail";
 import ClipContextMenu from "./ClipContextMenu";
 
@@ -65,32 +66,59 @@ export default function LibraryGrid({
   onSettings,
   onPickClip,
 }: LibraryGridProps) {
-  const [editingId, setEditingId] = useState<number | null>(null);
-  const [editingName, setEditingName] = useState("");
-  const renameCancelRef = useRef(false);
+  const rename = useRenameDraft<number>();
   // Card the right-click menu is open for, plus where it was opened.
   const [menu, setMenu] = useState<{ entry: ClipRow; x: number; y: number } | null>(null);
+  // The card that opened the menu, so closing it can hand focus back.
+  const menuTriggerRef = useRef<HTMLElement | null>(null);
 
   // Clicking the name turns it into an input (single click: no double-click to
   // discover). The click must not reach the card, which would open the clip.
   function startRename(e: React.MouseEvent, entry: ClipRow) {
     e.stopPropagation();
-    renameCancelRef.current = false;
-    setEditingId(entry.id);
-    setEditingName(entry.displayName);
+    rename.begin(entry.id, entry.displayName);
   }
 
   function commitRename() {
-    if (renameCancelRef.current) {
-      renameCancelRef.current = false;
-      return;
-    }
-    const id = editingId;
-    if (id === null) return;
-    const name = editingName.trim();
-    setEditingId(null);
-    if (!name) return;
+    const id = rename.key;
+    const name = rename.finish();
+    if (id === null || name === null) return;
     onRenameClip(id, name);
+  }
+
+  function openMenu(entry: ClipRow, x: number, y: number, trigger: HTMLElement) {
+    menuTriggerRef.current = trigger;
+    setMenu({ entry, x, y });
+  }
+
+  // Closing returns focus to the card that opened the menu, so a keyboard user
+  // lands where they were instead of at the top of the document.
+  function closeMenu() {
+    setMenu(null);
+    menuTriggerRef.current?.focus();
+    menuTriggerRef.current = null;
+  }
+
+  // The card is a keyboard target in its own right: every per-clip action is
+  // reachable without a pointer (the menu alone covers favourites, folders,
+  // server delete and delete).
+  function onCardKeyDown(e: React.KeyboardEvent<HTMLDivElement>, entry: ClipRow) {
+    // The rename input lives inside the card — its keys are its own.
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      onOpenClip(entry.path);
+    } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      e.preventDefault();
+      const box = e.currentTarget.getBoundingClientRect();
+      openMenu(entry, box.left + box.width / 2, box.top + box.height / 2, e.currentTarget);
+    } else if (e.key === "F2") {
+      e.preventDefault();
+      rename.begin(entry.id, entry.displayName);
+    } else if (e.key === "f" || e.key === "F") {
+      e.preventDefault();
+      onToggleFavorite(entry);
+    }
   }
 
   return (
@@ -137,17 +165,25 @@ export default function LibraryGrid({
         </p>
       ) : (
         <div className="grid-cards">
-          {library.map(entry => (
-            <div
-              key={entry.id}
-              className="grid-card"
-              onClick={() => onOpenClip(entry.path)}
-              onContextMenu={e => {
-                e.preventDefault();
-                setMenu({ entry, x: e.clientX, y: e.clientY });
-              }}
-              title={entry.path}
-            >
+          {library.map(entry => {
+            const editing = rename.editing && rename.key === entry.id;
+            return (
+              <div
+                key={entry.id}
+                className="grid-card"
+                /* While renaming, the card drops its button role: the input
+                   inside must not sit inside a button. Focus stays in the input. */
+                role={editing ? undefined : "button"}
+                tabIndex={editing ? -1 : 0}
+                aria-label={`Open ${entry.displayName}`}
+                onClick={() => onOpenClip(entry.path)}
+                onContextMenu={e => {
+                  e.preventDefault();
+                  openMenu(entry, e.clientX, e.clientY, e.currentTarget);
+                }}
+                onKeyDown={e => onCardKeyDown(e, entry)}
+                title={entry.path}
+              >
               <div className="grid-thumb-wrap">
                 {entry.thumbnailPath && mediaPort ? (
                   <img
@@ -165,20 +201,17 @@ export default function LibraryGrid({
                 {entry.favorite && <span className="grid-fav-badge">★</span>}
               </div>
               <div className="grid-card-body">
-                {editingId === entry.id ? (
+                {editing ? (
                   <input
                     className="grid-card-rename-input"
                     autoFocus
-                    value={editingName}
+                    value={rename.draft}
                     onClick={e => e.stopPropagation()}
                     onContextMenu={e => e.stopPropagation()}
-                    onChange={e => setEditingName(e.target.value)}
+                    onChange={e => rename.setDraft(e.target.value)}
                     onKeyDown={e => {
                       if (e.key === "Enter") commitRename();
-                      if (e.key === "Escape") {
-                        renameCancelRef.current = true;
-                        setEditingId(null);
-                      }
+                      if (e.key === "Escape") rename.cancel();
                     }}
                     onBlur={commitRename}
                   />
@@ -196,8 +229,9 @@ export default function LibraryGrid({
                   {entry.width}×{entry.height}
                 </div>
               </div>
-            </div>
-          ))}
+              </div>
+            );
+          })}
         </div>
       )}
 
@@ -210,7 +244,7 @@ export default function LibraryGrid({
           activeView={activeView}
           storageProvider={storageProvider}
           syncedToServer={syncedRels.has(clipRelName(appRoot, menu.entry.path) ?? "")}
-          onClose={() => setMenu(null)}
+          onClose={closeMenu}
           onToggleFavorite={() => onToggleFavorite(menu.entry)}
           onAddToFolder={folderId => onAddToFolder(menu.entry.id, folderId)}
           onRemoveFromCurrentFolder={() => onRemoveFromCurrentFolder(menu.entry.id)}

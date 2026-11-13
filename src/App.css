@@ -1661,3 +1661,17 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   filter: brightness(1.08);
   background: var(--out-color);
 }
+
+/* ─── Keyboard focus for the controls that only had glyph hover states ─────── */
+/* Cards are keyboard targets, so they need the same ring every other control has. */
+.grid-card:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 2px;
+}
+
+/* The timeline handles are focusable sliders, so give them a visible focus ring. */
+.tl-handle:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+  border-radius: var(--radius-sm);
+}

@@ -1,6 +1,10 @@
-import { useRef, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { formatTimecode } from "./timecode";
+import { timeAtClientX, timeForKey } from "./timelineGeometry";
 import { useVideoClock } from "./useVideoClock";
+
+/** What a timeline drag writes: the playhead, or one of the two trim points. */
+type DragTarget = "seek" | "in" | "out";
 
 interface Props {
   duration: number;
@@ -31,7 +35,7 @@ export function Timeline({
 }: Props) {
   const barRef = useRef<HTMLDivElement>(null);
   // Which gesture is in flight: scrubbing the playhead, or dragging a handle.
-  const dragRef = useRef<"seek" | "in" | "out" | null>(null);
+  const dragRef = useRef<DragTarget | null>(null);
   const currentTime = useVideoClock(videoRef);
 
   const inSecs = inPoint ?? 0;
@@ -42,77 +46,76 @@ export function Timeline({
   // the grabbed element even when the pointer runs off the bar mid-drag.
   function timeAt(clientX: number): number {
     const bar = barRef.current;
-    if (!bar || duration <= 0) return 0;
-    const { left, width } = bar.getBoundingClientRect();
-    if (width <= 0) return 0;
-    return Math.max(0, Math.min(1, (clientX - left) / width)) * duration;
+    if (!bar) return 0;
+    return timeAtClientX(clientX, bar.getBoundingClientRect(), duration);
   }
 
-  function emit(which: "in" | "out", clientX: number) {
+  function emit(target: DragTarget, clientX: number) {
     const t = timeAt(clientX);
-    if (which === "in") onChangeIn(t);
+    if (target === "seek") onSeek(t);
+    else if (target === "in") onChangeIn(t);
     else onChangeOut(t);
   }
 
-  function onHandleDown(which: "in" | "out") {
-    return (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (duration <= 0) return;
-      // Handles sit on the scrub surface — don't let this also start a scrub.
-      e.stopPropagation();
-      dragRef.current = which;
-      // Trimming shouldn't fight playback: park the video so the drag is a scrub.
-      videoRef.current?.pause();
-      e.currentTarget.setPointerCapture(e.pointerId);
-      emit(which, e.clientX);
-    };
-  }
-
-  function onHandleMove(which: "in" | "out") {
-    return (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (dragRef.current !== which) return;
-      emit(which, e.clientX);
-    };
-  }
-
-  function onHandleUp(e: ReactPointerEvent<HTMLDivElement>) {
-    dragRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  }
-
-  function onBarDown(e: ReactPointerEvent<HTMLDivElement>) {
+  // One gesture for scrubbing and trimming alike: the grabbed target decides
+  // which point the drag writes, and the rest of the handling is identical.
+  function beginDrag(target: DragTarget, e: ReactPointerEvent<HTMLDivElement>) {
     if (duration <= 0) return;
-    dragRef.current = "seek";
+    dragRef.current = target;
+    // Trimming shouldn't fight playback: park the video so the drag is a scrub.
+    if (target !== "seek") videoRef.current?.pause();
     e.currentTarget.setPointerCapture(e.pointerId);
-    onSeek(timeAt(e.clientX));
+    emit(target, e.clientX);
   }
 
-  function onBarMove(e: ReactPointerEvent<HTMLDivElement>) {
-    if (dragRef.current !== "seek") return;
-    onSeek(timeAt(e.clientX));
+  function moveDrag(e: ReactPointerEvent<HTMLDivElement>) {
+    const target = dragRef.current;
+    if (target === null) return;
+    emit(target, e.clientX);
   }
 
-  function onBarUp(e: ReactPointerEvent<HTMLDivElement>) {
-    if (dragRef.current !== "seek") return;
+  function endDrag(e: ReactPointerEvent<HTMLDivElement>) {
+    if (dragRef.current === null) return;
     dragRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+  }
+
+  // Arrow keys nudge by a second (ten with Shift), Home/End jump to the ends.
+  // Returns null for keys the timeline doesn't own.
+  function keyStep(from: number, e: ReactKeyboardEvent<HTMLDivElement>): number | null {
+    const next = timeForKey(e.key, from, duration, e.shiftKey);
+    if (next !== null) e.preventDefault();
+    return next;
   }
 
   const handleProps = (which: "in" | "out", t: number) => ({
     className: `tl-handle tl-${which}`,
     style: { left: `${toPct(t)}%` },
     role: "slider",
+    tabIndex: 0,
     "aria-label": which === "in" ? "Trim start" : "Trim end",
     "aria-valuemin": 0,
     "aria-valuemax": Math.round(duration),
     "aria-valuenow": Number(t.toFixed(1)),
-    onPointerDown: onHandleDown(which),
-    onPointerMove: onHandleMove(which),
-    onPointerUp: onHandleUp,
-    onPointerCancel: onHandleUp,
+    "aria-valuetext": formatTimecode(t),
+    onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
+      // Handles sit on the scrub surface — don't let this also start a scrub.
+      e.stopPropagation();
+      beginDrag(which, e);
+    },
+    onPointerMove: moveDrag,
+    onPointerUp: endDrag,
+    onPointerCancel: endDrag,
+    onKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      // The bar owns the same keys; without this one press would move both.
+      e.stopPropagation();
+      const next = keyStep(t, e);
+      if (next === null) return;
+      if (which === "in") onChangeIn(next);
+      else onChangeOut(next);
+    },
   });
 
   return (
@@ -125,21 +128,14 @@ export function Timeline({
       aria-valuemin={0}
       aria-valuemax={Math.round(duration)}
       aria-valuenow={Number(currentTime.toFixed(1))}
-      onPointerDown={onBarDown}
-      onPointerMove={onBarMove}
-      onPointerUp={onBarUp}
-      onPointerCancel={onBarUp}
+      aria-valuetext={formatTimecode(currentTime)}
+      onPointerDown={e => beginDrag("seek", e)}
+      onPointerMove={moveDrag}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
       onKeyDown={e => {
-        // Arrow keys nudge the playhead by a second, Home/End jump to the ends.
-        if (duration <= 0) return;
-        const step = e.key === "ArrowRight" ? 1 : e.key === "ArrowLeft" ? -1 : 0;
-        if (step !== 0) {
-          e.preventDefault();
-          onSeek(Math.max(0, Math.min(duration, currentTime + step)));
-        } else if (e.key === "Home" || e.key === "End") {
-          e.preventDefault();
-          onSeek(e.key === "Home" ? 0 : duration);
-        }
+        const next = keyStep(currentTime, e);
+        if (next !== null) onSeek(next);
       }}
     >
       <div className="tl-track" />

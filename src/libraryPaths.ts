@@ -11,11 +11,6 @@ export function clipRelName(appRoot: string | null | undefined, path: string): s
   return norm.startsWith(prefix) ? norm.slice(prefix.length) : null;
 }
 
-/** True when the clip lives inside the app's own `Clips/` folder. */
-export function isInClipsFolder(appRoot: string | null | undefined, path: string): boolean {
-  return clipRelName(appRoot, path) !== null;
-}
-
 /**
  * Whether a clip can be dropped from the library while its file stays on disk.
  *
@@ -25,5 +20,5 @@ export function isInClipsFolder(appRoot: string | null | undefined, path: string
  * in place from anywhere else are never re-indexed, so hiding them is fine.
  */
 export function canRemoveIndexOnly(appRoot: string | null | undefined, path: string): boolean {
-  return !isInClipsFolder(appRoot, path);
+  return clipRelName(appRoot, path) === null;
 }

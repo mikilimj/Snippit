@@ -84,9 +84,10 @@ into one output stream (video stream-copied, audio re-encoded to AAC).
 
 - `App.tsx` — the app shell. The clip grid is the whole screen; picking a card
   opens the editor in a floating `.clip-modal` popup (not fullscreen) over
-  `.clip-modal-backdrop`, which hosts the player, audio panel, trim slider,
-  export controls and sequence panel. The popup closes on the header `×`, a
-  mousedown on the backdrop, or `Escape`.
+  `.clip-modal-backdrop`. The shell owns the library data, the player/audio
+  pipeline, export orchestration and the popup chrome; the mixer, the export
+  controls and the sequence panel are their own components (below). The popup
+  closes on the header `×`, a mousedown on the backdrop, or `Escape`.
 - `TitleBar.tsx` — the custom window chrome. The OS titlebar is disabled
   (`decorations: false` in `tauri.conf.json`), so this slim bar is rendered by the
   app on every screen: brand + Tauri drag region (`data-tauri-drag-region`) on the
@@ -96,7 +97,10 @@ into one output stream (video stream-copied, audio re-encoded to AAC).
 - `LibraryGrid.tsx` / `FolderRail.tsx` / `ClipContextMenu.tsx` — the clip grid
   (cards, folder chips). Per-clip actions live in the right-click menu — favourites
   first, then the folder list, then delete — and card names rename in place on a
-  single click.
+  single click. Cards are keyboard targets too: `Enter`/`Space` opens, `Shift+F10`
+  or the menu key opens the menu at the card, `F2` renames, `F` toggles favourite,
+  and the open menu is walked with arrows/Home/End (focus returns to the card when
+  it closes), so nothing here needs a pointer.
 - `DeleteClipDialog.tsx` — the delete confirmation: "remove from Snippit only"
   (offered only for files outside the app's `Clips/` folder, which the watcher
   would otherwise re-index) or "delete the file from disk".
@@ -108,17 +112,33 @@ into one output stream (video stream-copied, audio re-encoded to AAC).
   the per-track configs.
 - `Timeline.tsx` — the clip's single timetable, directly under the picture: the bar
   scrubs the playhead and the two handles are the trim points (defaulting to the
-  whole clip), dragging a handle seeking the video to that time in real time. The
+  whole clip), dragging a handle seeking the video to that time in real time. Bar
+  and handles are both focusable `role="slider"`s carrying an `aria-valuetext`
+  timecode; arrows move 1s (10s with `Shift`), `Home`/`End` jump to the ends. The
   `I`/`O` keys still mark points at the playhead.
 - `useVideoClock.ts` — the shared rAF playhead read (Timeline + PlayerControls);
-  keeps playback from re-rendering the app and survives source swaps.
+  keeps playback from re-rendering the app and survives source swaps. Its
+  sub-frame cutoff is `playhead.ts`, so the threshold is named and tested.
+- `AudioPanel.tsx` — the per-track mixer (mute + 0–200% level) inside the popup.
+  Drives the live `GainNode`s as the controls move; renders nothing for a clip
+  with no audio tracks.
+- `ExportControls.tsx` — the trim readout plus the exit-shape controls: size
+  target, format for the lossless path, and export/cancel. The one Size selector
+  is shared with the sequence export.
+- `SequencePanel.tsx` — the light timeline (§4.3): append the current In→Out
+  selection, reorder/remove segments, and overlay one music track.
+- `useRenameDraft.ts` — the click-to-rename state machine shared by the grid card
+  and the popup header; the trim/empty/no-op rules are `renameDraft.ts`.
 - `FirstRunWizard.tsx` / `SettingsModal.tsx` — onboarding and settings UI
 - `api.ts` — typed wrappers around Tauri `invoke` calls
 - `audioEngine.ts` — the chunked preview-audio engine (fetch/decode/schedule on the
   shared AudioContext); its scheduling math lives in `audioChunks.ts`
 - `trim.ts`, `timecode.ts`, `sequence.ts`, `exportOptions.ts`, `libraryView.ts`,
   `libraryPaths.ts`, `preview.ts`, `audioChunks.ts`, `wizardValidation.ts`,
-  `resizable.ts` — pure logic modules, each with a co-located `*.test.ts`
+  `resizable.ts`, `renameDraft.ts`, `timelineGeometry.ts`, `playhead.ts` — pure
+  logic modules, each with a co-located `*.test.ts`. Pointer/keyboard→time maths
+  for the timetable lives in `timelineGeometry.ts` and the playhead's sub-frame
+  cutoff in `playhead.ts` — keep that logic out of the components.
 
 ## Testing instructions
 

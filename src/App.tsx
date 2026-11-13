@@ -8,8 +8,8 @@ import { newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type
 import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 import { previewPath, shouldTryProxy } from "./preview";
 import { ChunkedAudioEngine } from "./audioEngine";
-import { moveSegment, removeSegment, sequenceDuration, toBackendSegments, type SequenceSegment } from "./sequence";
-import { isCustomSelectionValid, resolveTargetMb, TARGET_SIZE_PRESETS } from "./exportOptions";
+import { moveSegment, removeSegment, toBackendSegments, type SequenceSegment } from "./sequence";
+import { isCustomSelectionValid, resolveTargetMb } from "./exportOptions";
 import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
@@ -19,6 +19,10 @@ import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
 import { SyncDiffModal } from "./SyncDiffModal";
 import LibraryGrid from "./LibraryGrid";
+import AudioPanel from "./AudioPanel";
+import ExportControls from "./ExportControls";
+import SequencePanel from "./SequencePanel";
+import { useRenameDraft } from "./useRenameDraft";
 import DeleteClipDialog, { type DeleteMode } from "./DeleteClipDialog";
 import "./App.css";
 
@@ -34,9 +38,7 @@ function App() {
   const [openRow, setOpenRow] = useState<ClipRow | null>(null);
   // Clip awaiting delete confirmation, and the popup header's rename draft.
   const [deleteTarget, setDeleteTarget] = useState<ClipRow | null>(null);
-  const [headerRenaming, setHeaderRenaming] = useState(false);
-  const [headerName, setHeaderName] = useState("");
-  const headerRenameCancelRef = useRef(false);
+  const headerRename = useRenameDraft<number>();
   const [error, setError] = useState<string | null>(null);
   const [videoError, setVideoError] = useState<string | null>(null);
   // Preview proxy (spec §4.4): set when the WebView can't decode the original.
@@ -697,7 +699,7 @@ function App() {
     setStatus(null);
     setPlaying(false);
     setOpenRow(null);
-    setHeaderRenaming(false);
+    headerRename.cancel();
 
     // Reset audio state for the new clip
     setAudioReady(false);
@@ -914,30 +916,17 @@ function App() {
     }
   }
 
-  // Called by the grid view's inline rename (it has its own editingId state).
-  function handleGridRename(id: number, name: string) {
-    doRename(id, name);
-  }
-
   // ── Popup header rename: click the name, edit in place ────────────────────────
   const openName = openRow?.displayName ?? (path ? basename(path) : "");
 
   function startHeaderRename() {
-    headerRenameCancelRef.current = false;
-    setHeaderName(openName);
-    setHeaderRenaming(true);
+    headerRename.begin(openRow?.id ?? null, openName);
   }
 
   function commitHeaderRename() {
-    if (headerRenameCancelRef.current) {
-      headerRenameCancelRef.current = false;
-      setHeaderRenaming(false);
-      return;
-    }
-    const id = openRow?.id ?? null;
-    const name = headerName.trim();
-    setHeaderRenaming(false);
-    if (id === null || !name || name === openName) return;
+    const id = headerRename.key;
+    const name = headerRename.finish();
+    if (id === null || name === null) return;
     doRename(id, name);
   }
 
@@ -1059,7 +1048,7 @@ function App() {
         onToggleFavorite={toggleFavorite}
         onAddToFolder={addToFolder}
         onRemoveFromCurrentFolder={removeFromCurrentFolder}
-        onRenameClip={handleGridRename}
+        onRenameClip={doRename}
         onDeleteFromServer={deleteFromServer}
         onRequestDelete={requestDeleteClip}
         mediaPort={mediaPort}
@@ -1087,18 +1076,15 @@ function App() {
           >
             <div className="clip-modal-header">
               <div className="clip-info">
-                {headerRenaming ? (
+                {headerRename.editing ? (
                   <input
                     className="clip-name-input"
                     autoFocus
-                    value={headerName}
-                    onChange={e => setHeaderName(e.target.value)}
+                    value={headerRename.draft}
+                    onChange={e => headerRename.setDraft(e.target.value)}
                     onKeyDown={e => {
                       if (e.key === "Enter") commitHeaderRename();
-                      if (e.key === "Escape") {
-                        headerRenameCancelRef.current = true;
-                        setHeaderRenaming(false);
-                      }
+                      if (e.key === "Escape") headerRename.cancel();
                     }}
                     onBlur={commitHeaderRename}
                   />
@@ -1216,221 +1202,45 @@ function App() {
                 </div>
               )}
 
-              {/* Audio tracks panel */}
-              {meta && meta.audioTracks.length > 0 && (
-                <div className="audio-panel">
-                  <div className="audio-panel-header">
-                    <span className="audio-panel-title">Audio Tracks</span>
-                    {audioPreparingMsg && (
-                      <span className="audio-preparing">{audioPreparingMsg}</span>
-                    )}
-                  </div>
-                  {trackConfigs.map((cfg, i) => {
-                    const track = meta.audioTracks[i];
-                    if (!track) return null;
-                    const label = track.language
-                      ? `Track ${i + 1} (${track.language})`
-                      : `Track ${i + 1}`;
-                    return (
-                      <div key={cfg.streamIndex} className={`audio-track-row${cfg.enabled ? "" : " muted"}`}>
-                        <label className="audio-track-label">
-                          <input
-                            type="checkbox"
-                            checked={cfg.enabled}
-                            onChange={e => updateTrackConfig(i, { enabled: e.target.checked })}
-                          />
-                          <span className="audio-track-name">{label}</span>
-                          <span className="audio-track-meta">{track.codec} · {track.channels}ch</span>
-                        </label>
-                        <div className="audio-track-volume">
-                          <input
-                            type="range"
-                            min={0}
-                            max={200}
-                            step={1}
-                            value={Math.round(cfg.volume * 100)}
-                            disabled={!cfg.enabled}
-                            onChange={e => updateTrackConfig(i, { volume: parseInt(e.target.value) / 100 })}
-                            className="audio-volume-slider"
-                          />
-                          <span className="audio-volume-pct">
-                            {cfg.enabled ? `${Math.round(cfg.volume * 100)}%` : "—"}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+              {meta && (
+                <AudioPanel
+                  meta={meta}
+                  configs={trackConfigs}
+                  preparingMsg={audioPreparingMsg}
+                  onChange={updateTrackConfig}
+                />
               )}
 
-              <div className="trim-controls" data-testid="trim-controls">
-                <span className="trim-readout">
-                  {inPoint !== null ? inPoint.toFixed(2) + "s" : "—"} → {outPoint !== null ? outPoint.toFixed(2) + "s" : "—"}
-                  {inPoint !== null && outPoint !== null
-                    ? ` · ${(outPoint - inPoint).toFixed(2)}s`
-                    : ""}
-                </span>
-                <label className="export-size">
-                  <span className="export-size-label">Size</span>
-                  <select
-                    value={sizeSelection}
-                    onChange={e => setSizeSelection(e.target.value)}
-                    className="export-size-select"
-                  >
-                    <option value="original">Original quality</option>
-                    {TARGET_SIZE_PRESETS.map(mb => (
-                      <option key={mb} value={String(mb)}>{mb} MB{mb === 8 ? " (Discord)" : ""}</option>
-                    ))}
-                    <option value="custom">Custom…</option>
-                  </select>
-                </label>
-                {sizeSelection === "custom" && (
-                  <input
-                    type="number"
-                    min={1}
-                    step={1}
-                    placeholder="MB"
-                    value={customMb}
-                    onChange={e => setCustomMb(e.target.value)}
-                    className="export-size-custom"
-                  />
-                )}
-                {sizeSelection === "original" && (
-                  <label className="export-size">
-                    <span className="export-size-label">Format</span>
-                    <select
-                      value={exportMode}
-                      onChange={e => setExportMode(e.target.value as ExportMode)}
-                      className="export-size-select"
-                      title="Fast = instant stream copy at keyframes; Compatible = H.264 re-encode for universal playback"
-                    >
-                      <option value="fast">Fast (lossless copy)</option>
-                      <option value="compatible">Compatible (H.264)</option>
-                    </select>
-                  </label>
-                )}
-                <button className="btn-export" onClick={doExport} disabled={exporting}>
-                  {exporting ? "Exporting…" : "Export trim"}
-                </button>
-                {exporting && (
-                  <button className="btn-cancel" onClick={cancelExportClick}>Cancel</button>
-                )}
-              </div>
+              <ExportControls
+                inPoint={inPoint}
+                outPoint={outPoint}
+                size={sizeSelection}
+                onSizeChange={setSizeSelection}
+                customMb={customMb}
+                onCustomMbChange={setCustomMb}
+                mode={exportMode}
+                onModeChange={setExportMode}
+                exporting={exporting}
+                onExport={doExport}
+                onCancel={cancelExportClick}
+              />
 
-              {/* Light timeline: stitch trimmed clips + optional music (§4.3) */}
-              <div className="sequence-panel">
-                <div className="sequence-header">
-                  <span className="sequence-title">Sequence</span>
-                  <div className="sequence-actions">
-                    <button
-                      className="btn-sm"
-                      onClick={addToSequence}
-                      disabled={inPoint === null || outPoint === null}
-                      title="Append the current In→Out selection to the sequence"
-                    >
-                      + Add clip
-                    </button>
-                    <button className="btn-sm" onClick={pickMusic} title="Overlay a music track">
-                      ♪ {music ? "Change music" : "Add music"}
-                    </button>
-                  </div>
-                </div>
-
-                {segments.length === 0 ? (
-                  <p className="sequence-empty">
-                    Trim a clip, then “Add clip” to build a sequence. Straight cuts, played in order.
-                  </p>
-                ) : (
-                  <>
-                    <ol className="sequence-list">
-                      {segments.map((seg, i) => (
-                        <li key={seg.id} className="sequence-item">
-                          <span className="sequence-index">{i + 1}</span>
-                          <span className="sequence-name" title={seg.path}>{seg.displayName}</span>
-                          <span className="sequence-span">
-                            {seg.inSecs.toFixed(1)}–{seg.outSecs.toFixed(1)}s
-                          </span>
-                          <div className="sequence-item-actions">
-                            <button
-                              className="seq-move"
-                              disabled={i === 0}
-                              onClick={() => setSegments(prev => moveSegment(prev, i, -1))}
-                              title="Move up"
-                              aria-label="Move up"
-                            >
-                              ▲
-                            </button>
-                            <button
-                              className="seq-move"
-                              disabled={i === segments.length - 1}
-                              onClick={() => setSegments(prev => moveSegment(prev, i, 1))}
-                              title="Move down"
-                              aria-label="Move down"
-                            >
-                              ▼
-                            </button>
-                            <button
-                              className="library-remove"
-                              onClick={() => setSegments(prev => removeSegment(prev, seg.id))}
-                              title="Remove from sequence"
-                              aria-label="Remove from sequence"
-                            >
-                              ×
-                            </button>
-                          </div>
-                        </li>
-                      ))}
-                    </ol>
-                    <div className="sequence-total">
-                      Total: {sequenceDuration(segments).toFixed(1)}s
-                    </div>
-                  </>
-                )}
-
-                {music && (
-                  <div className="music-row">
-                    <span className="music-name" title={music.path}>♪ {basename(music.path)}</span>
-                    <div className="audio-track-volume">
-                      <input
-                        type="range"
-                        min={0}
-                        max={200}
-                        value={Math.round(music.volume * 100)}
-                        onChange={e => updateMusic({ volume: parseInt(e.target.value) / 100 })}
-                        className="audio-volume-slider"
-                      />
-                      <span className="audio-volume-pct">{Math.round(music.volume * 100)}%</span>
-                    </div>
-                    <label className="music-loop">
-                      <input
-                        type="checkbox"
-                        checked={music.loopToLength}
-                        onChange={e => updateMusic({ loopToLength: e.target.checked })}
-                      />
-                      Loop
-                    </label>
-                    <button
-                      className="library-remove"
-                      onClick={() => setMusic(null)}
-                      title="Remove music"
-                      aria-label="Remove music"
-                    >
-                      ×
-                    </button>
-                  </div>
-                )}
-
-                {segments.length > 0 && (
-                  <button
-                    className="btn-export"
-                    onClick={exportSequenceClick}
-                    disabled={exporting}
-                    title="Uses the Size selector above: Original quality, or compress the whole sequence to the chosen size"
-                  >
-                    {exporting ? "Exporting…" : `Export sequence (${segments.length})`}
-                  </button>
-                )}
-              </div>
+              <SequencePanel
+                segments={segments}
+                music={music}
+                musicName={music ? basename(music.path) : ""}
+                exporting={exporting}
+                canAddClip={inPoint !== null && outPoint !== null}
+                onAddClip={addToSequence}
+                onPickMusic={pickMusic}
+                onMoveSegment={(index, direction) =>
+                  setSegments(prev => moveSegment(prev, index, direction))}
+                onRemoveSegment={id => setSegments(prev => removeSegment(prev, id))}
+                onMusicVolume={volume => updateMusic({ volume })}
+                onMusicLoop={loopToLength => updateMusic({ loopToLength })}
+                onRemoveMusic={() => setMusic(null)}
+                onExportSequence={exportSequenceClick}
+              />
 
               {exporting && progress && (
                 <div className="export-progress" data-testid="export-progress">
