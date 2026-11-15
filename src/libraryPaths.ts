@@ -22,3 +22,14 @@ export function clipRelName(appRoot: string | null | undefined, path: string): s
 export function canRemoveIndexOnly(appRoot: string | null | undefined, path: string): boolean {
   return clipRelName(appRoot, path) === null;
 }
+
+/** Last path segment, for labelling a folder without its full path. */
+export function basename(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+}
+
+/** The app's own clip folder, using the separator the root already uses. */
+export function clipsDir(appRoot: string): string {
+  const trimmed = appRoot.replace(/[\\/]+$/, "");
+  return trimmed.includes("\\") ? `${trimmed}\\Clips` : `${trimmed}/Clips`;
+}

@@ -91,6 +91,33 @@ export function rescanLibrary(): Promise<void> {
   return invoke<void>("rescan_library");
 }
 
+/** What a one-shot bulk import will do: files to ingest and picks already indexed. */
+export interface ImportBatch {
+  total: number;
+  skipped: number;
+}
+
+/** Progress for a running bulk import (`import-progress` event). */
+export interface ImportProgress {
+  done: number;
+  total: number;
+  added: number;
+}
+
+/** Final totals for a bulk import (`import-done` event). */
+export interface ImportResult extends ImportBatch {
+  added: number;
+}
+
+/**
+ * Index the videos in the given files/folders once, without registering them as
+ * watched folders. Progress arrives via `import-progress`, completion via
+ * `import-done`; each indexed clip is delivered as a `clip-added` event.
+ */
+export function importPaths(paths: string[]): Promise<ImportBatch> {
+  return invoke<ImportBatch>("import_paths", { paths });
+}
+
 /** A virtual folder (user-named grouping of clips). Mirrors Rust `library::Folder`. */
 export interface Folder {
   id: number;

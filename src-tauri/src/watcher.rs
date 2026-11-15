@@ -4,6 +4,7 @@
 //! Tauri `AppHandle` needed to run FFmpeg and emit events.
 
 use crate::setup::is_video_extension;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -60,6 +61,41 @@ pub fn watched_folders(
     folders
 }
 
+/// Expands the Add dialog's picks (individual files and/or folders) into the
+/// files to ingest: folders are scanned recursively, non-video files dropped,
+/// and paths already in `existing` skipped (and counted, so the dialog can
+/// report them). The same file picked twice is deduped silently — it was never
+/// in the library.
+pub fn collect_import_files(
+    picks: &[PathBuf],
+    existing: &HashSet<String>,
+) -> (Vec<PathBuf>, usize) {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    let mut skipped = 0;
+    for pick in picks {
+        let found = if pick.is_dir() {
+            scan_video_files(pick)
+        } else if pick.is_file() && is_video_extension(pick) {
+            vec![pick.clone()]
+        } else {
+            Vec::new()
+        };
+        for file in found {
+            let key = file.to_string_lossy().to_string();
+            if existing.contains(&key) {
+                skipped += 1;
+                continue;
+            }
+            if !seen.insert(key) {
+                continue;
+            }
+            files.push(file);
+        }
+    }
+    (files, skipped)
+}
+
 /// A file is considered fully written once its size has settled: the two most
 /// recent size samples are equal and non-zero. Recorders write progressively, so
 /// polling until this holds avoids ingesting a half-written clip (spec §4.2).
@@ -107,6 +143,37 @@ mod tests {
     fn scan_video_files_on_missing_dir_is_empty() {
         let root = temp_subdir("scan_missing");
         assert!(scan_video_files(&root.join("nope")).is_empty());
+    }
+
+    #[test]
+    fn collect_import_files_skips_indexed_and_repeated_picks() {
+        let root = temp_subdir("collect");
+        fs::write(root.join("a.mp4"), b"v").unwrap();
+        fs::write(root.join("b.mov"), b"v").unwrap();
+        fs::write(root.join("notes.txt"), b"t").unwrap();
+        let a = root.join("a.mp4");
+        let existing: HashSet<String> = [a.to_string_lossy().to_string()].into_iter().collect();
+
+        // The same folder twice plus its already-indexed file: a.mp4 is the only
+        // reported skip (twice, once per pick), and b.mov is queued once.
+        let picks = vec![root.clone(), root.clone(), a];
+        let (files, skipped) = collect_import_files(&picks, &existing);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["b.mov"]);
+        assert_eq!(skipped, 3);
+    }
+
+    #[test]
+    fn collect_import_files_ignores_non_video_and_missing_picks() {
+        let root = temp_subdir("collect_none");
+        fs::write(root.join("notes.txt"), b"t").unwrap();
+        let picks = vec![root.join("notes.txt"), root.join("nope.mp4")];
+        let (files, skipped) = collect_import_files(&picks, &HashSet::new());
+        assert!(files.is_empty());
+        assert_eq!(skipped, 0);
     }
 
     #[test]

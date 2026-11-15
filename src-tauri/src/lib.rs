@@ -1217,13 +1217,14 @@ async fn ingest_file_inner(
 }
 
 /// Ingests a file (de-duped against concurrent events) and emits `clip-added`.
+/// Returns whether a row was produced.
 async fn ingest_and_emit(
     app: tauri::AppHandle,
     path: PathBuf,
     in_flight: Arc<Mutex<HashSet<PathBuf>>>,
-) {
+) -> bool {
     if !in_flight.lock().unwrap().insert(path.clone()) {
-        return; // already being ingested from another event
+        return false; // already being ingested from another event
     }
     let result = ingest_file_inner(&app, &path).await;
     in_flight.lock().unwrap().remove(&path);
@@ -1232,6 +1233,9 @@ async fn ingest_and_emit(
         // A fresh (or grown) clip may need uploading — plan it so new recordings
         // sync within seconds. No-ops when sync is off (no remote provider set).
         enqueue_sync_scan(&app);
+        true
+    } else {
+        false
     }
 }
 
@@ -1249,16 +1253,21 @@ fn resolve_watched_folders(app: &tauri::AppHandle) -> Option<(String, Vec<PathBu
     Some((root, folders))
 }
 
+/// Paths already in the library index, for skipping re-ingests.
+fn indexed_clip_paths(root: &str) -> HashSet<String> {
+    library::open_db(&Path::new(root).join("library.db"))
+        .and_then(|c| library::list_clips(&c))
+        .map(|rows| rows.into_iter().map(|r| r.path).collect())
+        .unwrap_or_default()
+}
+
 /// Scans every watched folder and ingests clips not already indexed.
 fn scan_folders_now(app: &tauri::AppHandle) {
     let Some((root, folders)) = resolve_watched_folders(app) else {
         return;
     };
     let in_flight = app.state::<InFlight>().0.clone();
-    let existing: HashSet<String> = library::open_db(&Path::new(&root).join("library.db"))
-        .and_then(|c| library::list_clips(&c))
-        .map(|rows| rows.into_iter().map(|r| r.path).collect())
-        .unwrap_or_default();
+    let existing = indexed_clip_paths(&root);
 
     for folder in &folders {
         for file in watcher::scan_video_files(folder) {
@@ -1330,6 +1339,89 @@ fn start_watching(app: &tauri::AppHandle) {
 #[tauri::command]
 fn rescan_library(app: tauri::AppHandle) {
     scan_folders_now(&app);
+}
+
+/// One bulk import at a time: a second dialog (or a reopened one) would otherwise
+/// interleave its progress with the running job's events.
+static IMPORT_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Clears the running flag even if the ingest task panics.
+struct ImportGuard;
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        IMPORT_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What a one-shot bulk import will do, returned before the walk starts.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBatch {
+    total: usize,
+    skipped: usize,
+}
+
+/// Per-file progress for a running bulk import.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportProgress {
+    done: usize,
+    total: usize,
+    added: usize,
+}
+
+/// Final totals for a bulk import.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportResult {
+    total: usize,
+    skipped: usize,
+    added: usize,
+}
+
+/// The Add dialog's one-shot import: expands the picked files/folders into new
+/// video files and ingests them in the background. Unlike the watched folders
+/// this changes no setting — it is a manual pull of what is already on disk.
+/// Skips files the library already has; reports progress via `import-progress`
+/// and completion via `import-done`.
+#[tauri::command]
+async fn import_paths(app: tauri::AppHandle, paths: Vec<String>) -> Result<ImportBatch, String> {
+    let Some((root, _folders)) = resolve_watched_folders(&app) else {
+        return Err("Finish setup before adding clips.".to_string());
+    };
+    let existing = indexed_clip_paths(&root);
+    let picks: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    let (candidates, skipped) = watcher::collect_import_files(&picks, &existing);
+    let total = candidates.len();
+    if IMPORT_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("An import is already running.".to_string());
+    }
+    let in_flight = app.state::<InFlight>().0.clone();
+    let app_for_task = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = ImportGuard;
+        let mut added = 0;
+        // One file at a time: each ingest probes + thumbnails, and a folder of
+        // hundreds must not launch hundreds of ffmpeg processes at once.
+        for (i, file) in candidates.into_iter().enumerate() {
+            if ingest_and_emit(app_for_task.clone(), file, in_flight.clone()).await {
+                added += 1;
+            }
+            let _ = app_for_task.emit(
+                "import-progress",
+                ImportProgress {
+                    done: i + 1,
+                    total,
+                    added,
+                },
+            );
+        }
+        let _ = app_for_task.emit("import-done", ImportResult { total, skipped, added });
+    });
+
+    Ok(ImportBatch { total, skipped })
 }
 
 /// Ensures a clip's thumbnail exists in the library thumbnail cache, returning its
@@ -2380,6 +2472,7 @@ pub fn run() {
             remove_from_library,
             delete_clip_file,
             rescan_library,
+            import_paths,
             set_clip_favorite,
             rename_library_clip,
             create_folder,

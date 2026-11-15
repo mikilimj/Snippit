@@ -1,7 +1,22 @@
-import { useState, useRef } from "react";
-import type { ClipRow, Folder } from "./api";
+import { useEffect, useRef, useState } from "react";
+import {
+  getAppRoot,
+  getWatchedFolder,
+  listWatchedFolders,
+  type ClipRow,
+  type Folder,
+} from "./api";
 import type { LibraryView } from "./libraryView";
-import { clipRelName } from "./libraryPaths";
+import { basename, clipRelName, clipsDir } from "./libraryPaths";
+import {
+  allSelected,
+  filterClips,
+  reconcileSelection,
+  toggleAll,
+  toggleSource,
+  type Source,
+  type SourceFilter,
+} from "./sourceFilter";
 import { useRenameDraft } from "./useRenameDraft";
 import FolderRail from "./FolderRail";
 import ClipContextMenu from "./ClipContextMenu";
@@ -43,6 +58,7 @@ interface LibraryGridProps {
   onRescan: () => void;
   onSettings: () => void;
   onPickClip: () => void;
+  onAddClips: () => void;
 }
 
 export default function LibraryGrid({
@@ -74,12 +90,62 @@ export default function LibraryGrid({
   onRescan,
   onSettings,
   onPickClip,
+  onAddClips,
 }: LibraryGridProps) {
   const rename = useRenameDraft<number>();
   // Card the right-click menu is open for, plus where it was opened.
   const [menu, setMenu] = useState<{ entry: ClipRow; x: number; y: number } | null>(null);
   // The card that opened the menu, so closing it can hand focus back.
   const menuTriggerRef = useRef<HTMLElement | null>(null);
+
+  // Source-folder visibility filter (Clips/, the watch folder, watched extras).
+  // The list is reloaded whenever the popover opens, so a folder added in
+  // Settings shows up without restarting.
+  const [sources, setSources] = useState<Source[]>([]);
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>(allSelected([]));
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterRef = useRef<HTMLDivElement | null>(null);
+  const visible = filterClips(library, sources, sourceFilter);
+
+  function refreshSources() {
+    Promise.all([getAppRoot(), getWatchedFolder(), listWatchedFolders()])
+      .then(([root, watched, extras]) => {
+        const seen = new Set<string>();
+        const list: Source[] = [];
+        const push = (path: string, label: string) => {
+          if (seen.has(path)) return;
+          seen.add(path);
+          list.push({ key: path, label, path });
+        };
+        if (root) push(clipsDir(root), "Clips/");
+        if (watched) push(watched, basename(watched));
+        for (const extra of extras) push(extra, basename(extra));
+        setSources(list);
+        setSourceFilter(f => reconcileSelection(f, list.map(s => s.key)));
+      })
+      .catch(err => console.error("Failed to load source folders:", err));
+  }
+
+  useEffect(() => {
+    refreshSources();
+  }, []);
+
+  // The popover closes on Escape or a click anywhere outside it.
+  useEffect(() => {
+    if (!filterOpen) return;
+    function onDown(e: MouseEvent) {
+      if (!filterRef.current?.contains(e.target as Node)) setFilterOpen(false);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setFilterOpen(false);
+    }
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [filterOpen]);
 
   // Clicking the name turns it into an input (single click: no double-click to
   // discover). The click must not reach the card, which would open the clip.
@@ -149,6 +215,71 @@ export default function LibraryGrid({
         />
 
         <div className="grid-toolbar">
+          {sources.length > 0 && (
+            <div className="source-filter" ref={filterRef}>
+              <button
+                className={`btn-sm source-filter-btn${sourceFilter.all ? "" : " on"}`}
+                aria-expanded={filterOpen}
+                title="Sort the grid by source folder"
+                onClick={() => {
+                  setFilterOpen(open => !open);
+                  if (!filterOpen) refreshSources();
+                }}
+              >
+                <Icon name="sort" size={14} />
+                {sourceFilter.all
+                  ? "Sort"
+                  : `Sort (${sourceFilter.picked.length}/${sources.length})`}
+                <Icon name="chevron" size={12} />
+              </button>
+              {filterOpen && (
+                <div
+                  className="source-filter-panel"
+                  role="group"
+                  aria-label="Sort the grid by source folder"
+                >
+                  <p className="source-filter-title">Show clips from</p>
+                  <ul className="source-list">
+                    <li className="source-row">
+                      <label className="source-check">
+                        <input
+                          type="checkbox"
+                          checked={sourceFilter.all}
+                          ref={el => {
+                            if (el)
+                              el.indeterminate =
+                                !sourceFilter.all &&
+                                sourceFilter.picked.length > 0 &&
+                                sourceFilter.picked.length < sources.length;
+                          }}
+                          onChange={() =>
+                            setSourceFilter(f => toggleAll(f, sources.map(s => s.key)))
+                          }
+                        />
+                        <span className="source-name">All</span>
+                        <span className="source-path">
+                          {sources.length} folder{sources.length === 1 ? "" : "s"}
+                        </span>
+                      </label>
+                    </li>
+                    {sources.map(src => (
+                      <li className="source-row" key={src.key}>
+                        <label className="source-check" title={src.path}>
+                          <input
+                            type="checkbox"
+                            checked={sourceFilter.all || sourceFilter.picked.includes(src.key)}
+                            onChange={() => setSourceFilter(f => toggleSource(f, src.key))}
+                          />
+                          <span className="source-name">{src.label}</span>
+                          <span className="source-path">{src.path}</span>
+                        </label>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
           <button
             className="btn-sm"
             title="Re-scan watched folders"
@@ -165,6 +296,7 @@ export default function LibraryGrid({
           >
             <Icon name="settings" />
           </button>
+          <button className="btn-sm" onClick={onAddClips}>+ Add</button>
           <button className="btn-sm" onClick={onPickClip}>+ Open</button>
         </div>
       </div>
@@ -196,9 +328,11 @@ export default function LibraryGrid({
                 ? "Nothing unsorted: every clip is filed away."
                 : "No clips in this folder yet."}
         </p>
+      ) : visible.length === 0 ? (
+        <p className="grid-empty">No clips in the selected sources.</p>
       ) : (
         <div className="grid-cards">
-          {library.map(entry => {
+          {visible.map(entry => {
             const editing = rename.editing && rename.key === entry.id;
             return (
               <div

@@ -18,6 +18,7 @@ import { useResizable } from "./useResizable";
 import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
 import { SyncDiffModal } from "./SyncDiffModal";
+import AddClipsDialog from "./AddClipsDialog";
 import LibraryGrid from "./LibraryGrid";
 import AudioPanel from "./AudioPanel";
 import ExportControls from "./ExportControls";
@@ -71,6 +72,7 @@ function App() {
   const [music, setMusic] = useState<MusicOverlay | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [addOpen, setAddOpen] = useState(false);
   const [storageProvider, setStorageProvider] = useState<string | null>(null);
   const [syncedRels, setSyncedRels] = useState<Set<string>>(new Set());
   // Playback state for the transport bar. Toggled on play/pause only, so
@@ -1042,6 +1044,7 @@ function App() {
           mediaPort={mediaPort}
         />
       )}
+      {addOpen && <AddClipsDialog onClose={() => setAddOpen(false)} />}
       <LibraryGrid
         library={library}
         loading={libraryState === "loading"}
@@ -1071,6 +1074,7 @@ function App() {
         onRescan={() => rescanLibrary().catch(err => console.error("Rescan failed:", err))}
         onSettings={() => setSettingsOpen(true)}
         onPickClip={pickClip}
+        onAddClips={() => setAddOpen(true)}
       />
 
       {path && (

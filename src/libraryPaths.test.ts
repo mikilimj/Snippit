@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
+import { basename, canRemoveIndexOnly, clipRelName, clipsDir } from "./libraryPaths";
 
 const ROOT = "/home/me/Snippit";
 
@@ -39,5 +39,25 @@ describe("canRemoveIndexOnly", () => {
 
   it("allows when the root is unknown, since the file is untouched", () => {
     expect(canRemoveIndexOnly(null, `${ROOT}/Clips/clip.mp4`)).toBe(true);
+  });
+});
+
+describe("basename", () => {
+  it("returns the last segment on either separator", () => {
+    expect(basename("/videos/recordings")).toBe("recordings");
+    expect(basename("C:\\videos\\recordings")).toBe("recordings");
+    expect(basename("/videos/recordings/")).toBe("recordings");
+  });
+});
+
+describe("clipsDir", () => {
+  it("joins with the root's own separator", () => {
+    expect(clipsDir(ROOT)).toBe(`${ROOT}/Clips`);
+    expect(clipsDir(`${ROOT}/`)).toBe(`${ROOT}/Clips`);
+    expect(clipsDir("C:\\Snippit")).toBe("C:\\Snippit\\Clips");
+  });
+
+  it("keeps a root-level library working", () => {
+    expect(clipsDir("/")).toBe("/Clips");
   });
 });

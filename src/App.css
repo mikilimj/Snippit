@@ -879,6 +879,116 @@ button:disabled { opacity: 0.45; }
   line-height: 1.4;
 }
 
+/* ─── Source lists (Add dialog + grid source filter) ───────────────────────── */
+.add-dialog { max-width: 520px; }
+
+/* Every row is one hit target: the checkbox and its label toggle together. */
+.source-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.source-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px 3px 6px;
+  border-radius: var(--radius-sm);
+}
+.source-row:hover { background: var(--surface-raised); }
+
+.source-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.source-name {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-small);
+  color: var(--text);
+}
+
+/* A picked file has no path line, so its name takes the free width. */
+.source-name-fill {
+  flex: 1;
+  max-width: none;
+  min-width: 0;
+}
+
+/* Disambiguates two folders that share a name; truncates before the name does. */
+.source-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: monospace;
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+}
+
+/* Grid header filter: a popover, so the list never pushes the grid down. */
+.source-filter { position: relative; flex: none; }
+.source-filter-btn { white-space: nowrap; }
+/* An active filter is a selection, so it takes the same accent as a folder chip. */
+.source-filter-btn.on {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.source-filter-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 45;
+  width: 340px;
+  max-width: 70vw;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+.source-filter-panel .source-list { max-height: 45vh; }
+
+/* Names what the checkboxes below do, so "Sort" is not a mystery panel. */
+.source-filter-title {
+  margin: 0;
+  padding: 4px 8px 6px;
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+}
+
+.add-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.add-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
+}
+
 /* ─── Storage settings (cloud sync, spec Task 8) ────────────────────────────── */
 .storage-connect {
   display: flex;
