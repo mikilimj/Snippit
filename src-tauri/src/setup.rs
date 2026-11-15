@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -39,6 +40,32 @@ pub struct SetupSettings {
     /// Tray icon enabled. None = true (enabled by default).
     #[serde(default)]
     pub tray_enabled: Option<bool>,
+    /// Extra folders to index besides `Clips/` and the watch-mode source folder.
+    /// Absolute paths as the user picked them; removable from settings without
+    /// touching the index, since the clips themselves stay on disk and in the library.
+    #[serde(default)]
+    pub extra_folders: Vec<String>,
+}
+
+impl SetupSettings {
+    /// Baseline used when `<root>/settings.json` is missing or unreadable: watch
+    /// nothing but `Clips/`, which is exactly what the app already does with no
+    /// settings file. Written back on the next settings save, which repairs the file.
+    pub fn defaults() -> Self {
+        Self {
+            ingestion_mode: "empty".to_string(),
+            source_folder: None,
+            created_at: now_unix(),
+            export_device: None,
+            upload_size_percent: None,
+            local_size_percent: None,
+            remote_provider: None,
+            remote_base_path: None,
+            remote_identity: None,
+            tray_enabled: None,
+            extra_folders: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -156,6 +183,110 @@ pub fn read_settings(root: &Path) -> Option<SetupSettings> {
     serde_json::from_str(&content).ok()
 }
 
+/// Reads `<root>/settings.json`, falling back to whatever can be salvaged from a
+/// file whose shape drifted, then to defaults. Anything that writes settings back
+/// must use this: a missing or stale file must not turn a save into a dead end
+/// (`set_export_device` used to fail with "No settings found." exactly this way).
+pub fn read_settings_or_default(root: &Path) -> SetupSettings {
+    read_settings(root)
+        .or_else(|| salvage_settings(root))
+        .unwrap_or_else(SetupSettings::defaults)
+}
+
+/// Read-modify-write for settings, through the repairing reader above.
+pub fn update_settings(
+    root: &Path,
+    edit: impl FnOnce(&mut SetupSettings),
+) -> Result<SetupSettings, String> {
+    let mut settings = read_settings_or_default(root);
+    edit(&mut settings);
+    write_settings(root, &settings)?;
+    Ok(settings)
+}
+
+/// Best-effort parse of a settings.json that no longer matches the struct: every
+/// known field is read on its own, so one missing or renamed key does not discard
+/// the rest. The file is rewritten in the current shape on the next write.
+fn salvage_settings(root: &Path) -> Option<SetupSettings> {
+    let content = fs::read_to_string(root.join("settings.json")).ok()?;
+    let value: Value = serde_json::from_str(&content).ok()?;
+    let obj = value.as_object()?;
+
+    let mut settings = SetupSettings::defaults();
+    if let Some(mode) = obj.get("ingestion_mode").and_then(Value::as_str) {
+        settings.ingestion_mode = mode.to_string();
+    }
+    if let Some(folder) = obj.get("source_folder").and_then(Value::as_str) {
+        settings.source_folder = Some(folder.to_string());
+    }
+    if let Some(created) = obj.get("created_at").and_then(Value::as_u64) {
+        settings.created_at = created;
+    }
+    if let Some(device) = obj.get("export_device").and_then(Value::as_str) {
+        settings.export_device = Some(device.to_string());
+    }
+    if let Some(percent) = obj.get("upload_size_percent").and_then(Value::as_u64) {
+        settings.upload_size_percent = u8::try_from(percent).ok();
+    }
+    if let Some(percent) = obj.get("local_size_percent").and_then(Value::as_u64) {
+        settings.local_size_percent = u8::try_from(percent).ok();
+    }
+    if let Some(provider) = obj.get("remote_provider").and_then(Value::as_str) {
+        settings.remote_provider = Some(provider.to_string());
+    }
+    if let Some(base) = obj.get("remote_base_path").and_then(Value::as_str) {
+        settings.remote_base_path = Some(base.to_string());
+    }
+    if let Some(identity) = obj.get("remote_identity").and_then(Value::as_str) {
+        settings.remote_identity = Some(identity.to_string());
+    }
+    if let Some(tray) = obj.get("tray_enabled").and_then(Value::as_bool) {
+        settings.tray_enabled = Some(tray);
+    }
+    if let Some(list) = obj.get("extra_folders").and_then(Value::as_array) {
+        settings.extra_folders = list
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    Some(settings)
+}
+
+/// Adds `path` to the extra watched folders. `path` is expected to be absolute and
+/// canonical (the command canonicalizes it); this rejects blanks, the library's own
+/// `Clips/` folder, and anything already watched.
+pub fn add_extra_folder(
+    settings: &mut SetupSettings,
+    root: &Path,
+    path: &str,
+) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("Choose a folder first.".to_string());
+    }
+    if Path::new(path) == root.join("Clips") {
+        return Err("Clips/ is always watched, so it cannot be added again.".to_string());
+    }
+    if settings.source_folder.as_deref() == Some(path)
+        || settings.extra_folders.iter().any(|f| f == path)
+    {
+        return Err("That folder is already watched.".to_string());
+    }
+    settings.extra_folders.push(path.to_string());
+    Ok(())
+}
+
+/// Removes `path` from the extra watched folders. Clips already indexed stay in the
+/// library; this only stops watching that folder for new files.
+pub fn remove_extra_folder(settings: &mut SetupSettings, path: &str) -> Result<(), String> {
+    let before = settings.extra_folders.len();
+    settings.extra_folders.retain(|f| f != path);
+    if settings.extra_folders.len() == before {
+        return Err("That folder is not in the watched list.".to_string());
+    }
+    Ok(())
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -193,6 +324,7 @@ pub fn complete_setup_at(
         remote_base_path: None,
         remote_identity: None,
         tray_enabled: None,
+        extra_folders: Vec::new(),
     };
     write_settings(root, &settings)?;
     write_pointer_file(config_dir, &root.to_string_lossy())?;
@@ -328,6 +460,7 @@ mod tests {
             remote_base_path: None,
             remote_identity: None,
             tray_enabled: None,
+            extra_folders: Vec::new(),
         };
         write_settings(&root, &settings).unwrap();
         let read = read_settings(&root).unwrap();
@@ -352,6 +485,76 @@ mod tests {
     fn read_settings_returns_none_when_missing() {
         let root = temp_subdir("read_settings_missing");
         assert!(read_settings(&root).is_none());
+    }
+
+    #[test]
+    fn read_settings_or_default_falls_back_to_defaults_when_missing() {
+        let root = temp_subdir("read_settings_defaults");
+        let settings = read_settings_or_default(&root);
+        assert_eq!(settings.ingestion_mode, "empty");
+        assert_eq!(settings.source_folder, None);
+        assert!(settings.extra_folders.is_empty());
+        // created_at is a real timestamp, not 0: the file is written by a human clock.
+        assert!(settings.created_at > 0);
+    }
+
+    #[test]
+    fn read_settings_or_default_salvages_a_file_missing_required_fields() {
+        let root = temp_subdir("read_settings_salvage");
+        // No `created_at`, so the strict parse fails; the known keys must survive.
+        fs::write(
+            root.join("settings.json"),
+            r#"{"ingestion_mode":"watch","source_folder":"/rec","export_device":"vaapi"}"#,
+        )
+        .unwrap();
+        assert!(read_settings(&root).is_none());
+        let settings = read_settings_or_default(&root);
+        assert_eq!(settings.ingestion_mode, "watch");
+        assert_eq!(settings.source_folder, Some("/rec".to_string()));
+        assert_eq!(settings.export_device, Some("vaapi".to_string()));
+    }
+
+    #[test]
+    fn update_settings_writes_a_file_that_was_missing() {
+        let root = temp_subdir("update_settings_repairs");
+        // The reported bug: choosing a GPU failed with "No settings found." because
+        // the write path required an existing file. It must create one instead.
+        update_settings(&root, |s| {
+            s.export_device = Some("nvenc".to_string());
+        })
+        .unwrap();
+        let read = read_settings(&root).unwrap();
+        assert_eq!(read.export_device, Some("nvenc".to_string()));
+        assert_eq!(read.ingestion_mode, "empty");
+    }
+
+    #[test]
+    fn add_extra_folder_rejects_blanks_duplicates_and_clips() {
+        let root = Path::new("/root");
+        let mut settings = SetupSettings::defaults();
+        assert!(add_extra_folder(&mut settings, root, "  ").is_err());
+        // Clips/ is always watched, so registering it would double-scan.
+        assert!(add_extra_folder(&mut settings, root, "/root/Clips").is_err());
+
+        add_extra_folder(&mut settings, root, "/capture").unwrap();
+        assert_eq!(settings.extra_folders, vec!["/capture"]);
+        assert!(add_extra_folder(&mut settings, root, "/capture").is_err());
+
+        // The watch-mode source folder is already watched, so it cannot be added twice.
+        settings.source_folder = Some("/rec".to_string());
+        assert!(add_extra_folder(&mut settings, root, "/rec").is_err());
+    }
+
+    #[test]
+    fn remove_extra_folder_only_touches_the_extras_list() {
+        let root = Path::new("/root");
+        let mut settings = SetupSettings::defaults();
+        add_extra_folder(&mut settings, root, "/capture").unwrap();
+        add_extra_folder(&mut settings, root, "/games").unwrap();
+
+        remove_extra_folder(&mut settings, "/capture").unwrap();
+        assert_eq!(settings.extra_folders, vec!["/games"]);
+        assert!(remove_extra_folder(&mut settings, "/capture").is_err());
     }
 
     #[test]

@@ -33,12 +33,14 @@ fn scan_into(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The set of folders to scan and watch, derived from setup settings. `Clips/`
 /// under the root is always included (import mode copies here, and it's the
-/// natural drop folder); a `watch`-mode source folder is watched in place too.
+/// natural drop folder); a `watch`-mode source folder is watched in place too, and
+/// `extra_folders` adds any further folders the user registered in settings.
 /// Duplicates (e.g. a source folder equal to `Clips/`) are collapsed.
 pub fn watched_folders(
     root: &Path,
     ingestion_mode: &str,
     source_folder: Option<&str>,
+    extra_folders: &[String],
 ) -> Vec<PathBuf> {
     let mut folders = vec![root.join("Clips")];
     if ingestion_mode == "watch" {
@@ -47,6 +49,12 @@ pub fn watched_folders(
             if !folders.contains(&src) {
                 folders.push(src);
             }
+        }
+    }
+    for extra in extra_folders {
+        let extra = PathBuf::from(extra);
+        if !folders.contains(&extra) {
+            folders.push(extra);
         }
     }
     folders
@@ -105,21 +113,43 @@ mod tests {
     fn watched_folders_always_includes_clips_plus_watch_source() {
         let root = Path::new("/root");
         // watch mode references the source folder in place, alongside Clips/
-        let w = watched_folders(root, "watch", Some("/rec"));
+        let w = watched_folders(root, "watch", Some("/rec"), &[]);
         assert!(w.contains(&root.join("Clips")));
         assert!(w.contains(&PathBuf::from("/rec")));
         assert_eq!(w.len(), 2);
         // import mode already copied files into Clips/, so don't also watch source
-        assert_eq!(watched_folders(root, "import", Some("/rec")), vec![root.join("Clips")]);
+        assert_eq!(
+            watched_folders(root, "import", Some("/rec"), &[]),
+            vec![root.join("Clips")]
+        );
         // empty mode: just Clips/
-        assert_eq!(watched_folders(root, "empty", None), vec![root.join("Clips")]);
+        assert_eq!(watched_folders(root, "empty", None, &[]), vec![root.join("Clips")]);
+    }
+
+    #[test]
+    fn watched_folders_appends_extra_folders_in_every_mode() {
+        let root = Path::new("/root");
+        let extras = vec!["/games/clips".to_string(), "/capture".to_string()];
+        let w = watched_folders(root, "empty", None, &extras);
+        assert_eq!(
+            w,
+            vec![
+                root.join("Clips"),
+                PathBuf::from("/games/clips"),
+                PathBuf::from("/capture")
+            ]
+        );
+        // An extra folder equal to the watch source is only listed once.
+        let overlap = vec!["/rec".to_string()];
+        let w = watched_folders(root, "watch", Some("/rec"), &overlap);
+        assert_eq!(w, vec![root.join("Clips"), PathBuf::from("/rec")]);
     }
 
     #[test]
     fn watched_folders_dedups_source_equal_to_clips() {
         let root = Path::new("/root");
         let clips = root.join("Clips");
-        let w = watched_folders(root, "watch", Some(clips.to_str().unwrap()));
+        let w = watched_folders(root, "watch", Some(clips.to_str().unwrap()), &[]);
         assert_eq!(w, vec![clips]);
     }
 

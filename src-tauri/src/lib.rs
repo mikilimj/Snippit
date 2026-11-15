@@ -125,17 +125,15 @@ fn get_export_device(app: tauri::AppHandle) -> String {
     current_export_device(&app).id().to_string()
 }
 
-/// Persists the export device choice into `<root>/settings.json`.
+/// Persists the export device choice into `<root>/settings.json`. Uses the
+/// repairing reader, so choosing a GPU before (or without) a valid settings file
+/// saves the file instead of failing with "No settings found.".
 #[tauri::command]
 fn set_export_device(app: tauri::AppHandle, device: String) -> Result<(), String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let root = setup::read_pointer_file(&config_dir)
-        .ok_or_else(|| "Library is not set up yet".to_string())?;
-    let root_path = std::path::Path::new(&root);
-    let mut settings =
-        setup::read_settings(root_path).ok_or_else(|| "No settings found.".to_string())?;
-    settings.export_device = Some(ExportDevice::from_id(&device).id().to_string());
-    setup::write_settings(root_path, &settings)
+    let root = resolve_root(&app)?;
+    let id = ExportDevice::from_id(&device).id().to_string();
+    setup::update_settings(&root, |s| s.export_device = Some(id))?;
+    Ok(())
 }
 
 /// Resolves the configured export device, defaulting to CPU when setup hasn't
@@ -640,12 +638,50 @@ async fn export_sequence(
 fn get_watched_folder(app: tauri::AppHandle) -> Option<String> {
     let config_dir = app.path().app_config_dir().ok()?;
     let root = setup::read_pointer_file(&config_dir)?;
-    let settings = setup::read_settings(std::path::Path::new(&root))?;
+    let settings = setup::read_settings_or_default(std::path::Path::new(&root));
     if settings.ingestion_mode == "watch" {
         settings.source_folder
     } else {
         None
     }
+}
+
+/// Folders watched in addition to `Clips/` and the watch-mode source folder.
+#[tauri::command]
+fn list_watched_folders(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let root = resolve_root(&app)?;
+    Ok(setup::read_settings_or_default(&root).extra_folders)
+}
+
+/// Registers an extra folder to index. Clips already inside are ingested straight
+/// away; the live `notify` watcher re-targets on next launch, the same contract as
+/// relocating the source folder.
+#[tauri::command]
+fn add_watched_folder(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
+    let root = resolve_root(&app)?;
+    let root_path = Path::new(&root);
+    let canonical = std::fs::canonicalize(&path).map_err(|e| format!("Can't open {path}: {e}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("{} is not a folder.", canonical.display()));
+    }
+    let canonical = canonical.to_string_lossy().to_string();
+    let mut settings = setup::read_settings_or_default(root_path);
+    setup::add_extra_folder(&mut settings, root_path, &canonical)?;
+    setup::write_settings(root_path, &settings)?;
+    scan_folders_now(&app);
+    Ok(settings.extra_folders)
+}
+
+/// Stops watching an extra folder. Clips already indexed stay in the library, and
+/// the files are never touched: this only stops watching for new ones.
+#[tauri::command]
+fn remove_watched_folder(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
+    let root = resolve_root(&app)?;
+    let root_path = Path::new(&root);
+    let mut settings = setup::read_settings_or_default(root_path);
+    setup::remove_extra_folder(&mut settings, &path)?;
+    setup::write_settings(root_path, &settings)?;
+    Ok(settings.extra_folders)
 }
 
 /// Fraction complete for a `(done, total)` progress pair; `total == 0` reads as done.
@@ -674,8 +710,7 @@ async fn relocate_watched_folder(app: tauri::AppHandle, dest: String) -> Result<
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
     let root_path = std::path::PathBuf::from(&root);
-    let settings =
-        setup::read_settings(&root_path).ok_or_else(|| "No settings found.".to_string())?;
+    let settings = setup::read_settings_or_default(&root_path);
     if settings.ingestion_mode != "watch" {
         return Err("Only a watch-mode source folder can be relocated.".to_string());
     }
@@ -747,6 +782,7 @@ async fn relocate_watched_folder(app: tauri::AppHandle, dest: String) -> Result<
         remote_base_path: settings.remote_base_path,
         remote_identity: settings.remote_identity,
         tray_enabled: settings.tray_enabled,
+        extra_folders: settings.extra_folders,
     };
     setup::write_settings(&root_path, &updated)?;
     Ok(dest)
@@ -797,7 +833,7 @@ async fn export_library(
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
     let root_path = PathBuf::from(&root);
-    let settings = setup::read_settings(&root_path);
+    let settings = Some(setup::read_settings_or_default(&root_path));
     let relativize_root = settings
         .as_ref()
         .filter(|s| s.ingestion_mode == "watch")
@@ -1203,10 +1239,13 @@ async fn ingest_and_emit(
 fn resolve_watched_folders(app: &tauri::AppHandle) -> Option<(String, Vec<PathBuf>)> {
     let config_dir = app.path().app_config_dir().ok()?;
     let root = setup::read_pointer_file(&config_dir)?;
-    let (mode, source) = setup::read_settings(Path::new(&root))
-        .map(|s| (s.ingestion_mode, s.source_folder))
-        .unwrap_or_else(|| ("empty".to_string(), None));
-    let folders = watcher::watched_folders(Path::new(&root), &mode, source.as_deref());
+    let settings = setup::read_settings_or_default(Path::new(&root));
+    let folders = watcher::watched_folders(
+        Path::new(&root),
+        &settings.ingestion_mode,
+        settings.source_folder.as_deref(),
+        &settings.extra_folders,
+    );
     Some((root, folders))
 }
 
@@ -1442,17 +1481,17 @@ fn resolve_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(PathBuf::from(root))
 }
 
-/// The persisted settings, or None before setup has run.
+/// The persisted settings, or None before the library is set up.
 fn resolve_settings(app: &tauri::AppHandle) -> Option<setup::SetupSettings> {
     let root = resolve_root(app).ok()?;
-    setup::read_settings(&root)
+    Some(setup::read_settings_or_default(&root))
 }
 
 /// Requires an active remote connection, returning `(root, base_path)`. Errors when
 /// no provider is configured — every remote-facing command gates on this.
 fn require_connection(app: &tauri::AppHandle) -> Result<(PathBuf, Option<String>), String> {
     let root = resolve_root(app)?;
-    let settings = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
+    let settings = setup::read_settings_or_default(&root);
     if settings.remote_provider.is_none() {
         return Err("No remote storage is connected.".to_string());
     }
@@ -1660,9 +1699,7 @@ fn enqueue_sync_scan(app: &tauri::AppHandle) {
     let Ok(root) = resolve_root(app) else {
         return;
     };
-    let Some(settings) = setup::read_settings(&root) else {
-        return;
-    };
+    let settings = setup::read_settings_or_default(&root);
     if settings.remote_provider.is_none() {
         return;
     }
@@ -1795,7 +1832,7 @@ async fn sync_worker(app: &tauri::AppHandle) {
 /// (e.g. a full-size fallback) on success.
 async fn upload_one(app: &tauri::AppHandle, path: &Path) -> Result<Option<String>, String> {
     let root = resolve_root(app)?;
-    let settings = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
+    let settings = setup::read_settings_or_default(&root);
     let base = settings.remote_base_path.as_deref();
     let cfg = rclone_config_path(app)?;
     let clips_dir = root.join("Clips");
@@ -1979,8 +2016,7 @@ async fn finalize_connect(
 
     let identity = remote::identity(provider, identity_host, user, base);
     let root = resolve_root(app)?;
-    let mut settings =
-        setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
+    let mut settings = setup::read_settings_or_default(&root);
     // A different remote than last time invalidates the whole upload ledger.
     if settings.remote_identity.as_deref() != Some(identity.as_str()) {
         let conn = open_library(app)?;
@@ -2045,11 +2081,10 @@ async fn storage_disconnect(app: tauri::AppHandle) -> Result<(), String> {
     let cfg = rclone_config_path(&app)?;
     let _ = run_rclone(&app, remote::delete_remote_args(&cfg)).await; // best-effort
     let root = resolve_root(&app)?;
-    if let Some(mut settings) = setup::read_settings(&root) {
-        settings.remote_provider = None;
-        settings.remote_base_path = None;
-        setup::write_settings(&root, &settings)?;
-    }
+    let mut settings = setup::read_settings_or_default(&root);
+    settings.remote_provider = None;
+    settings.remote_base_path = None;
+    setup::write_settings(&root, &settings)?;
     {
         let engine = app.state::<SyncEngine>();
         engine.queue.lock().unwrap().clear();
@@ -2184,7 +2219,7 @@ fn storage_synced_rel_names(app: tauri::AppHandle) -> Result<Vec<String>, String
 #[tauri::command]
 fn get_sync_settings(app: tauri::AppHandle) -> Result<SyncSettings, String> {
     let root = resolve_root(&app)?;
-    let s = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
+    let s = setup::read_settings_or_default(&root);
     Ok(SyncSettings {
         upload_size_percent: s.upload_size_percent,
         local_size_percent: s.local_size_percent,
@@ -2207,11 +2242,12 @@ fn set_sync_settings(
         }
     }
     let root = resolve_root(&app)?;
-    let mut s = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
-    s.upload_size_percent = upload_size_percent;
-    s.local_size_percent = local_size_percent;
-    s.tray_enabled = Some(tray_enabled);
-    setup::write_settings(&root, &s)
+    setup::update_settings(&root, |s| {
+        s.upload_size_percent = upload_size_percent;
+        s.local_size_percent = local_size_percent;
+        s.tray_enabled = Some(tray_enabled);
+    })?;
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2355,6 +2391,9 @@ pub fn run() {
             list_unsorted_library,
             ensure_proxy,
             get_watched_folder,
+            list_watched_folders,
+            add_watched_folder,
+            remove_watched_folder,
             relocate_watched_folder,
             cancel_relocate,
             export_library,

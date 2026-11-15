@@ -270,6 +270,21 @@ export function relocateWatchedFolder(dest: string): Promise<string> {
   return invoke<string>("relocate_watched_folder", { dest });
 }
 
+/** Extra folders watched on top of Clips/ and the watch-mode source folder. */
+export function listWatchedFolders(): Promise<string[]> {
+  return invoke<string[]>("list_watched_folders");
+}
+
+/** Registers another folder to index; returns the updated list. */
+export function addWatchedFolder(path: string): Promise<string[]> {
+  return invoke<string[]>("add_watched_folder", { path });
+}
+
+/** Stops watching an extra folder; returns the updated list. Indexed clips stay. */
+export function removeWatchedFolder(path: string): Promise<string[]> {
+  return invoke<string[]>("remove_watched_folder", { path });
+}
+
 /** Cancel the running folder relocation (safe at any point). */
 export function cancelRelocate(): Promise<void> {
   return invoke<void>("cancel_relocate");
