@@ -1,4 +1,6 @@
-/* ─── Editor UI — consumes the Midnight aurora tokens from theme.css ─────────── */
+/* ─── Editor UI ──────────────────────────────────────────────────────────────
+   Consumes the instrument tokens from theme.css. No literal colours live in this
+   file: every value here is a token, so the palette is decided in one place. */
 
 /* ─── Custom window chrome ──────────────────────────────────────────────────────
    The OS titlebar is disabled (`decorations: false`), so this slim bar is the only
@@ -13,7 +15,7 @@
   height: var(--titlebar-h);
   display: flex;
   align-items: center;
-  background: var(--panel-solid);
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
   z-index: 90;
   user-select: none;
@@ -37,7 +39,7 @@
 .titlebar-logo {
   width: 16px;
   height: 16px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   display: block;
   flex: none;
 }
@@ -46,7 +48,7 @@
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -69,28 +71,30 @@
   padding: 0;
   border: none;
   background: transparent;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   cursor: pointer;
   transition: background 120ms ease, color 120ms ease;
 }
 
 .titlebar-btn:hover {
-  background: var(--panel-hover);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
 .titlebar-btn:active {
-  background: rgba(255, 255, 255, 0.11);
+  background: var(--surface-hover);
 }
 
+/* The one destructive affordance in the chrome, so the one place --danger appears
+   outside a dialog. */
 .titlebar-btn-close:hover {
-  background: #e81123;
-  color: #fff;
+  background: var(--danger);
+  color: var(--on-danger);
 }
 
 .titlebar-btn-close:active {
-  background: #b10a1a;
-  color: #fff;
+  background: var(--danger-dim);
+  color: var(--on-danger);
 }
 
 /* Invisible edge grips: an undecorated window loses the WM's resize borders
@@ -123,7 +127,7 @@
   padding: 0;
   border: none;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-muted);
   border-radius: var(--radius-sm);
   font-size: 15px;
   line-height: 1;
@@ -132,13 +136,13 @@
 }
 
 .library-remove:hover {
-  background: var(--panel-hover);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
 /* Favorite marker on a card's name line — per-clip actions live in the
    right-click menu, so this keeps favorited clips recognizable at rest. */
-.fav-inline { color: var(--warn); }
+.fav-inline { color: var(--accent); }
 
 /* ─── Folder rail (virtual-folder filters) ──────────────────────────────────── */
 /* Sits inside .grid-header, so it takes the free space between the window edge
@@ -155,18 +159,19 @@
 
 .folder-chip {
   padding: 3px 9px;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   border-radius: var(--radius-sm);
-  background: var(--panel-raised);
-  border: 1px solid var(--border);
-  color: var(--text-dim);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
   cursor: pointer;
 }
-.folder-chip:hover { background: var(--panel-hover); color: var(--text); }
+.folder-chip:hover { background: var(--surface-hover); color: var(--text); }
+/* Selection is what the accent is for: a wash plus a full-strength border. */
 .folder-chip.active {
   background: var(--accent-tint);
-  border-color: var(--accent-border);
-  color: var(--accent-strong);
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 /* A user folder chip pairs a label button with an inline delete button. */
@@ -192,22 +197,25 @@
   line-height: 1;
   border: none;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-muted);
   cursor: pointer;
   opacity: 0;
   transition: opacity 120ms ease, color 120ms ease;
 }
-.folder-chip-user:hover .folder-chip-delete { opacity: 1; }
-.folder-chip-delete:hover { background: transparent; color: var(--out-color); border-color: transparent; }
+/* Revealed on hover for pointer users and on focus for keyboard users, so the
+   delete action is reachable without a mouse. */
+.folder-chip-user:hover .folder-chip-delete,
+.folder-chip-user:focus-within .folder-chip-delete { opacity: 1; }
+.folder-chip-delete:hover { background: transparent; color: var(--danger); border-color: transparent; }
 
-.folder-new { color: var(--text-faint); border-style: dashed; }
+.folder-new { color: var(--text-muted); border-style: dashed; }
 .folder-new-input {
   padding: 3px 8px;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   width: 110px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-border);
-  background: var(--panel-raised);
+  border: 1px solid var(--border-control);
+  background: var(--surface-raised);
   color: var(--text);
 }
 
@@ -229,7 +237,7 @@
   max-height: 90vh;
   display: flex;
   flex-direction: column;
-  background: var(--panel-solid);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
@@ -287,6 +295,7 @@ video {
 
 .clip-name {
   color: var(--text);
+  font-size: var(--fs-md);
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -296,22 +305,22 @@ video {
   cursor: text;
 }
 
-.clip-name:hover { color: var(--accent-strong); }
+.clip-name:hover { color: var(--accent); }
 
 .clip-name-input {
   flex: 1;
   min-width: 0;
   padding: 3px 8px;
-  font-size: 12px;
+  font-size: var(--fs-small);
   font-weight: 600;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-border);
-  background: var(--panel-raised);
+  border: 1px solid var(--border-control);
+  background: var(--surface-raised);
   color: var(--text);
 }
 
 .clip-details {
-  color: var(--text-faint);
+  color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -321,7 +330,10 @@ video {
 .video-player {
   width: 100%;
   max-height: var(--video-max-height, 50vh);
-  background: #000;
+  background: var(--stage);
+  /* Contain, not cover: if the reserved ratio is ever clamped by max-height the
+     picture letterboxes instead of stretching. */
+  object-fit: contain;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   flex-shrink: 0;
@@ -343,7 +355,7 @@ video {
 
 .player-shell:fullscreen,
 .player-shell.player-shell-expanded {
-  background: #000;
+  background: var(--stage);
   justify-content: center;
   padding: 16px;
   gap: 10px;
@@ -374,7 +386,7 @@ video {
 .resize-handle-y {
   height: 6px;
   flex-shrink: 0;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   cursor: row-resize;
   background: transparent;
   transition: background 0.15s ease;
@@ -382,7 +394,7 @@ video {
 }
 
 .resize-handle-y:hover {
-  background: var(--accent-border);
+  background: var(--border-control);
 }
 
 /* ─── Transport bar (the app's only playback controller) ─────────────────────── */
@@ -392,7 +404,7 @@ video {
   gap: 10px;
   flex-shrink: 0;
   padding: 6px 10px;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
 }
@@ -413,7 +425,7 @@ video {
   color: var(--text);
   cursor: pointer;
 }
-.pc-btn:hover { background: var(--panel-hover); }
+.pc-btn:hover { background: var(--surface-hover); }
 
 .pc-bar {
   position: relative;
@@ -423,20 +435,16 @@ video {
   cursor: pointer;
   touch-action: none;
   user-select: none;
-}
-
-.pc-bar:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 2px;
-  border-radius: 4px;
+  /* Rounds the shared focus ring to the shape of the bar. */
+  border-radius: var(--radius-sm);
 }
 
 .pc-track {
   position: absolute;
   left: 0; right: 0;
   top: 11px; bottom: 11px;
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 3px;
+  background: var(--border);
+  border-radius: var(--radius-sm);
 }
 
 .pc-fill {
@@ -444,7 +452,7 @@ video {
   left: 0;
   top: 11px; bottom: 11px;
   background: var(--accent);
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   pointer-events: none;
 }
 
@@ -455,14 +463,14 @@ video {
   height: 10px;
   margin: -5px 0 0 -5px;
   border-radius: 50%;
-  background: var(--accent-strong);
+  background: var(--accent);
   pointer-events: none;
 }
 
 .pc-time {
   flex: none;
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -489,21 +497,17 @@ video {
   touch-action: none;
   flex-shrink: 0;
   cursor: pointer;
-}
-
-.tl-bar:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 2px;
-  border-radius: 6px;
+  /* Rounds the shared focus ring to the shape of the bar. */
+  border-radius: var(--radius-md);
 }
 
 .tl-track {
   position: absolute;
   left: 0; right: 0;
   top: 15px; bottom: 15px;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 
 /* Played portion of the clip, behind the kept in→out range. */
@@ -511,15 +515,16 @@ video {
   position: absolute;
   left: 0;
   top: 16px; bottom: 16px;
-  background: rgba(255, 255, 255, 0.14);
-  border-radius: 3px;
+  background: var(--surface-hover);
+  border-radius: var(--radius-sm);
   pointer-events: none;
 }
 
+/* The kept range is the selection, so it is the accent at 20%. */
 .tl-range {
   position: absolute;
   top: 15px; bottom: 15px;
-  background: rgba(45, 212, 191, 0.22);
+  background: var(--accent-range);
   pointer-events: none;
 }
 
@@ -534,6 +539,8 @@ video {
   touch-action: none;
 }
 
+/* Half of the 2px line width, so the visible mark has round caps. Not a system
+   radius: it exists to cap a hairline and would be wrong on any larger box. */
 .tl-handle-line {
   position: absolute;
   top: 4px; bottom: 4px;
@@ -543,8 +550,10 @@ video {
   border-radius: 1px;
 }
 
-.tl-in .tl-handle-line { background: var(--in-color); }
-.tl-out .tl-handle-line { background: var(--out-color); }
+/* Both handles are the accent; the I and O letters are what tell them apart, so
+   meaning never rides on hue alone. */
+.tl-in .tl-handle-line,
+.tl-out .tl-handle-line { background: var(--accent); }
 
 .tl-handle span {
   position: absolute;
@@ -554,12 +563,12 @@ video {
   font-size: 9px;
   font-weight: 700;
   padding: 1px 3px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   line-height: 1.2;
 }
 
-.tl-in span { background: var(--in-color); color: #042f2a; }
-.tl-out span { background: var(--out-color); color: #4c0519; }
+.tl-in span,
+.tl-out span { background: var(--accent); color: var(--on-accent); }
 
 .tl-cursor {
   position: absolute;
@@ -586,7 +595,7 @@ video {
   position: absolute;
   bottom: 0;
   font-size: 10px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   pointer-events: none;
   font-variant-numeric: tabular-nums;
 }
@@ -604,10 +613,31 @@ video {
 
 .trim-readout {
   font-size: 12px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   margin-right: auto;
 }
+
+/* ─── Form controls ─────────────────────────────────────────────────────────── */
+/* One vocabulary for every text, number and select control: raised surface,
+   control-strength boundary (3.35:1 on this surface), 6px radius. Components set
+   width and padding only; nothing restyles the base. :where() keeps specificity
+   at zero so a class rule can always win. */
+:where(input:not([type="range"]):not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-control);
+  padding: 6px 8px;
+  font-size: var(--fs-base);
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-raised);
+}
+
+:where(input:not([type="range"]):not([type="checkbox"]):not([type="radio"]), select, textarea):hover {
+  border-color: var(--text-muted);
+}
+
+::placeholder { color: var(--text-muted); }
 
 /* ─── Export size picker ────────────────────────────────────────────────────── */
 .export-size {
@@ -616,77 +646,63 @@ video {
   gap: 6px;
 }
 
+/* Sentence case, no tracking: this is a control label, not an eyebrow. */
 .export-size-label {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: #666;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
 }
 
-.export-size-select,
-.export-size-custom {
-  border-radius: 5px;
-  border: 1px solid #3a3a3a;
-  padding: 5px 8px;
-  font-size: 13px;
-  font-family: inherit;
-  color: #d0d0d0;
-  background: #2a2a2a;
-  cursor: pointer;
-}
-.export-size-select:hover,
-.export-size-custom:hover { border-color: #4a8fc0; }
-.export-size-select:focus,
-.export-size-custom:focus { outline: none; border-color: #4a8fc0; }
-
-.export-size-custom { width: 70px; cursor: text; }
+.export-size-custom { width: 70px; }
 
 /* ─── Buttons ───────────────────────────────────────────────────────────────── */
 button {
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-control);
   padding: 6px 14px;
-  font-size: 13px;
+  font-size: var(--fs-base);
   font-weight: 600;
   font-family: inherit;
   color: var(--text);
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
   white-space: nowrap;
 }
-button:hover  { border-color: var(--accent-border); background: var(--panel-hover); }
-button:active { background: var(--panel-raised); }
-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:hover  { background: var(--surface-hover); }
+/* Pressed reads darker than rest, so hover and active stay distinguishable. */
+button:active { background: var(--surface); }
+button:disabled { opacity: 0.45; }
 
+/* Compact toolbar variant. Neutral on purpose: a toolbar is not a primary action.
+   Inline-flex so an icon-only button keeps its 16px glyph centred. */
 .btn-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   padding: 3px 9px;
-  font-size: 11px;
-  background: var(--accent-tint);
-  border-color: var(--accent-border);
-  color: var(--accent-strong);
+  font-size: var(--fs-micro);
 }
-.btn-sm:hover { background: rgba(167, 139, 250, 0.24); }
 
+/* The editor's one primary action. Solid accent, no glow. */
 .btn-export {
-  background: var(--grad-primary);
-  border: none;
-  color: #fff;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--on-accent);
   padding: 7px 18px;
-  box-shadow: var(--grad-shadow);
 }
-.btn-export:hover { filter: brightness(1.08); background: var(--grad-primary); }
-.btn-export:active { filter: brightness(0.95); }
-.btn-export:disabled { filter: grayscale(0.4) brightness(0.8); cursor: default; }
+.btn-export:hover { background: var(--accent-dim); border-color: var(--accent-dim); }
+.btn-export:active { background: var(--accent-dim); }
+.btn-export:disabled { opacity: 0.55; }
 
+/* Cancel is a step back, not a destructive act, so it stays neutral. */
 .btn-cancel {
   background: transparent;
-  border: 1px solid var(--out-color);
-  color: var(--out-color);
+  border: 1px solid var(--border-control);
+  color: var(--text);
   padding: 7px 14px;
 }
-.btn-cancel:hover { background: rgba(251, 113, 133, 0.12); border-color: var(--out-color); }
+.btn-cancel:hover { background: var(--surface-hover); }
 
 /* ─── Export progress bar (spec §4.5) ───────────────────────────────────────── */
 .export-progress {
@@ -697,23 +713,23 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .export-progress-track {
   flex: 1;
   height: 6px;
-  border-radius: 3px;
-  background: var(--panel-raised);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   overflow: hidden;
 }
 .export-progress-fill {
   height: 100%;
   width: 100%;
-  background: var(--grad-primary);
-  border-radius: 3px;
+  background: var(--accent);
+  border-radius: var(--radius-sm);
   transform-origin: left center;
   transform: scaleX(0);
   transition: transform 160ms ease;
 }
 .export-progress-label {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -736,7 +752,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   max-height: 85vh;
   display: flex;
   flex-direction: column;
-  background: var(--panel-solid);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
@@ -767,28 +783,27 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   line-height: 1;
   background: transparent;
   border: none;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
-.modal-close:hover { background: var(--panel-raised); color: var(--text); }
+.modal-close:hover { background: var(--surface-raised); color: var(--text); }
 .settings-section {
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
+/* Form labels are read, not scanned: sentence case, secondary ink. */
 .settings-label {
-  font-size: 11px;
+  font-size: var(--fs-small);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text-secondary);
 }
 .settings-path {
   margin: 0;
   font-size: 12px;
   color: var(--text);
   word-break: break-all;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 6px 8px;
@@ -797,10 +812,70 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   display: flex;
   gap: 8px;
 }
+
+/* Watched-folder rows: the path is the content, the remove control is secondary
+   until it is hovered or focused, when it turns destructive. */
+.settings-folder-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+}
+
+/* Row actions keep their width when a long path fills the row. */
+.settings-folder-row .btn-sm,
+.settings-folder-row .btn-cancel,
+.settings-folder-row .settings-folder-remove {
+  flex: none;
+}
+
+/* Paths are read character by character (one wrong letter is a missing folder),
+   so this is the second place, besides the wizard, where a data face is allowed. */
+.settings-folder-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: monospace;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
+}
+
+.settings-folder-remove {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+}
+
+.settings-folder-remove:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+}
 .settings-hint {
   margin: 0;
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   line-height: 1.4;
 }
 
@@ -818,15 +893,15 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   flex: 1;
   padding: 8px 10px;
   font-size: 12px;
-  background: var(--panel-raised);
-  border: 1px solid var(--border-strong);
-  color: var(--text-dim);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
 }
-.storage-provider-btn:hover { border-color: var(--accent-border); color: var(--text); }
+.storage-provider-btn:hover { background: var(--surface-hover); color: var(--text); }
 .storage-provider-btn.active {
   background: var(--accent-tint);
-  border-color: var(--accent-border);
-  color: var(--accent-strong);
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 .storage-form {
@@ -839,19 +914,18 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   flex-direction: column;
   gap: 3px;
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .storage-field input {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   padding: 6px 8px;
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  background: var(--panel-raised);
+  background: var(--surface-raised);
 }
-.storage-field input:hover { border-color: var(--accent-border); }
-.storage-field input:focus { outline: none; border-color: var(--accent-border); }
+.storage-field input:hover { border-color: var(--text-muted); }
 .storage-field-port input { width: 90px; }
 
 .storage-actions-row {
@@ -890,8 +964,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   border-radius: 50%;
   flex: none;
 }
-.storage-dot-idle { background: var(--ok); }
-.storage-dot-syncing { background: var(--warn); }
+.storage-dot-idle { background: var(--text-secondary); }
+.storage-dot-syncing { background: var(--accent); }
 .storage-dot-error { background: var(--danger); }
 
 .storage-size-row {
@@ -940,7 +1014,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   height: 14px;
   flex: none;
   border-radius: 50%;
-  border: 2px solid var(--border-strong);
+  border: 2px solid var(--border-control);
   border-top-color: var(--accent);
   animation: diff-spin 0.7s linear infinite;
 }
@@ -958,16 +1032,14 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   gap: 6px;
 }
 .diff-section-title {
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text);
 }
 .diff-empty {
   margin: 0;
   font-size: 12px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   padding: 4px 8px;
 }
 .diff-list {
@@ -986,7 +1058,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
 }
-.diff-row:hover { background: var(--panel-raised); }
+.diff-row:hover { background: var(--surface-raised); }
 .diff-row input[type="checkbox"] {
   flex: none;
   width: 14px;
@@ -1000,11 +1072,11 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   height: 36px;
   border-radius: var(--radius-sm);
   object-fit: cover;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
 }
 .diff-thumb-empty {
-  background: linear-gradient(135deg, var(--panel-raised), var(--panel));
+  background: var(--surface-raised);
 }
 .diff-row-text {
   flex: 1;
@@ -1022,7 +1094,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .diff-row-meta {
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 .diff-delete-btn {
@@ -1045,56 +1117,57 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .diff-import-msg {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
 /* ─── Messages ──────────────────────────────────────────────────────────────── */
+/* State is carried by the copy and the tint, not by hue alone. */
 .msg-error {
   padding: 8px 10px;
-  background: var(--danger-bg);
-  border: 1px solid rgba(90, 20, 20, 0.5);
+  background: var(--danger-tint);
+  border: 1px solid var(--danger);
   border-radius: var(--radius-sm);
   color: var(--danger);
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .msg-warn {
   padding: 8px 10px;
-  background: var(--warn-bg);
-  border: 1px solid rgba(90, 64, 0, 0.5);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent);
   border-radius: var(--radius-sm);
-  color: var(--warn);
-  font-size: 12px;
+  color: var(--text);
+  font-size: var(--fs-small);
   line-height: 1.6;
 }
 
 .msg-warn code {
   background: rgba(0, 0, 0, 0.4);
   padding: 1px 4px;
-  border-radius: 3px;
-  font-size: 11px;
-  color: var(--accent-strong);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-micro);
+  color: var(--text);
 }
 
 .msg-ok {
   padding: 8px 10px;
-  background: var(--ok-bg);
-  border: 1px solid rgba(20, 83, 74, 0.5);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
-  color: var(--ok);
-  font-size: 12px;
+  color: var(--text);
+  font-size: var(--fs-small);
 }
 
 /* ─── Scrollbar ─────────────────────────────────────────────────────────────── */
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: var(--radius-sm); }
+::-webkit-scrollbar-thumb:hover { background: var(--border-control); }
 
 /* ─── Audio panel ───────────────────────────────────────────────────────────── */
 .audio-panel {
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 10px 12px;
@@ -1106,7 +1179,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ─── Sequence panel (light timeline, spec §4.3) ────────────────────────────── */
 .sequence-panel {
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 10px 12px;
@@ -1121,12 +1194,12 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   justify-content: space-between;
   gap: 10px;
 }
+/* Panel headings are part of the hierarchy, so they get the title step, not a
+   tracked uppercase label. */
 .sequence-title {
-  font-size: 11px;
+  font-size: var(--fs-md);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text);
 }
 .sequence-actions {
   display: flex;
@@ -1135,7 +1208,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sequence-empty {
   margin: 0;
   font-size: 12px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .sequence-list {
   list-style: none;
@@ -1151,7 +1224,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   gap: 8px;
   padding: 5px 8px;
   border-radius: var(--radius-sm);
-  background: var(--panel);
+  background: var(--surface);
   border: 1px solid var(--border);
 }
 .sequence-index {
@@ -1163,7 +1236,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   justify-content: center;
   border-radius: 50%;
   background: var(--accent-tint);
-  color: var(--accent-strong);
+  color: var(--accent);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
@@ -1179,7 +1252,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sequence-span {
   flex: none;
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 .sequence-item-actions {
@@ -1195,12 +1268,12 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   font-size: 9px;
   background: transparent;
   border: 1px solid var(--border);
-  color: var(--text-dim);
+  color: var(--text-secondary);
 }
-.seq-move:disabled { opacity: 0.3; cursor: default; }
+.seq-move:disabled { opacity: 0.3; }
 .sequence-total {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   align-self: flex-end;
 }
@@ -1210,7 +1283,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   gap: 10px;
   padding: 6px 8px;
   border-radius: var(--radius-sm);
-  background: var(--panel);
+  background: var(--surface);
   border: 1px solid var(--border);
 }
 .music-name {
@@ -1220,7 +1293,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
-  color: var(--accent-strong);
+  color: var(--accent);
 }
 .music-loop {
   flex: none;
@@ -1228,7 +1301,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   align-items: center;
   gap: 4px;
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
 }
 .sequence-panel .library-remove { opacity: 0.7; }
 .sequence-panel .library-remove:hover { opacity: 1; }
@@ -1241,16 +1314,14 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 
 .audio-panel-title {
-  font-size: 11px;
+  font-size: var(--fs-md);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text);
 }
 
 .audio-preparing {
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-style: italic;
 }
 
@@ -1283,7 +1354,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 
 .audio-track-name { color: var(--text); }
-.audio-track-meta { color: var(--text-faint); font-size: 11px; }
+.audio-track-meta { color: var(--text-muted); font-size: 11px; }
 
 .audio-track-volume {
   display: flex;
@@ -1302,11 +1373,11 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   background: transparent;
 }
 
-.audio-volume-slider:disabled { opacity: 0.3; cursor: default; }
+.audio-volume-slider:disabled { opacity: 0.3; }
 
 .audio-volume-pct {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   min-width: 36px;
   text-align: right;
@@ -1346,9 +1417,47 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   flex: none;
 }
 
+/* Load failure: the real error text plus exactly one way out of it. */
+.grid-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 32px 16px;
+}
+
+.grid-state .grid-empty { padding: 0; flex: none; }
+
+.grid-state-detail {
+  margin: 0;
+  max-width: 640px;
+  max-height: 160px;
+  overflow: auto;
+  font-family: monospace;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Skeleton tiles keep the real card shape, so the grid does not jump when rows
+   land. Deliberately static: no shimmer, so there is no motion to disable. */
+.grid-card-skeleton { pointer-events: none; }
+
+.skeleton-line {
+  height: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-hover);
+  margin-bottom: 6px;
+}
+
+.skeleton-line-short { width: 45%; }
+
+/* Empty state reads at the title step in secondary ink: a statement, not a whisper. */
 .grid-empty {
-  color: var(--text-faint);
-  font-size: 13px;
+  color: var(--text-secondary);
+  font-size: var(--fs-md);
   text-align: center;
   margin: 0;
   padding: 40px 16px;
@@ -1380,23 +1489,27 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   min-width: 0;
   border-radius: var(--radius-md);
   overflow: hidden;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   cursor: pointer;
-  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color 0.15s ease;
 }
 
 .grid-card:hover {
-  border-color: var(--accent-border);
-  transform: translateY(-2px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  border-color: var(--border-control);
+}
+
+/* Hover is a brightness step on the picture, not a lift: the translate-and-shadow
+   card hover is the SaaS tell this app is not allowed to have. */
+.grid-card:hover .grid-thumb {
+  filter: brightness(1.12);
 }
 
 .grid-thumb-wrap {
   position: relative;
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
 }
 
 .grid-thumb {
@@ -1404,10 +1517,12 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   height: 100%;
   object-fit: cover;
   display: block;
+  transition: filter 0.15s ease;
 }
 
+/* No thumbnail yet: a flat plate, not a gradient. */
 .grid-thumb-empty {
-  background: linear-gradient(135deg, var(--panel-raised), rgba(255, 255, 255, 0.02));
+  background: var(--surface-raised);
 }
 
 /* Favorite marker over the picture — the star action now lives in the
@@ -1417,9 +1532,9 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   top: 6px;
   left: 6px;
   padding: 1px 5px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   background: rgba(0, 0, 0, 0.7);
-  color: var(--warn);
+  color: var(--accent);
   font-size: 11px;
   line-height: 1.4;
   pointer-events: none;
@@ -1430,9 +1545,9 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   bottom: 6px;
   right: 6px;
   background: rgba(0, 0, 0, 0.78);
-  color: #fff;
+  color: var(--text);
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -1444,7 +1559,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 
 .grid-card-name {
-  font-size: 13px;
+  font-size: var(--fs-md);
   font-weight: 600;
   color: var(--text);
   overflow: hidden;
@@ -1452,16 +1567,16 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   white-space: nowrap;
   /* Clicking the name renames the clip instead of opening it. */
   cursor: text;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 
 .grid-card-name:hover {
-  color: var(--accent-strong);
+  color: var(--accent);
 }
 
 .grid-card-meta {
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   margin-top: 2px;
 }
@@ -1469,10 +1584,10 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .grid-card-rename-input {
   width: 100%;
   padding: 2px 6px;
-  font-size: 12px;
+  font-size: var(--fs-small);
   border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-border);
-  background: var(--panel-raised);
+  border: 1px solid var(--border-control);
+  background: var(--surface-raised);
   color: var(--text);
   box-sizing: border-box;
 }
@@ -1510,8 +1625,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   display: flex;
   flex-direction: column;
   gap: 1px;
-  background: var(--panel-solid);
-  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-md);
   box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
 }
@@ -1520,7 +1635,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   padding: 4px 8px 6px;
   font-size: 11px;
   font-weight: 600;
-  color: var(--text-faint);
+  color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1528,17 +1643,15 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .ctx-label {
   padding: 4px 8px 2px;
-  font-size: 10px;
+  font-size: var(--fs-micro);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .ctx-empty {
   padding: 2px 8px 4px;
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
 .ctx-item {
@@ -1552,24 +1665,23 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   background: transparent;
   border: none;
   border-radius: var(--radius-sm);
-  color: var(--text-dim);
+  color: var(--text-secondary);
   cursor: pointer;
 }
 
 .ctx-item:hover:not(:disabled) {
-  background: var(--panel-hover);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
 .ctx-item:disabled {
   opacity: 0.4;
-  cursor: default;
 }
 
-.ctx-item-danger { color: var(--out-color); }
+.ctx-item-danger { color: var(--danger); }
 .ctx-item-danger:hover:not(:disabled) {
-  background: rgba(251, 113, 133, 0.14);
-  color: var(--out-color);
+  background: var(--danger-tint);
+  color: var(--danger);
 }
 
 .ctx-icon {
@@ -1577,10 +1689,10 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   flex: none;
   text-align: center;
   font-size: 12px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 
-.ctx-icon.on { color: var(--warn); }
+.ctx-icon.on { color: var(--accent); }
 
 .ctx-sep {
   height: 1px;
@@ -1617,7 +1729,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   cursor: pointer;
 }
 
@@ -1633,7 +1745,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   flex-direction: column;
   gap: 2px;
   font-size: 12px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
 }
 
 .delete-option-text strong {
@@ -1650,28 +1762,19 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 
 .btn-danger {
-  background: var(--out-color);
-  border: 1px solid var(--out-color);
-  color: #2b0210;
+  background: var(--danger);
+  border: 1px solid var(--danger);
+  color: var(--on-danger);
   padding: 7px 16px;
   font-weight: 600;
 }
 
 .btn-danger:hover {
-  filter: brightness(1.08);
-  background: var(--out-color);
+  background: var(--danger-dim);
+  border-color: var(--danger-dim);
 }
 
-/* ─── Keyboard focus for the controls that only had glyph hover states ─────── */
-/* Cards are keyboard targets, so they need the same ring every other control has. */
-.grid-card:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 2px;
-}
+/* Focus rings for cards, timeline handles and every other control come from the
+   single :focus-visible rule in theme.css; per-component copies are gone so a
+   control cannot silently ship without a ring. */
 
-/* The timeline handles are focusable sliders, so give them a visible focus ring. */
-.tl-handle:focus-visible {
-  outline: 2px solid var(--accent-border);
-  outline-offset: 1px;
-  border-radius: var(--radius-sm);
-}

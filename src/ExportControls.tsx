@@ -38,7 +38,7 @@ export default function ExportControls({
   return (
     <div className="trim-controls" data-testid="trim-controls">
       <span className="trim-readout">
-        {inPoint !== null ? inPoint.toFixed(2) + "s" : "—"} → {outPoint !== null ? outPoint.toFixed(2) + "s" : "—"}
+        {inPoint !== null ? inPoint.toFixed(2) + "s" : "n/a"} → {outPoint !== null ? outPoint.toFixed(2) + "s" : "n/a"}
         {inPoint !== null && outPoint !== null
           ? ` · ${(outPoint - inPoint).toFixed(2)}s`
           : ""}

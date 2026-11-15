@@ -51,6 +51,11 @@ function App() {
   const [outPoint, setOutPoint] = useState<number | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [library, setLibrary] = useState<ClipRow[]>([]);
+  // `library` starts empty, so an empty result and a failed query must be told
+  // apart explicitly: without these two the grid shows "no clips" while loading
+  // and after an error, which is a lie in two different directions.
+  const [libraryState, setLibraryState] = useState<"loading" | "ready" | "error">("loading");
+  const [libraryError, setLibraryError] = useState<string | null>(null);
   const [folders, setFolders] = useState<Folder[]>([]);
   const [activeView, setActiveView] = useState<LibraryView>({ kind: "all" });
   const [creatingFolder, setCreatingFolder] = useState(false);
@@ -142,6 +147,8 @@ function App() {
   // Fetch the clips for the given filter view from the backend. Each view maps
   // to a dedicated query so folder/unsorted membership stays server-authoritative.
   async function loadView(view: LibraryView) {
+    setLibraryState("loading");
+    setLibraryError(null);
     try {
       let rows: ClipRow[];
       switch (view.kind) {
@@ -159,8 +166,11 @@ function App() {
           break;
       }
       setLibrary(rows);
+      setLibraryState("ready");
     } catch (err) {
       console.error("Failed to load library view:", err);
+      setLibraryError(String(err));
+      setLibraryState("error");
     }
   }
 
@@ -398,7 +408,7 @@ function App() {
     }
     if (path && shouldTryProxy(proxyPath)) {
       setVideoError(null);
-      setProxyStatus("This format won't play natively — building a compatible preview…");
+      setProxyStatus("This format won't play natively. Building a compatible preview…");
       ensureProxy(path)
         .then(pp => {
           setProxyPath(pp);
@@ -1034,6 +1044,9 @@ function App() {
       )}
       <LibraryGrid
         library={library}
+        loading={libraryState === "loading"}
+        error={libraryError}
+        onRetry={() => loadView(activeView)}
         folders={folders}
         activeView={activeView}
         onSelectView={setActiveView}
@@ -1134,7 +1147,14 @@ function App() {
                   preload="metadata"
                   className="video-player"
                   draggable={false}
-                  style={{ "--video-max-height": `${videoHeight.size}vh` } as React.CSSProperties}
+                  style={
+                    {
+                      "--video-max-height": `${videoHeight.size}vh`,
+                      /* Reserve the clip's real shape from the probe, so opening
+                         the popup does not reflow the stage or the panels below it. */
+                      ...(meta ? { aspectRatio: `${meta.width} / ${meta.height}` } : {}),
+                    } as React.CSSProperties
+                  }
                   onClick={togglePlay}
                   onLoadedMetadata={onVideoLoadedMetadata}
                   onTimeUpdate={onVideoTimeUpdate}

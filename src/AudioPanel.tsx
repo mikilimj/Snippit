@@ -53,7 +53,7 @@ export default function AudioPanel({ meta, configs, preparingMsg, onChange }: Pr
                 className="audio-volume-slider"
               />
               <span className="audio-volume-pct">
-                {cfg.enabled ? `${Math.round(cfg.volume * 100)}%` : "—"}
+                {cfg.enabled ? `${Math.round(cfg.volume * 100)}%` : "n/a"}
               </span>
             </div>
           </div>

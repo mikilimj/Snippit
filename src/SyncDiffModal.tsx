@@ -289,7 +289,7 @@ export function SyncDiffModal({
             <>
               <DiffSection title="On server, not on this PC">
                 {state.diff.remoteOnly.length === 0 ? (
-                  <p className="diff-empty">Nothing — the server matches this PC.</p>
+                  <p className="diff-empty">Nothing: the server matches this PC.</p>
                 ) : (
                   <ul className="diff-list">
                     {state.diff.remoteOnly.map(f => (
@@ -323,7 +323,7 @@ export function SyncDiffModal({
 
               <DiffSection title="On this PC, not on server">
                 {state.diff.localOnly.length === 0 ? (
-                  <p className="diff-empty">Nothing — this PC matches the server.</p>
+                  <p className="diff-empty">Nothing: this PC matches the server.</p>
                 ) : (
                   <ul className="diff-list">
                     {state.diff.localOnly.map(rel => {
@@ -341,7 +341,7 @@ export function SyncDiffModal({
                               {row?.displayName ?? displayNameFor(rel, null)}
                             </span>
                             <span className="diff-row-meta">
-                              {row ? formatDate(row.addedAt) : "—"}
+                              {row ? formatDate(row.addedAt) : "n/a"}
                             </span>
                           </div>
                         </li>

@@ -47,7 +47,7 @@ export default function DeleteClipDialog({ entry, canRemoveOnly, onCancel, onCon
               <span>
                 {canRemoveOnly
                   ? "The file stays where it is on disk."
-                  : "Not available for clips in your Clips folder — Snippit would just index the file again."}
+                  : "Not available for clips in your Clips folder: Snippit would just index the file again."}
               </span>
             </span>
           </label>
@@ -62,7 +62,7 @@ export default function DeleteClipDialog({ entry, canRemoveOnly, onCancel, onCon
             />
             <span className="delete-option-text">
               <strong>Delete the file from disk</strong>
-              <span>Permanent — the video is erased and removed from Snippit.</span>
+              <span>Permanent: the video is erased and removed from Snippit.</span>
             </span>
           </label>
         </div>

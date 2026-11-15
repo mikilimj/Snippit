@@ -1,5 +1,5 @@
-/* Aurora blob visuals live in theme.css (.aurora-blob*) — shared with the
-   editor's empty state so setup flows visually into the app. */
+/* First-run setup. Shares the editor's tokens so setup flows into the app without
+   a visual seam, and it is the one full-window surface, so it owns the stage. */
 
 .wiz-stage {
   position: fixed;
@@ -12,6 +12,8 @@
   overflow: hidden;
 }
 
+/* Solid panel, no blur: the shell is matte by design, and depth comes from the
+   single modal shadow rather than from glass. */
 .wiz-panel {
   position: relative;
   z-index: 2;
@@ -19,43 +21,45 @@
   max-width: calc(100vw - 40px);
   padding: 32px 30px;
   border-radius: var(--radius-lg);
-  background: var(--panel-glass);
-  backdrop-filter: blur(18px);
+  background: var(--surface);
   border: 1px solid var(--border);
-  box-shadow: 0 20px 60px rgba(0, 0, 0, .5);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
   color: var(--text);
 }
 
 .wiz-logo {
   width: 56px;
   height: 56px;
-  border-radius: 14px;
+  border-radius: var(--radius-lg);
   display: block;
   margin: 0 auto 14px;
 }
 
+/* Progress dots: the active step is the accent, the rest are control-strength grey. */
 .wiz-dots { display: flex; gap: 8px; justify-content: center; margin-bottom: 22px; }
-.wiz-dot { width: 7px; height: 7px; border-radius: 50%; background: rgba(255, 255, 255, .25); }
-.wiz-dot.active { background: #a78bfa; width: 20px; border-radius: 4px; }
+.wiz-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--border-control); }
+.wiz-dot.active { background: var(--accent); width: 20px; border-radius: var(--radius-sm); }
 
-.wiz-title { font-size: 19px; font-weight: 600; margin-bottom: 8px; text-align: center; }
-.wiz-desc { font-size: 13px; color: rgba(255, 255, 255, .65); text-align: center; margin-bottom: 22px; line-height: 1.5; }
+.wiz-title { font-size: var(--fs-lg); font-weight: 600; margin-bottom: 8px; text-align: center; }
+.wiz-desc { font-size: var(--fs-base); color: var(--text-secondary); text-align: center; margin-bottom: 22px; line-height: 1.5; }
 
 .wiz-pickbox {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, .06);
-  border: 1px solid rgba(255, 255, 255, .1);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
   margin-bottom: 14px;
 }
 
+/* Paths are read character by character (a typo in a folder name is the failure
+   mode), so this is the one place a data face is allowed. */
 .wiz-path {
   flex: 1;
-  font-size: 12px;
-  color: rgba(255, 255, 255, .55);
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
   font-family: monospace;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -64,28 +68,29 @@
 
 .wiz-btn-choose {
   padding: 7px 14px;
-  border-radius: 8px;
-  background: rgba(167, 139, 250, .18);
-  color: #c4b5fd;
-  font-size: 12px;
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  color: var(--text);
+  font-size: var(--fs-small);
   font-weight: 600;
-  border: 1px solid rgba(167, 139, 250, .3);
+  border: 1px solid var(--border-control);
   white-space: nowrap;
   cursor: pointer;
 }
-.wiz-btn-choose:hover { background: rgba(167, 139, 250, .28); }
+.wiz-btn-choose:hover { background: var(--surface-hover); }
 
+/* Amber is the warning hue in this palette; red stays reserved for failures. */
 .wiz-warning {
-  font-size: 12px;
-  color: #ddaa44;
-  background: rgba(90, 64, 0, .25);
-  border: 1px solid rgba(90, 64, 0, .5);
-  border-radius: 8px;
+  font-size: var(--fs-small);
+  color: var(--text);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-md);
   padding: 8px 10px;
   margin-bottom: 18px;
   line-height: 1.5;
 }
-.wiz-warning.wiz-error { color: #ff8080; background: rgba(90, 20, 20, .25); border-color: rgba(90, 20, 20, .5); }
+.wiz-warning.wiz-error { color: var(--danger); background: var(--danger-tint); border-color: var(--danger); }
 
 .wiz-modes { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
 
@@ -94,15 +99,15 @@
   align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, .04);
-  border: 1px solid rgba(255, 255, 255, .08);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
   cursor: pointer;
 }
-.wiz-mode-option.selected { border-color: #a78bfa; background: rgba(167, 139, 250, .12); }
-.wiz-mode-option input[type="radio"] { margin-top: 3px; accent-color: #a78bfa; }
-.wiz-mode-title { font-size: 13px; font-weight: 600; color: #fff; }
-.wiz-mode-desc { font-size: 11px; color: rgba(255, 255, 255, .55); margin-top: 2px; }
+.wiz-mode-option.selected { border-color: var(--accent); background: var(--accent-tint); }
+.wiz-mode-option input[type="radio"] { margin-top: 3px; accent-color: var(--accent); }
+.wiz-mode-title { font-size: var(--fs-base); font-weight: 600; color: var(--text); }
+.wiz-mode-desc { font-size: var(--fs-micro); color: var(--text-secondary); margin-top: 2px; }
 
 .wiz-restore-list {
   list-style: none;
@@ -120,13 +125,13 @@
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, .04);
-  border: 1px solid rgba(255, 255, 255, .08);
+  border-radius: var(--radius-md);
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
   cursor: pointer;
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
-.wiz-restore-row input[type="checkbox"] { accent-color: #a78bfa; }
+.wiz-restore-row input[type="checkbox"] { accent-color: var(--accent); }
 
 .wiz-restore-name {
   flex: 1;
@@ -134,35 +139,35 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: #fff;
+  color: var(--text);
 }
 
-.wiz-restore-size { color: rgba(255, 255, 255, .55); font-size: 11px; }
+.wiz-restore-size { color: var(--text-secondary); font-size: var(--fs-micro); }
 
 .wiz-nav { display: flex; justify-content: space-between; align-items: center; }
 .wiz-nav-single { justify-content: center; }
 
+/* Back is a step, not an action: text-only, no border. */
 .wiz-back {
-  font-size: 13px;
-  color: rgba(255, 255, 255, .5);
+  font-size: var(--fs-base);
+  color: var(--text-secondary);
   background: transparent;
   border: none;
   cursor: pointer;
   padding: 6px 4px;
 }
-.wiz-back:hover { color: rgba(255, 255, 255, .8); }
-.wiz-back:disabled { opacity: .4; cursor: default; }
+.wiz-back:hover { color: var(--text); }
+.wiz-back:disabled { opacity: 0.4; }
 
 .wiz-next {
   padding: 10px 22px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #8b5cf6, #6366f1);
-  color: #fff;
-  font-size: 13px;
+  border-radius: var(--radius-md);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--fs-base);
   font-weight: 600;
-  border: none;
-  box-shadow: 0 8px 20px rgba(99, 102, 241, .35);
+  border: 1px solid var(--accent);
   cursor: pointer;
 }
-.wiz-next:hover { filter: brightness(1.08); }
-.wiz-next:disabled { opacity: .4; cursor: default; filter: none; box-shadow: none; }
+.wiz-next:hover { background: var(--accent-dim); border-color: var(--accent-dim); }
+.wiz-next:disabled { opacity: 0.55; }

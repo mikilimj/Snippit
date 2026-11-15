@@ -5,9 +5,15 @@ import { clipRelName } from "./libraryPaths";
 import { useRenameDraft } from "./useRenameDraft";
 import FolderRail from "./FolderRail";
 import ClipContextMenu from "./ClipContextMenu";
+import { Icon } from "./Icon";
 
 interface LibraryGridProps {
   library: ClipRow[];
+  /** True while the view's query is in flight, so the grid can hold its shape. */
+  loading: boolean;
+  /** Real error text from the failed query, or null. */
+  error: string | null;
+  onRetry: () => void;
   // Folder rail
   folders: Folder[];
   activeView: LibraryView;
@@ -41,6 +47,9 @@ interface LibraryGridProps {
 
 export default function LibraryGrid({
   library,
+  loading,
+  error,
+  onRetry,
   folders,
   activeView,
   onSelectView,
@@ -143,24 +152,48 @@ export default function LibraryGrid({
           <button
             className="btn-sm"
             title="Re-scan watched folders"
+            aria-label="Re-scan watched folders"
             onClick={onRescan}
           >
-            ⟳
+            <Icon name="refresh" />
           </button>
-          <button className="btn-sm" title="Settings" onClick={onSettings}>
-            ⚙
+          <button
+            className="btn-sm"
+            title="Settings"
+            aria-label="Settings"
+            onClick={onSettings}
+          >
+            <Icon name="settings" />
           </button>
           <button className="btn-sm" onClick={onPickClip}>+ Open</button>
         </div>
       </div>
-      {library.length === 0 ? (
+      {error ? (
+        <div className="grid-state">
+          <p className="grid-empty">Couldn't load the library.</p>
+          <pre className="grid-state-detail">{error}</pre>
+          <button onClick={onRetry}>Try again</button>
+        </div>
+      ) : loading ? (
+        <div className="grid-cards" aria-busy="true" aria-label="Loading clips">
+          {[0, 1, 2, 3, 4, 5].map(i => (
+            <div className="grid-card grid-card-skeleton" key={i}>
+              <div className="grid-thumb-wrap" />
+              <div className="grid-card-body">
+                <div className="skeleton-line" />
+                <div className="skeleton-line skeleton-line-short" />
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : library.length === 0 ? (
         <p className="grid-empty">
           {activeView.kind === "all"
             ? "Open a clip to add it here."
             : activeView.kind === "favorites"
-              ? "No favorites yet — right-click a clip to add one."
+              ? "No favorites yet. Right-click a clip to add one."
               : activeView.kind === "unsorted"
-                ? "Nothing unsorted — every clip is filed away."
+                ? "Nothing unsorted: every clip is filed away."
                 : "No clips in this folder yet."}
         </p>
       ) : (

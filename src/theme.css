@@ -1,48 +1,74 @@
-/* ─── Snippit "Midnight aurora" theme tokens ────────────────────────────────
-   Single source of truth for the visual language introduced by the first-run
-   wizard, shared by the wizard and the editor. Dark-only by design. */
+/* ─── Snippit instrument tokens ────────────────────────────────────────────────
+   Design Read: desktop highlight-trimming tool for gamers sharing clips, in an
+   achromatic instrument language with one amber accent.
+   Dial: ENERGY 1 / RHYTHM 2 / MOTION 1.
+
+   Why achromatic: the user is judging colour in the clip, so any hue in the shell
+   shifts how the video reads. Chroma is 0.000 on every surface; the accent is the
+   only saturated thing that is not the clip itself.
+
+   Why amber: it reads as hardware (VU meter, tape deck) rather than app chrome, and
+   it keeps red free for destructive actions.
+
+   Why dark only: post-session, monitor-lit room. Light mode is not deferred work, it
+   is the wrong tool for this job.
+
+   Authority: PRODUCT.md and docs/design/shell-redesign-brief.md. The ratios in the
+   comments are measured with WCAG relative luminance against the surface named,
+   not asserted. */
 
 :root {
-  /* Surfaces */
-  --bg: #06060a;
-  --panel-glass: rgba(15, 15, 22, 0.55);
-  --panel-solid: #0f0f16;
-  --panel-raised: rgba(255, 255, 255, 0.04);
-  --panel-hover: rgba(255, 255, 255, 0.07);
+  /* Surfaces: darkest to lightest. Video sits on --stage so nothing competes. */
+  --stage: #000000;
+  --bg: #090909;
+  --surface: #121212;
+  --surface-raised: #1d1d1d;
+  --surface-hover: #262626;
 
-  /* Lines */
-  --border: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.14);
+  /* Lines: --border is decorative (hairline separators); --border-control is the
+     only value allowed on a form-control boundary: 3.35:1 on --surface-raised,
+     3.73:1 on --surface, 3.96:1 on --bg (WCAG 1.4.11 needs 3:1). */
+  --border: #2e2e2e;
+  --border-control: #6f6f6f;
 
-  /* Ink */
-  --text: #ffffff;
-  --text-dim: rgba(255, 255, 255, 0.65);
-  --text-faint: rgba(255, 255, 255, 0.4);
+  /* Ink: 17.2:1, 9.4:1 and 6.0:1 on --surface. The muted tier is body-safe, which
+     the old --text-faint (40% white, 3.7:1) was not. */
+  --text: #f5f5f5;
+  --text-secondary: #b7b7b7;
+  --text-muted: #929292;
 
-  /* Accent (violet) */
-  --accent: #a78bfa;
-  --accent-strong: #c4b5fd;
-  --accent-tint: rgba(167, 139, 250, 0.14);
-  --accent-border: rgba(167, 139, 250, 0.3);
-  --grad-primary: linear-gradient(135deg, #8b5cf6, #6366f1);
-  --grad-shadow: 0 8px 20px rgba(99, 102, 241, 0.35);
+  /* Accent: primary action, current selection, trim range, focus. Nothing else. */
+  --accent: #f0b135;
+  --accent-dim: #c8942d;
+  --on-accent: #181003;
+  --accent-tint: rgba(240, 177, 53, 0.14);
+  --accent-range: rgba(240, 177, 53, 0.2);
 
-  /* Trim semantics — aurora family, not stock green/red */
-  --in-color: #2dd4bf;
-  --out-color: #fb7185;
+  /* Destructive only. Never reused for decoration, hover states or trim points. */
+  --danger: #ef675c;
+  --danger-dim: #cf5449;
+  --on-danger: #180a08;
+  --danger-tint: rgba(239, 103, 92, 0.14);
 
-  /* Feedback */
-  --ok: #5eead4;
-  --ok-bg: rgba(20, 83, 74, 0.25);
-  --warn: #ddaa44;
-  --warn-bg: rgba(90, 64, 0, 0.25);
-  --danger: #ff8080;
-  --danger-bg: rgba(90, 20, 20, 0.25);
+  /* One ring for every focusable element. Outline rather than box-shadow because
+     .clip-modal and .grid-card clip overflow, and a shadow ring would be cut off. */
+  --focus-ring: 2px solid var(--accent);
+  --focus-offset: 2px;
 
-  /* Shape */
-  --radius-sm: 8px;
-  --radius-md: 10px;
-  --radius-lg: 16px;
+  /* Fixed type scale, ratio ~1.15. No clamp(): fluid type fights a resizable window.
+     --fs-md is the title/panel step; --fs-xl is reserved for the empty-state heading,
+     which arrives with the library phase (nothing else in the app may use it). */
+  --fs-micro: 11px;
+  --fs-small: 12px;
+  --fs-base: 13px;
+  --fs-md: 15px;
+  --fs-lg: 19px;
+  --fs-xl: 25px;
+
+  /* Closed radius set: 4 for inline chips, 6 for controls, 10 for panels. */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
 
   /* Custom window chrome height (src/TitleBar.tsx) — screens offset against it. */
   --titlebar-h: 32px;
@@ -69,22 +95,38 @@ html, body, #root {
 
 *, *::before, *::after { box-sizing: border-box; }
 
-/* ─── Aurora backdrop (wizard + editor empty state) ─────────────────────────── */
-.aurora-blob {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(45px);
-  pointer-events: none;
+/* ─── Base interaction layer ──────────────────────────────────────────────────
+   Cross-cutting affordances live here so no component has to restate them. */
+
+button,
+select,
+summary,
+label[for],
+input[type="checkbox"],
+input[type="range"] {
+  cursor: pointer;
 }
 
-.aurora-blob-1 { width: 280px; height: 280px; background: #312e81; opacity: .5;  top: -70px;    left: -50px;  animation: auroraFloatA 10s ease-in-out infinite; }
-.aurora-blob-2 { width: 250px; height: 250px; background: #164e63; opacity: .45; bottom: -70px; right: -40px; animation: auroraFloatB 12s ease-in-out infinite; }
-.aurora-blob-3 { width: 200px; height: 200px; background: #4a044e; opacity: .4;  top: 60px;     right: 40px;  animation: auroraFloatC 8s  ease-in-out infinite; }
+button:disabled,
+select:disabled,
+input:disabled,
+textarea:disabled {
+  cursor: not-allowed;
+}
 
-@keyframes auroraFloatA { 0%, 100% { transform: translate(0, 0); } 50% { transform: translate(40px, 30px); } }
-@keyframes auroraFloatB { 0%, 100% { transform: translate(0, 0); } 50% { transform: translate(-30px, -20px); } }
-@keyframes auroraFloatC { 0%, 100% { transform: translate(0, 0); } 50% { transform: translate(-20px, 40px); } }
+:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-offset);
+}
 
+/* Motion conveys state only, and never runs for a user who asked it not to. */
 @media (prefers-reduced-motion: reduce) {
-  .aurora-blob-1, .aurora-blob-2, .aurora-blob-3 { animation: none; }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
