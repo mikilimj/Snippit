@@ -1,5 +1,5 @@
 import { useState, useRef } from "react";
-import type { ClipRow, Folder } from "./api";
+import { mediaUrl, type ClipRow, type Folder } from "./api";
 import type { LibraryView } from "./libraryView";
 import FolderRail from "./FolderRail";
 import ClipCardActions from "./ClipCardActions";
@@ -34,7 +34,7 @@ interface LibraryGridProps {
   onRenameClip: (id: number, name: string) => void;
   onDeleteFromServer: (e: React.MouseEvent, entry: ClipRow) => void;
   // Infra
-  mediaPort: number | null;
+  mediaEndpoint: string | null;
   storageProvider: string | null;
   syncedRels: Set<string>;
   appRoot: string | null | undefined;
@@ -64,7 +64,7 @@ export default function LibraryGrid({
   onRemoveFromCurrentFolder,
   onRenameClip,
   onDeleteFromServer,
-  mediaPort,
+  mediaEndpoint,
   storageProvider,
   syncedRels,
   appRoot,
@@ -157,10 +157,10 @@ export default function LibraryGrid({
               title={entry.path}
             >
               <div className="grid-thumb-wrap">
-                {entry.thumbnailPath && mediaPort ? (
+                {entry.thumbnailPath && mediaEndpoint ? (
                   <img
                     className="grid-thumb"
-                    src={`http://127.0.0.1:${mediaPort}/file?path=${encodeURIComponent(entry.thumbnailPath)}`}
+                    src={mediaUrl(mediaEndpoint, entry.thumbnailPath)}
                     alt=""
                     loading="lazy"
                   />

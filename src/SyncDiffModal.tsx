@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  mediaUrl,
   storageScanDiff,
   storageImportClips,
   storageDeleteRemote,
@@ -9,10 +10,6 @@ import {
   type SyncDiffResult,
 } from "./api";
 import { formatSize, formatDate, displayNameFor } from "./syncDiff";
-
-function mediaUrl(mediaPort: number | null, path: string): string | undefined {
-  return mediaPort ? `http://127.0.0.1:${mediaPort}/file?path=${encodeURIComponent(path)}` : undefined;
-}
 
 // `localOnly` rel-names are `/`-separated paths relative to the watched Clips/
 // folder (same shape as `remoteOnly[].path`) — never an absolute path, so they
@@ -43,11 +40,11 @@ type LoadState =
 function DiffThumb({
   rel,
   localPath,
-  mediaPort,
+  mediaEndpoint,
 }: {
   rel: string | null; // set => lazily fetch this remote thumb when visible
   localPath: string | null; // pre-known local thumbnail, if any
-  mediaPort: number | null;
+  mediaEndpoint: string | null;
 }) {
   const [resolved, setResolved] = useState<string | null>(localPath);
   const [failed, setFailed] = useState(false);
@@ -79,7 +76,7 @@ function DiffThumb({
     };
   }, [rel, resolved, failed]);
 
-  const url = resolved ? mediaUrl(mediaPort, resolved) : undefined;
+  const url = resolved ? mediaUrl(mediaEndpoint, resolved) : undefined;
   if (url) {
     return <img className="diff-thumb" src={url} alt="" loading="lazy" />;
   }
@@ -99,12 +96,12 @@ export function SyncDiffModal({
   onClose,
   onImported,
   library,
-  mediaPort,
+  mediaEndpoint,
 }: {
   onClose: () => void;
   onImported: () => void;
   library: ClipRow[];
-  mediaPort: number | null;
+  mediaEndpoint: string | null;
 }) {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [selectedRemote, setSelectedRemote] = useState<Set<string>>(new Set());
@@ -299,7 +296,7 @@ export function SyncDiffModal({
                           checked={selectedRemote.has(f.path)}
                           onChange={() => toggleRemote(f.path)}
                         />
-                        <DiffThumb rel={f.path} localPath={null} mediaPort={mediaPort} />
+                        <DiffThumb rel={f.path} localPath={null} mediaEndpoint={mediaEndpoint} />
                         <div className="diff-row-text">
                           <span className="diff-row-name" title={f.path}>
                             {displayNameFor(f.path, null)}
@@ -335,7 +332,7 @@ export function SyncDiffModal({
                             checked={selectedLocal.has(rel)}
                             onChange={() => toggleLocal(rel)}
                           />
-                          <DiffThumb rel={null} localPath={row?.thumbnailPath ?? null} mediaPort={mediaPort} />
+                          <DiffThumb rel={null} localPath={row?.thumbnailPath ?? null} mediaEndpoint={mediaEndpoint} />
                           <div className="diff-row-text">
                             <span className="diff-row-name" title={rel}>
                               {row?.displayName ?? displayNameFor(rel, null)}

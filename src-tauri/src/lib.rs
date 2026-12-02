@@ -15,6 +15,7 @@ use export::{
     compute_target_bitrates, parse_progress_line, validate_trim, ExportDevice, MusicOverlay,
     Segment, SequenceTarget, TrackConfig,
 };
+use media_server::{GeneratedKind, MediaAccess};
 use probe::{parse_ffprobe_json, ClipMeta};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -24,14 +25,41 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
-struct MediaPort(u16);
+struct MediaEndpoint(String);
 
 #[tauri::command]
-fn get_media_port(state: tauri::State<MediaPort>) -> u16 {
-    state.0
+fn get_media_endpoint(state: tauri::State<MediaEndpoint>) -> String {
+    state.0.clone()
+}
+
+const MEDIA_ACCESS_DENIED: &str = "Open this clip or add it to the library first.";
+
+#[tauri::command]
+async fn pick_video_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let dialog_app = app.clone();
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .add_filter("Video", setup::VIDEO_EXTENSIONS)
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let path = selected.into_path().map_err(|e| e.to_string())?;
+    let path = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "The selected video path contains unsupported characters.".to_string())?;
+    app.state::<Arc<MediaAccess>>().select_video(&path)?;
+    Ok(Some(path))
 }
 
 // ── Export encode device (GPU acceleration, 2026-07-05 design) ─────────────────
@@ -183,11 +211,14 @@ async fn probe_path(app: &tauri::AppHandle, path: &str) -> Result<ClipMeta, Stri
 
 #[tauri::command]
 async fn probe_clip(app: tauri::AppHandle, path: String) -> Result<ClipMeta, String> {
-    probe_path(&app, &path).await
+    let target = app
+        .state::<Arc<MediaAccess>>()
+        .source(&path)
+        .ok_or(MEDIA_ACCESS_DENIED)?;
+    probe_path(&app, &target.to_string_lossy()).await
 }
 
-/// Extract individual audio tracks to temp M4A files so the frontend can play
-/// them as separate <audio> elements for per-track live volume control.
+/// Extract individual audio tracks to temp M4A files for chunked preview audio.
 /// Returns one absolute path per requested stream index, in the same order.
 /// Reuses cached temp files if the same clip was prepared before.
 #[tauri::command]
@@ -196,6 +227,9 @@ async fn prepare_audio_tracks(
     path: String,
     stream_indices: Vec<u32>,
 ) -> Result<Vec<String>, String> {
+    let access = app.state::<Arc<MediaAccess>>();
+    let target = access.source(&path).ok_or(MEDIA_ACCESS_DENIED)?;
+    let input = target.to_string_lossy();
     let tmp_dir = std::env::temp_dir();
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
@@ -215,7 +249,7 @@ async fn prepare_audio_tracks(
                 .map_err(|e| e.to_string())?
                 .args([
                     "-y",
-                    "-i", &path,
+                    "-i", &input,
                     "-map", &format!("0:{idx}"),
                     "-vn",
                     "-c:a", "aac",
@@ -234,6 +268,7 @@ async fn prepare_audio_tracks(
             }
         }
 
+        access.register_generated(&out_str, Some(&path), GeneratedKind::Audio)?;
         results.push(out_str);
     }
     Ok(results)
@@ -255,6 +290,10 @@ async fn audio_chunk(
     if !(start.is_finite() && dur.is_finite() && dur > 0.0) {
         return Err(format!("invalid chunk window: start={start} dur={dur}"));
     }
+    let input = app
+        .state::<Arc<MediaAccess>>()
+        .audio(&path)
+        .ok_or(MEDIA_ACCESS_DENIED)?;
     // ffmpeg writes the WAV to a unique temp file which is read back and
     // deleted. NEVER capture it from stdout: the shell plugin collects stdout
     // line by line and re-joins with '\n', which corrupts binary PCM into
@@ -271,7 +310,12 @@ async fn audio_chunk(
         .shell()
         .sidecar("ffmpeg")
         .map_err(|e| e.to_string())?
-        .args(media::build_audio_chunk_args(&path, start.max(0.0), dur, &out_str))
+        .args(media::build_audio_chunk_args(
+            &input.to_string_lossy(),
+            start.max(0.0),
+            dur,
+            &out_str,
+        ))
         .output()
         .await
         .map_err(|e| e.to_string())?;
@@ -294,6 +338,8 @@ async fn audio_chunk(
 /// OS mixer and the app is left with exactly one — the AudioContext's.
 #[tauri::command]
 async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let access = app.state::<Arc<MediaAccess>>();
+    let (source, input) = access.video(&path).ok_or(MEDIA_ACCESS_DENIED)?;
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     // Cached beside the proxies when the library exists; temp dir otherwise.
     let cache = match setup::read_pointer_file(&config_dir) {
@@ -301,17 +347,18 @@ async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<Strin
         None => std::env::temp_dir(),
     };
     let _ = std::fs::create_dir_all(&cache);
-    let mtime = file_mtime_unix(std::path::Path::new(&path));
+    let mtime = file_mtime_unix(&input);
     let out = media::video_only_path(&cache, &path, mtime);
     let out_str = out.to_string_lossy().to_string();
     if out.exists() {
+        access.register_generated(&out_str, Some(&source), GeneratedKind::Video)?;
         return Ok(out_str); // reuse the cached remux
     }
     let result = app
         .shell()
         .sidecar("ffmpeg")
         .map_err(|e| e.to_string())?
-        .args(media::build_video_only_args(&path, &out_str))
+        .args(media::build_video_only_args(&input.to_string_lossy(), &out_str))
         .output()
         .await
         .map_err(|e| e.to_string())?;
@@ -320,6 +367,7 @@ async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<Strin
         let _ = std::fs::remove_file(&out);
         return Err(String::from_utf8_lossy(&result.stderr).to_string());
     }
+    access.register_generated(&out_str, Some(&source), GeneratedKind::Video)?;
     Ok(out_str)
 }
 
@@ -911,6 +959,9 @@ fn add_to_library(
     path: String,
     meta: ClipMeta,
 ) -> Result<library::ClipRow, String> {
+    app.state::<Arc<MediaAccess>>()
+        .source(&path)
+        .ok_or(MEDIA_ACCESS_DENIED)?;
     let conn = open_library(&app)?;
     library::upsert_clip(&conn, &path, &meta, None)
 }
@@ -993,18 +1044,20 @@ fn list_unsorted_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>,
 /// can't play the original natively; the original is still used for export.
 #[tauri::command]
 async fn ensure_proxy(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let access = app.state::<Arc<MediaAccess>>();
+    let input = access.source(&path).ok_or(MEDIA_ACCESS_DENIED)?;
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
     let cache = std::path::Path::new(&root).join("Cache").join("proxies");
     let _ = std::fs::create_dir_all(&cache);
-    let mtime = file_mtime_unix(std::path::Path::new(&path));
+    let mtime = file_mtime_unix(&input);
     let proxy = media::proxy_path(&cache, &path, mtime);
     let proxy_str = proxy.to_string_lossy().to_string();
-    if proxy.exists() {
-        return Ok(proxy_str); // reuse the cached proxy
+    if !proxy.exists() {
+        generate_proxy(&app, &input.to_string_lossy(), &proxy_str).await?;
     }
-    generate_proxy(&app, &path, &proxy_str).await?;
+    access.register_generated(&proxy_str, Some(&path), GeneratedKind::Video)?;
     Ok(proxy_str)
 }
 
@@ -2118,13 +2171,20 @@ async fn storage_delete_remote(app: tauri::AppHandle, rel_name: String) -> Resul
 async fn storage_download_thumb(app: tauri::AppHandle, rel_name: String) -> Result<String, String> {
     let (root, base) = require_connection(&app)?;
     let cfg = rclone_config_path(&app)?;
-    let stem = thumb_stem(&rel_name);
+    let filename = format!("{}.jpg", thumb_stem(&rel_name));
+    if Path::new(&filename).file_name() != Some(std::ffi::OsStr::new(&filename))
+        || (cfg!(windows) && filename.contains(':'))
+    {
+        return Err("Invalid thumbnail filename.".to_string());
+    }
     let dir = root.join("Cache").join("remote-thumbs");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let local = dir.join(format!("{stem}.jpg"));
+    let local = dir.join(&filename);
     let local_str = local.to_string_lossy().to_string();
-    let remote = remote::remote_dir(base.as_deref(), &format!("Thumbnails/{stem}.jpg"));
+    let remote = remote::remote_dir(base.as_deref(), &format!("Thumbnails/{filename}"));
     run_rclone(&app, remote::download_args(&cfg, &remote, &local_str)).await?;
+    app.state::<Arc<MediaAccess>>()
+        .register_generated(&local_str, None, GeneratedKind::Thumbnail)?;
     Ok(local_str)
 }
 
@@ -2217,8 +2277,9 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let port = media_server::start();
-            app.manage(MediaPort(port));
+            let (endpoint, access) = media_server::start(app.path().app_config_dir()?);
+            app.manage(MediaEndpoint(endpoint));
+            app.manage(access);
             app.manage(WatchStarted(AtomicBool::new(false)));
             app.manage(InFlight(Arc::new(Mutex::new(HashSet::new()))));
             app.manage(ExportJob::default());
@@ -2289,7 +2350,8 @@ pub fn run() {
             export_compressed,
             export_sequence,
             cancel_export,
-            get_media_port,
+            get_media_endpoint,
+            pick_video_file,
             prepare_audio_tracks,
             audio_chunk,
             prepare_video_only,
