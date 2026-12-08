@@ -113,6 +113,16 @@ describe("filterClips", () => {
     expect(filterClips(clips, SOURCES, filter).map(c => c.path)).toEqual(["/rec/b.mp4"]);
   });
 
+  it("includes clips under / unless they belong to a deeper source", () => {
+    const sources = [{ key: "/", label: "/", path: "/" }, ...SOURCES];
+    const filter = toggleSource(allSelected(sources.map(s => s.key)), "/");
+    const rootClips = [...clips, { path: "/at-root.mp4" }];
+    expect(filterClips(rootClips, sources, filter).map(c => c.path)).toEqual([
+      "/elsewhere/d.mp4",
+      "/at-root.mp4",
+    ]);
+  });
+
   it("composes several picked sources", () => {
     let filter = toggleSource(allSelected(SOURCES.map(s => s.key)), "/rec/nested");
     filter = toggleSource(filter, "/lib/Clips");

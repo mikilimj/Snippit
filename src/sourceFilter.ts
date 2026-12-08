@@ -67,7 +67,8 @@ export function sourceKeyForPath(path: string, sources: Source[]): string | null
   let bestLen = 0;
   for (const source of sources) {
     const root = normalize(source.path).replace(/\/+$/, "") || "/";
-    if (clip === root || clip.startsWith(`${root}/`)) {
+    const prefix = root === "/" ? root : `${root}/`;
+    if (clip === root || clip.startsWith(prefix)) {
       if (root.length > bestLen) {
         best = source.key;
         bestLen = root.length;
