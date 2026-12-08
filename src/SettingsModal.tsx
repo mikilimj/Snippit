@@ -183,7 +183,7 @@ export function SettingsModal({
     setNote(null);
     try {
       setExtraFolders(await removeWatchedFolder(path));
-      setNote({ text: `Stopped watching ${path}. Clips already indexed stay.`, error: false });
+      setNote({ text: `Removed ${path} from watched folders. Clips already indexed stay.`, error: false });
     } catch (e) {
       setNote({ text: `Couldn't remove that folder: ${e}`, error: true });
     } finally {

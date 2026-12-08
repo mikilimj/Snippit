@@ -1,12 +1,72 @@
-//! Folder watching + auto-import (spec §4.2). Pure helpers (recursive scan,
-//! write-completion detection) are unit tested; the live `notify` watcher thread
-//! and per-file ingestion orchestration are wired in `lib.rs`, which owns the
-//! Tauri `AppHandle` needed to run FFmpeg and emit events.
+//! Folder watching + auto-import (spec §4.2). This module owns the native
+//! watches and file discovery; `lib.rs` turns their events into library imports.
 
-use crate::setup::is_video_extension;
-use std::collections::HashSet;
+use crate::setup::{self, is_video_extension};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{mpsc::Sender, Mutex};
+
+/// Separate native watches keep removing a folder from affecting any other
+/// recursively watched folder that contains it or lives inside it.
+#[derive(Default)]
+pub(crate) struct LiveWatchers(Mutex<HashMap<PathBuf, RecommendedWatcher>>);
+
+impl LiveWatchers {
+    pub(crate) fn watch(
+        &self,
+        folder: &Path,
+        events: &Sender<(PathBuf, PathBuf)>,
+    ) -> notify::Result<()> {
+        let source = folder.to_owned();
+        let events = events.clone();
+        let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+            let Ok(event) = result else { return };
+            if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+                for path in event.paths {
+                    if is_video_extension(&path) {
+                        let _ = events.send((source.clone(), path));
+                    }
+                }
+            }
+        })?;
+        watcher.watch(folder, RecursiveMode::Recursive)?;
+        self.0.lock().unwrap().insert(folder.to_owned(), watcher);
+        Ok(())
+    }
+
+    pub(crate) fn is_watching(&self, folder: &Path) -> bool {
+        self.0.lock().unwrap().contains_key(folder)
+    }
+
+    pub(crate) fn remove_extra_folder(
+        &self,
+        root: &Path,
+        path: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut settings = setup::read_settings_or_default(root);
+        setup::remove_extra_folder(&mut settings, path)?;
+        setup::write_settings(root, &settings)?;
+        let remaining = watched_folders(
+            root,
+            &settings.ingestion_mode,
+            settings.source_folder.as_deref(),
+            &settings.extra_folders,
+        );
+        let path = Path::new(path);
+        if !remaining.iter().any(|folder| folder == path) {
+            let removed = self.0.lock().unwrap().remove(path);
+            drop(removed);
+        }
+        Ok(settings.extra_folders)
+    }
+
+    pub(crate) fn clear(&self) {
+        let watchers = std::mem::take(&mut *self.0.lock().unwrap());
+        drop(watchers);
+    }
+}
 
 /// Recursively collects every recognized video file under `dir` (recorders often
 /// use date-based subfolders). A missing/unreadable directory yields an empty
@@ -120,6 +180,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn removing_an_extra_folder_stops_its_live_watch_and_keeps_nested_watches() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let root = temp_subdir("remove_live_watch");
+        let folder = root.join("recordings");
+        let kept = folder.join("kept");
+        fs::create_dir_all(&kept).unwrap();
+        let removed_path = folder.to_str().unwrap();
+        let kept_path = kept.to_str().unwrap();
+        let mut settings = setup::SetupSettings::defaults();
+        settings.ingestion_mode = "watch".into();
+        settings.source_folder = Some(kept_path.into());
+        settings.extra_folders = vec![removed_path.into(), kept_path.into()];
+        setup::write_settings(&root, &settings).unwrap();
+
+        let watchers = LiveWatchers::default();
+        let (tx, rx) = channel();
+        watchers.watch(&folder, &tx).unwrap();
+        watchers.watch(&kept, &tx).unwrap();
+
+        let wait_for_video = |expected_folder: &Path, name: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (source, path) = rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("expected a live video event");
+                if source == expected_folder && path.file_name().unwrap() == name {
+                    break;
+                }
+            }
+        };
+        fs::write(folder.join("before.mp4"), b"v").unwrap();
+        wait_for_video(&folder, "before.mp4");
+
+        assert_eq!(
+            watchers.remove_extra_folder(&root, removed_path).unwrap(),
+            vec![kept_path]
+        );
+        assert_eq!(
+            setup::read_settings(&root).unwrap().extra_folders,
+            vec![kept_path]
+        );
+        assert!(
+            !watchers.is_watching(&folder),
+            "removed folder can still feed live imports"
+        );
+
+        assert!(watchers
+            .remove_extra_folder(&root, kept_path)
+            .unwrap()
+            .is_empty());
+        fs::write(kept.join("after.mp4"), b"v").unwrap();
+        wait_for_video(&kept, "after.mp4");
+        drop(watchers);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

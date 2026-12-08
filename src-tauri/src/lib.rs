@@ -677,11 +677,8 @@ fn add_watched_folder(app: tauri::AppHandle, path: String) -> Result<Vec<String>
 #[tauri::command]
 fn remove_watched_folder(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
     let root = resolve_root(&app)?;
-    let root_path = Path::new(&root);
-    let mut settings = setup::read_settings_or_default(root_path);
-    setup::remove_extra_folder(&mut settings, &path)?;
-    setup::write_settings(root_path, &settings)?;
-    Ok(settings.extra_folders)
+    app.state::<watcher::LiveWatchers>()
+        .remove_extra_folder(&root, &path)
 }
 
 /// Fraction complete for a `(done, total)` progress pair; `total == 0` reads as done.
@@ -770,21 +767,10 @@ async fn relocate_watched_folder(app: tauri::AppHandle, dest: String) -> Result<
         return Err("Move cancelled.".to_string());
     }
 
-    // Re-point the watched-folder setting at the new location.
-    let updated = setup::SetupSettings {
-        ingestion_mode: settings.ingestion_mode,
-        source_folder: Some(dest.clone()),
-        created_at: settings.created_at,
-        export_device: settings.export_device,
-        upload_size_percent: settings.upload_size_percent,
-        local_size_percent: settings.local_size_percent,
-        remote_provider: settings.remote_provider,
-        remote_base_path: settings.remote_base_path,
-        remote_identity: settings.remote_identity,
-        tray_enabled: settings.tray_enabled,
-        extra_folders: settings.extra_folders,
-    };
-    setup::write_settings(&root_path, &updated)?;
+    // Keep settings changes made while the folder was moving.
+    setup::update_settings(&root_path, |settings| {
+        settings.source_folder = Some(dest.clone());
+    })?;
     Ok(dest)
 }
 
@@ -1295,41 +1281,25 @@ fn start_watching(app: &tauri::AppHandle) {
 
     let in_flight = app.state::<InFlight>().0.clone();
     let app_for_thread = app.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
-    let mut fs_watcher = match notify::recommended_watcher(move |res| {
-        let _ = tx.send(res);
-    }) {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-
-    use notify::Watcher;
+    let watchers = app.state::<watcher::LiveWatchers>();
+    let (tx, rx) = std::sync::mpsc::channel();
     for folder in &folders {
         let _ = std::fs::create_dir_all(folder);
-        let _ = fs_watcher.watch(folder, notify::RecursiveMode::Recursive);
+        if let Err(err) = watchers.watch(folder, &tx) {
+            eprintln!("Could not watch {}: {err}", folder.display());
+        }
     }
 
     std::thread::spawn(move || {
-        // Holding the watcher here keeps it alive; dropping it stops watching.
-        let _keep_alive = fs_watcher;
-        for res in rx {
-            let Ok(event) = res else { continue };
-            if !matches!(
-                event.kind,
-                notify::EventKind::Create(_) | notify::EventKind::Modify(_)
-            ) {
-                continue;
-            }
-            for path in event.paths {
-                if !setup::is_video_extension(&path) {
-                    continue;
+        for (folder, path) in rx {
+            let app = app_for_thread.clone();
+            let in_flight = in_flight.clone();
+            tauri::async_runtime::spawn(async move {
+                // Discard events that were queued before the folder was removed.
+                if app.state::<watcher::LiveWatchers>().is_watching(&folder) {
+                    ingest_and_emit(app, path, in_flight).await;
                 }
-                tauri::async_runtime::spawn(ingest_and_emit(
-                    app_for_thread.clone(),
-                    path,
-                    in_flight.clone(),
-                ));
-            }
+            });
         }
     });
 }
@@ -2383,6 +2353,7 @@ pub fn run() {
             let port = media_server::start();
             app.manage(MediaPort(port));
             app.manage(WatchStarted(AtomicBool::new(false)));
+            app.manage(watcher::LiveWatchers::default());
             app.manage(InFlight(Arc::new(Mutex::new(HashSet::new()))));
             app.manage(TempArtifacts(Arc::new(Mutex::new(HashSet::new()))));
             // Sweep leftovers from earlier runs off the UI thread. Close-to-tray
@@ -2515,6 +2486,7 @@ pub fn run() {
             // /tmp doesn't keep them. Crash leftovers are swept on the next launch
             // (cache.rs), and the sweep here also mops up chunk WAVs.
             if let tauri::RunEvent::Exit = event {
+                handle.state::<watcher::LiveWatchers>().clear();
                 if let Some(artifacts) = handle.try_state::<TempArtifacts>() {
                     let paths: Vec<PathBuf> = artifacts
                         .0
