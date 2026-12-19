@@ -30,6 +30,18 @@ export function probeClip(path: string): Promise<ClipMeta> {
   return invoke<ClipMeta>("probe_clip", { path });
 }
 
+export function pickVideoFile(): Promise<string | null> {
+  return invoke<string | null>("pick_video_file");
+}
+
+export function getMediaEndpoint(): Promise<string> {
+  return invoke<string>("get_media_endpoint");
+}
+
+export function mediaUrl(endpoint: string | null, path: string): string | undefined {
+  return endpoint ? `${endpoint}&path=${encodeURIComponent(path)}` : undefined;
+}
+
 /**
  * Ensure a 720p H.264 preview proxy exists for a clip the WebView can't play
  * natively, returning its file path (spec §4.4). Cached by source + mtime; the

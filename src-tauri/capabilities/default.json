@@ -10,14 +10,6 @@
     "core:window:allow-start-resize-dragging",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
-    "core:window:allow-close",
-    {
-      "identifier": "shell:allow-execute",
-      "allow": [
-        { "name": "binaries/ffmpeg",  "sidecar": true, "args": true },
-        { "name": "binaries/ffprobe", "sidecar": true, "args": true },
-        { "name": "binaries/rclone",  "sidecar": true, "args": true }
-      ]
-    }
+    "core:window:allow-close"
   ]
 }

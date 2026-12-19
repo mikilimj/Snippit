@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, getAppRoot, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type Folder, type TrackConfig, type SetupResult } from "./api";
-import { exportSequence, type MusicOverlay } from "./api";
+import { exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay } from "./api";
 import { newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
 import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 import { previewPath, shouldTryProxy } from "./preview";
@@ -61,7 +60,7 @@ function App() {
   const [activeView, setActiveView] = useState<LibraryView>({ kind: "all" });
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
-  const [mediaPort, setMediaPort] = useState<number | null>(null);
+  const [mediaEndpoint, setMediaEndpoint] = useState<string | null>(null);
   const [sizeSelection, setSizeSelection] = useState("original");
   const [customMb, setCustomMb] = useState("");
   const [exportMode, setExportMode] = useState<ExportMode>("fast");
@@ -129,7 +128,7 @@ function App() {
   }, [trackConfigs]);
 
   useEffect(() => {
-    invoke<number>("get_media_port").then(setMediaPort);
+    getMediaEndpoint().then(setMediaEndpoint);
   }, []);
 
   // Live export progress streamed from the Rust engine (spec §4.5).
@@ -834,12 +833,12 @@ function App() {
   }
 
   async function pickClip() {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: "Video", extensions: ["mp4", "mkv", "mov", "avi", "webm", "flv"] }],
-    });
-    if (typeof selected !== "string") return;
-    await openClip(selected);
+    try {
+      const selected = await pickVideoFile();
+      if (selected) await openClip(selected);
+    } catch (e) {
+      setError(String(e));
+    }
   }
 
   // Remove a clip from the library index only — the source file is untouched.
@@ -1041,7 +1040,7 @@ function App() {
           onClose={() => setDiffOpen(false)}
           onImported={() => loadView(activeView)}
           library={library}
-          mediaPort={mediaPort}
+          mediaEndpoint={mediaEndpoint}
         />
       )}
       {addOpen && <AddClipsDialog onClose={() => setAddOpen(false)} />}
@@ -1067,7 +1066,7 @@ function App() {
         onRenameClip={doRename}
         onDeleteFromServer={deleteFromServer}
         onRequestDelete={requestDeleteClip}
-        mediaPort={mediaPort}
+        mediaEndpoint={mediaEndpoint}
         storageProvider={storageProvider}
         syncedRels={syncedRels}
         appRoot={appRoot}
@@ -1146,7 +1145,7 @@ function App() {
                 <video
                   ref={videoRef}
                   key={previewPath(path, proxyPath, videoOnlyPath)}
-                  src={mediaPort ? `http://127.0.0.1:${mediaPort}/file?path=${encodeURIComponent(previewPath(path, proxyPath, videoOnlyPath))}` : undefined}
+                  src={mediaUrl(mediaEndpoint, previewPath(path, proxyPath, videoOnlyPath))}
                   muted={audioReady || masterMuted}
                   preload="metadata"
                   className="video-player"

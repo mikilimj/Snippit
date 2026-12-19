@@ -332,6 +332,20 @@ pub fn list_clips(conn: &Connection) -> Result<Vec<ClipRow>, String> {
     Ok(rows)
 }
 
+/// Checks current library membership without creating or migrating a database.
+pub(crate) fn contains_media_path(db: &Path, path: &str, thumbnail: bool) -> bool {
+    let Ok(conn) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return false;
+    };
+    let sql = if thumbnail {
+        "SELECT EXISTS(SELECT 1 FROM clips WHERE thumbnail_path = ?1)"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM clips WHERE path = ?1)"
+    };
+    conn.query_row(sql, params![path], |row| row.get::<_, bool>(0))
+        .unwrap_or(false)
+}
+
 /// Removes a clip from the index only. The source file on disk is never touched
 /// (spec §4.2: removal is index-only by default). Any folder memberships pointing
 /// at the clip are dropped too, so no orphaned `clip_folders` rows remain.

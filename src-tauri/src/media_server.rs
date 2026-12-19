@@ -1,13 +1,16 @@
 use axum::{
     body::Body,
-    extract::Query,
+    extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
     Router,
 };
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tower_http::cors::CorsLayer;
@@ -19,6 +22,145 @@ const STREAM_CHUNK: usize = 64 * 1024;
 #[derive(Deserialize)]
 struct FileQuery {
     path: String,
+    token: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GeneratedKind {
+    Video,
+    Audio,
+    Thumbnail,
+}
+
+#[derive(Clone)]
+struct GeneratedFile {
+    target: PathBuf,
+    source: Option<String>,
+    kind: GeneratedKind,
+}
+
+pub struct MediaAccess {
+    config_dir: PathBuf,
+    token: String,
+    selected: Mutex<HashMap<String, PathBuf>>,
+    generated: Mutex<HashMap<String, GeneratedFile>>,
+}
+
+impl MediaAccess {
+    fn new(config_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            token: uuid::Uuid::new_v4().simple().to_string(),
+            selected: Mutex::default(),
+            generated: Mutex::default(),
+        }
+    }
+
+    pub fn select_video(&self, path: &str) -> Result<(), String> {
+        let target = regular_file(path).ok_or("The selected video is unavailable.")?;
+        self.selected
+            .lock()
+            .unwrap()
+            .insert(path.to_owned(), target);
+        Ok(())
+    }
+
+    pub fn source(&self, path: &str) -> Option<PathBuf> {
+        let selected = self.selected.lock().unwrap().get(path).cloned();
+        if let Some(target) = selected {
+            return regular_file(path).filter(|actual| *actual == target);
+        }
+        // Watcher imports, bundle imports, and removals all update the index.
+        // Consult it at read time so those changes apply to the next request.
+        let root = self.library_root()?;
+        if !crate::library::contains_media_path(&root.join("library.db"), path, false) {
+            return None;
+        }
+        regular_file(path)
+    }
+
+    pub fn video(&self, path: &str) -> Option<(String, PathBuf)> {
+        if let Some(file) = self.generated(path, GeneratedKind::Video) {
+            return Some((file.source?, file.target));
+        }
+        self.source(path).map(|target| (path.to_owned(), target))
+    }
+
+    pub fn audio(&self, path: &str) -> Option<PathBuf> {
+        self.generated(path, GeneratedKind::Audio)
+            .map(|file| file.target)
+    }
+
+    pub fn register_generated(
+        &self,
+        path: &str,
+        source: Option<&str>,
+        kind: GeneratedKind,
+    ) -> Result<(), String> {
+        let target = cache_file(path).ok_or("The preview cache file is unavailable.")?;
+        self.generated.lock().unwrap().insert(
+            path.to_owned(),
+            GeneratedFile {
+                target,
+                source: source.map(str::to_owned),
+                kind,
+            },
+        );
+        Ok(())
+    }
+
+    fn generated(&self, path: &str, kind: GeneratedKind) -> Option<GeneratedFile> {
+        let file = self.generated.lock().unwrap().get(path).cloned()?;
+        if file.kind != kind || cache_file(path)? != file.target {
+            return None;
+        }
+        if let Some(source) = &file.source {
+            self.source(source)?;
+        }
+        Some(file)
+    }
+
+    fn library_root(&self) -> Option<PathBuf> {
+        crate::setup::read_pointer_file(&self.config_dir).map(PathBuf::from)
+    }
+
+    fn http_file(&self, path: &str) -> Option<PathBuf> {
+        if let Some((_, target)) = self.video(path) {
+            return Some(target);
+        }
+        if let Some(file) = self.generated(path, GeneratedKind::Thumbnail) {
+            return Some(file.target);
+        }
+        let root = self.library_root()?;
+        if !crate::library::contains_media_path(&root.join("library.db"), path, true) {
+            return None;
+        }
+        let cache_dir = dunce::canonicalize(root.join("Cache").join("thumbnails")).ok()?;
+        cache_file(path).filter(|target| target.parent() == Some(cache_dir.as_path()))
+    }
+}
+
+fn regular_file(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let target = dunce::canonicalize(path).ok()?;
+    target.is_file().then_some(target)
+}
+
+// Cached media must be a regular file, even when reusing an existing output.
+fn cache_file(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return None;
+    }
+    let parent = dunce::canonicalize(path.parent()?).ok()?;
+    let target = parent.join(path.file_name()?);
+    std::fs::symlink_metadata(&target)
+        .ok()?
+        .is_file()
+        .then_some(target)
 }
 
 /// Serves a local file with HTTP range support, streaming the body in chunks.
@@ -26,10 +168,28 @@ struct FileQuery {
 /// buffer is full, so the response must be backpressure-driven: buffering the
 /// whole range up front would read entire multi-GB videos into memory on every
 /// buffer top-up, starving concurrent audio-track streams.
-async fn serve_file(headers: HeaderMap, Query(q): Query<FileQuery>) -> impl IntoResponse {
-    let path = &q.path;
+async fn serve_file(
+    State(access): State<Arc<MediaAccess>>,
+    headers: HeaderMap,
+    Query(q): Query<FileQuery>,
+) -> impl IntoResponse {
+    if q.token.as_deref() != Some(access.token.as_str()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
 
-    let mut file = match tokio::fs::File::open(path).await {
+    let path = q.path;
+    let ext = Path::new(&path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mime = mime_for_ext(&ext);
+    let Ok(Some(target)) = tokio::task::spawn_blocking(move || access.http_file(&path)).await
+    else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+
+    let mut file = match tokio::fs::File::open(target).await {
         Ok(f) => f,
         Err(e) => {
             let status = if e.kind() == std::io::ErrorKind::NotFound {
@@ -42,12 +202,9 @@ async fn serve_file(headers: HeaderMap, Query(q): Query<FileQuery>) -> impl Into
     };
 
     let len = match file.metadata().await {
-        Ok(m) => m.len(),
-        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Body::empty()).into_response(),
+        Ok(m) if m.is_file() => m.len(),
+        _ => return StatusCode::FORBIDDEN.into_response(),
     };
-
-    let ext = path.rsplit('.').next().unwrap_or("").to_lowercase();
-    let mime = mime_for_ext(&ext);
 
     if let Some(range_str) = headers.get("range").and_then(|v| v.to_str().ok()) {
         if let Some((start, end)) = parse_byte_range(range_str, len) {
@@ -61,6 +218,8 @@ async fn serve_file(headers: HeaderMap, Query(q): Query<FileQuery>) -> impl Into
                         (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
                         (header::CONTENT_LENGTH, count.to_string()),
                         (header::ACCEPT_RANGES, "bytes".to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
                     ],
                     Body::from_stream(stream),
                 )
@@ -81,6 +240,8 @@ async fn serve_file(headers: HeaderMap, Query(q): Query<FileQuery>) -> impl Into
             (header::CONTENT_TYPE, mime.to_string()),
             (header::CONTENT_LENGTH, len.to_string()),
             (header::ACCEPT_RANGES, "bytes".to_string()),
+            (header::CACHE_CONTROL, "no-store".to_string()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         ],
         Body::from_stream(stream),
     )
@@ -90,6 +251,160 @@ async fn serve_file(headers: HeaderMap, Query(q): Query<FileQuery>) -> impl Into
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn request(
+        access: &Arc<MediaAccess>,
+        path: &str,
+        token: Option<&str>,
+        range: Option<&str>,
+    ) -> axum::response::Response {
+        let mut headers = HeaderMap::new();
+        if let Some(range) = range {
+            headers.insert(header::RANGE, range.parse().unwrap());
+        }
+        serve_file(
+            State(access.clone()),
+            headers,
+            Query(FileQuery {
+                path: path.to_owned(),
+                token: token.map(str::to_owned),
+            }),
+        )
+        .await
+        .into_response()
+    }
+
+    #[test]
+    fn reads_require_a_session_token_and_an_approved_file() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let root = std::env::temp_dir().join(format!("snippit-test-{}", uuid::Uuid::new_v4()));
+            let config = root.join("config");
+            let thumbs = root.join("Cache").join("thumbnails");
+            std::fs::create_dir_all(&thumbs).unwrap();
+            crate::setup::write_pointer_file(&config, root.to_str().unwrap()).unwrap();
+
+            let fixture = |path: PathBuf| {
+                std::fs::write(&path, b"0123456789").unwrap();
+                path.into_os_string().into_string().unwrap()
+            };
+            let selected = fixture(root.join("selected.mp4"));
+            let indexed = fixture(root.join("indexed.mp4"));
+            let unrelated = fixture(root.join("unrelated.mp4"));
+            let thumbnail = fixture(thumbs.join("indexed.jpg"));
+            let cached_video = fixture(root.join("preview.mp4"));
+            let cached_audio = fixture(root.join("preview.m4a"));
+            let remote_thumb = fixture(root.join("remote.jpg"));
+            let conn = crate::library::open_db(&root.join("library.db")).unwrap();
+            let clip = crate::library::upsert_clip(
+                &conn,
+                &indexed,
+                &crate::probe::ClipMeta {
+                    duration_secs: 1.0,
+                    width: 1,
+                    height: 1,
+                    container: "mp4".into(),
+                    video_codec: "h264".into(),
+                    audio_tracks: vec![],
+                    captured_at: None,
+                    file_mtime: None,
+                },
+                Some(&thumbnail),
+            )
+            .unwrap();
+
+            let access = Arc::new(MediaAccess::new(config));
+            let token = Some(access.token.as_str());
+            access.select_video(&selected).unwrap();
+            let alias = root.join(".").join("selected.mp4");
+            assert_ne!(alias.to_str().unwrap(), selected);
+            assert_eq!(
+                request(&access, alias.to_str().unwrap(), token, None)
+                    .await
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+            for bad_token in [None, Some("invalid")] {
+                assert_eq!(
+                    request(&access, &selected, bad_token, None).await.status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            for path in [&unrelated, &cached_video, &cached_audio, &remote_thumb] {
+                assert_eq!(
+                    request(&access, path, token, Some("bytes=1-3"))
+                        .await
+                        .status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            access
+                .register_generated(&cached_video, Some(&indexed), GeneratedKind::Video)
+                .unwrap();
+            access
+                .register_generated(&cached_audio, Some(&indexed), GeneratedKind::Audio)
+                .unwrap();
+            access
+                .register_generated(&remote_thumb, None, GeneratedKind::Thumbnail)
+                .unwrap();
+            assert!(access.audio(&cached_audio).is_some());
+            assert!(access.audio(&unrelated).is_none());
+            for path in [
+                &selected,
+                &indexed,
+                &cached_video,
+                &thumbnail,
+                &remote_thumb,
+            ] {
+                let response = request(&access, path, token, Some("bytes=1-3")).await;
+                assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+                assert_eq!(response.headers()[header::CONTENT_RANGE], "bytes 1-3/10");
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 10)
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    b"123"
+                );
+            }
+            crate::library::remove_clip(&conn, clip.id).unwrap();
+            for path in [&indexed, &cached_video, &thumbnail] {
+                assert_eq!(
+                    request(&access, path, token, None).await.status(),
+                    StatusCode::FORBIDDEN
+                );
+            }
+            assert!(access.audio(&cached_audio).is_none());
+            drop(conn);
+            std::fs::remove_dir_all(root).unwrap();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_selected_symlink_cannot_grant_access_to_a_new_target() {
+        let root = std::env::temp_dir().join(format!("snippit-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let selected = root.join("selected.mp4");
+        let unrelated = root.join("unrelated.mp4");
+        let link = root.join("link.mp4");
+        for path in [&selected, &unrelated] {
+            std::fs::write(path, b"fixture").unwrap();
+        }
+        std::os::unix::fs::symlink(&selected, &link).unwrap();
+        let access = MediaAccess::new(root.join("config"));
+        let link_str = link.to_str().unwrap();
+        access.select_video(link_str).unwrap();
+        assert!(access.source(link_str).is_some());
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+        assert!(access.source(link_str).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn mime_for_ext_covers_video_audio_and_thumbnail_images() {
@@ -165,26 +480,31 @@ fn parse_byte_range(range_str: &str, len: u64) -> Option<(u64, u64)> {
         return Some((len.saturating_sub(suffix), len - 1));
     }
     let start: u64 = start_str.parse().ok()?;
-    let end: u64 = s[dash + 1..].trim().parse().unwrap_or(len.saturating_sub(1));
+    let end: u64 = s[dash + 1..]
+        .trim()
+        .parse()
+        .unwrap_or(len.saturating_sub(1));
     if start >= len || end < start {
         return None;
     }
     Some((start, end.min(len - 1)))
 }
 
-/// Starts the local media HTTP server and returns the port it bound to.
-/// The server serves arbitrary local files at GET /file?path=<absolute-path>.
+/// Starts the local media HTTP server and returns its authenticated endpoint.
 /// This is the delivery mechanism for <video> playback: real HTTP works
 /// uniformly on Linux (WebKitGTK), Windows (WebView2), and macOS (WKWebView),
 /// whereas custom URI scheme protocols are unreliable for media in WebKitGTK 2.52+.
-pub fn start() -> u16 {
-    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("failed to bind media HTTP server");
+pub fn start(config_dir: PathBuf) -> (String, Arc<MediaAccess>) {
+    let std_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind media HTTP server");
     std_listener.set_nonblocking(true).unwrap();
     let port = std_listener.local_addr().unwrap().port();
 
+    let access = Arc::new(MediaAccess::new(config_dir));
+    let endpoint = format!("http://127.0.0.1:{port}/file?token={}", access.token);
     let router = Router::new()
         .route("/file", get(serve_file))
+        .with_state(access.clone())
         .layer(CorsLayer::permissive());
 
     tauri::async_runtime::spawn(async move {
@@ -192,5 +512,5 @@ pub fn start() -> u16 {
         axum::serve(listener, router).await.unwrap();
     });
 
-    port
+    (endpoint, access)
 }

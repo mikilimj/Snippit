@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  mediaUrl,
   getAppRoot,
   getWatchedFolder,
   listWatchedFolders,
@@ -50,7 +51,7 @@ interface LibraryGridProps {
   /** Opens the delete confirmation (index-only vs. erase the file). */
   onRequestDelete: (entry: ClipRow) => void;
   // Infra
-  mediaPort: number | null;
+  mediaEndpoint: string | null;
   storageProvider: string | null;
   syncedRels: Set<string>;
   appRoot: string | null | undefined;
@@ -83,7 +84,7 @@ export default function LibraryGrid({
   onRenameClip,
   onDeleteFromServer,
   onRequestDelete,
-  mediaPort,
+  mediaEndpoint,
   storageProvider,
   syncedRels,
   appRoot,
@@ -352,10 +353,10 @@ export default function LibraryGrid({
                 title={entry.path}
               >
               <div className="grid-thumb-wrap">
-                {entry.thumbnailPath && mediaPort ? (
+                {entry.thumbnailPath && mediaEndpoint ? (
                   <img
                     className="grid-thumb"
-                    src={`http://127.0.0.1:${mediaPort}/file?path=${encodeURIComponent(entry.thumbnailPath)}`}
+                    src={mediaUrl(mediaEndpoint, entry.thumbnailPath)}
                     alt=""
                     loading="lazy"
                   />
