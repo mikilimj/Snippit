@@ -1,3 +1,4 @@
+import { useDialogFocus } from "./useDialogFocus";
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { importSummary } from "./importSummary";
@@ -14,6 +15,7 @@ let nextImportId = 0;
  * the grid header.
  */
 export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
+  const dialogRef = useDialogFocus();
   const activeImport = useRef<number | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
@@ -90,6 +92,7 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={dialogRef}
         className="modal-card add-dialog"
         role="dialog"
         aria-modal="true"

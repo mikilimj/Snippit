@@ -60,7 +60,7 @@ export function Timeline({
   // One gesture for scrubbing and trimming alike: the grabbed target decides
   // which point the drag writes, and the rest of the handling is identical.
   function beginDrag(target: DragTarget, e: ReactPointerEvent<HTMLDivElement>) {
-    if (duration <= 0) return;
+    if (duration <= 0 || !e.isPrimary || e.button !== 0) return;
     dragRef.current = target;
     // Trimming shouldn't fight playback: park the video so the drag is a scrub.
     if (target !== "seek") videoRef.current?.pause();
@@ -96,21 +96,16 @@ export function Timeline({
     role: "slider",
     tabIndex: 0,
     "aria-label": which === "in" ? "Trim start" : "Trim end",
-    "aria-valuemin": 0,
-    "aria-valuemax": Math.round(duration),
-    "aria-valuenow": Number(t.toFixed(1)),
+    "aria-keyshortcuts": which === "in" ? "I" : "O",
+    "aria-valuemin": which === "in" ? 0 : inSecs,
+    "aria-valuemax": which === "in" ? outSecs : duration,
+    "aria-valuenow": t,
     "aria-valuetext": formatTimecode(t),
-    onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
-      // Handles sit on the scrub surface — don't let this also start a scrub.
-      e.stopPropagation();
-      beginDrag(which, e);
-    },
+    onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => beginDrag(which, e),
     onPointerMove: moveDrag,
     onPointerUp: endDrag,
     onPointerCancel: endDrag,
     onKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => {
-      // The bar owns the same keys; without this one press would move both.
-      e.stopPropagation();
       const next = keyStep(t, e);
       if (next === null) return;
       if (which === "in") onChangeIn(next);
@@ -119,26 +114,26 @@ export function Timeline({
   });
 
   return (
-    <div
-      ref={barRef}
-      className="tl-bar"
-      role="slider"
-      tabIndex={0}
-      aria-label="Playback position and trim points"
-      aria-valuemin={0}
-      aria-valuemax={Math.round(duration)}
-      aria-valuenow={Number(currentTime.toFixed(1))}
-      aria-valuetext={formatTimecode(currentTime)}
-      onPointerDown={e => beginDrag("seek", e)}
-      onPointerMove={moveDrag}
-      onPointerUp={endDrag}
-      onPointerCancel={endDrag}
-      onKeyDown={e => {
-        const next = keyStep(currentTime, e);
-        if (next !== null) onSeek(next);
-      }}
-    >
+    <div ref={barRef} className="tl-bar">
       <div className="tl-track" />
+      <div
+        className="tl-scrub"
+        role="slider"
+        tabIndex={0}
+        aria-label="Playback position"
+        aria-valuemin={0}
+        aria-valuemax={duration}
+        aria-valuenow={Math.min(duration, currentTime)}
+        aria-valuetext={formatTimecode(currentTime)}
+        onPointerDown={e => beginDrag("seek", e)}
+        onPointerMove={moveDrag}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onKeyDown={e => {
+          const next = keyStep(currentTime, e);
+          if (next !== null) onSeek(next);
+        }}
+      />
 
       {/* How much of the clip has been played, then the kept in→out range. */}
       <div className="tl-played" style={{ width: `${toPct(currentTime)}%` }} />

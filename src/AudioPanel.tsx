@@ -44,6 +44,7 @@ export default function AudioPanel({ meta, configs, preparingMsg, onChange }: Pr
             <div className="audio-track-volume">
               <input
                 type="range"
+                aria-label={`${label} volume`}
                 min={0}
                 max={200}
                 step={1}

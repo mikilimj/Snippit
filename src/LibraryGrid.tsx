@@ -7,7 +7,7 @@ import {
   type ClipRow,
   type Folder,
 } from "./api";
-import type { LibraryView } from "./libraryView";
+import { captureLabel, type LibraryView } from "./libraryView";
 import { basename, clipRelName, clipsDir } from "./libraryPaths";
 import {
   allSelected,
@@ -334,6 +334,7 @@ export default function LibraryGrid({
       ) : (
         <div className="grid-cards">
           {visible.map(entry => {
+            const captured = captureLabel(entry);
             const editing = rename.editing && rename.key === entry.id;
             return (
               <div
@@ -350,7 +351,8 @@ export default function LibraryGrid({
                   openMenu(entry, e.clientX, e.clientY, e.currentTarget);
                 }}
                 onKeyDown={e => onCardKeyDown(e, entry)}
-                title={entry.path}
+                aria-keyshortcuts="Enter Space Shift+F10 F2 F"
+                title={`${entry.path}\nEnter opens · F2 renames · F toggles favorite · Shift+F10 opens actions`}
               >
               <div className="grid-thumb-wrap">
                 {entry.thumbnailPath && mediaEndpoint ? (
@@ -394,7 +396,7 @@ export default function LibraryGrid({
                   </div>
                 )}
                 <div className="grid-card-meta">
-                  {entry.width}×{entry.height}
+                  {entry.missing ? "Missing file" : `${entry.width}×${entry.height}`}{captured && ` · ${captured}`}
                 </div>
               </div>
               </div>

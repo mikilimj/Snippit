@@ -1,3 +1,4 @@
+import { useDialogFocus } from "./useDialogFocus";
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -47,6 +48,7 @@ export function SettingsModal({
   onClose: () => void;
   onOpenDiff?: () => void;
 }) {
+  const dialogRef = useDialogFocus();
   const [watched, setWatched] = useState<string | null | undefined>(undefined);
   const [moving, setMoving] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
@@ -213,7 +215,15 @@ export function SettingsModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        onKeyDown={e => { if (e.key === "Escape") onClose(); }}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="modal-header">
           <span className="modal-title">Settings</span>
           <button className="modal-close" onClick={onClose} aria-label="Close">×</button>

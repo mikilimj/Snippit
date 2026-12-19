@@ -114,6 +114,7 @@ export default function SequencePanel({
           <div className="audio-track-volume">
             <input
               type="range"
+              aria-label="Music volume"
               min={0}
               max={200}
               value={Math.round(music.volume * 100)}

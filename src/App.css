@@ -294,6 +294,10 @@ video {
 }
 
 .clip-name {
+  text-align: left;
+  background: transparent;
+  padding: 0;
+  border: none;
   color: var(--text);
   font-size: var(--fs-md);
   font-weight: 600;
@@ -499,6 +503,12 @@ video {
   cursor: pointer;
   /* Rounds the shared focus ring to the shape of the bar. */
   border-radius: var(--radius-md);
+}
+
+.tl-scrub {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
 }
 
 .tl-track {
@@ -1443,7 +1453,7 @@ button:disabled { opacity: 0.45; }
   transition: opacity 0.15s;
 }
 
-.audio-track-row.muted { opacity: 0.45; }
+.audio-track-row.muted .audio-volume-slider { opacity: 0.45; }
 
 .audio-track-label {
   display: flex;
@@ -1508,6 +1518,24 @@ button:disabled { opacity: 0.45; }
      highlight (it shows up as blue strips over the grid). */
   user-select: none;
   -webkit-user-select: none;
+}
+
+.grid-notice {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 90vw;
+  padding: 8px 12px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  z-index: 20;
 }
 
 .grid-header {
@@ -1887,4 +1915,3 @@ button:disabled { opacity: 0.45; }
 /* Focus rings for cards, timeline handles and every other control come from the
    single :focus-visible rule in theme.css; per-component copies are gone so a
    control cannot silently ship without a ring. */
-

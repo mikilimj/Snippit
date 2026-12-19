@@ -1,3 +1,4 @@
+import { useDialogFocus } from "./useDialogFocus";
 import { useEffect, useRef, useState } from "react";
 import {
   mediaUrl,
@@ -103,6 +104,7 @@ export function SyncDiffModal({
   library: ClipRow[];
   mediaEndpoint: string | null;
 }) {
+  const dialogRef = useDialogFocus();
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [selectedRemote, setSelectedRemote] = useState<Set<string>>(new Set());
   const [selectedLocal, setSelectedLocal] = useState<Set<string>>(new Set());
@@ -251,7 +253,15 @@ export function SyncDiffModal({
 
   return (
     <div className="modal-backdrop" onClick={handleBackdropClick}>
-      <div className="modal-card modal-card-wide" onClick={e => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Sync diff"
+        onKeyDown={e => { if (e.key === "Escape") handleBackdropClick(); }}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="modal-header">
           <span className="modal-title">Sync diff</span>
           <button

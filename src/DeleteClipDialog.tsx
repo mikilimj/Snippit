@@ -1,3 +1,4 @@
+import { useDialogFocus } from "./useDialogFocus";
 import { useState } from "react";
 import type { ClipRow } from "./api";
 
@@ -18,11 +19,19 @@ interface Props {
  * option is preselected wherever it is actually offered.
  */
 export default function DeleteClipDialog({ entry, canRemoveOnly, onCancel, onConfirm }: Props) {
+  const dialogRef = useDialogFocus();
   const [mode, setMode] = useState<DeleteMode>(canRemoveOnly ? "index" : "file");
 
   return (
     <div className="modal-backdrop" onMouseDown={e => { if (e.target === e.currentTarget) onCancel(); }}>
-      <div className="modal-card delete-card" role="dialog" aria-modal="true" aria-label="Delete clip">
+      <div
+        ref={dialogRef}
+        onKeyDown={e => { if (e.key === "Escape") onCancel(); }}
+        className="modal-card delete-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Delete clip"
+      >
         <div className="modal-header">
           <span className="modal-title">Delete clip</span>
           <button className="modal-close" onClick={onCancel} aria-label="Cancel">

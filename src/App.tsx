@@ -22,6 +22,7 @@ import LibraryGrid from "./LibraryGrid";
 import AudioPanel from "./AudioPanel";
 import ExportControls from "./ExportControls";
 import SequencePanel from "./SequencePanel";
+import { useDialogFocus } from "./useDialogFocus";
 import { useRenameDraft } from "./useRenameDraft";
 import DeleteClipDialog, { type DeleteMode } from "./DeleteClipDialog";
 import "./App.css";
@@ -32,6 +33,8 @@ function basename(p: string) {
 
 function App() {
   const [path, setPath] = useState<string | null>(null);
+  const editorRef = useDialogFocus(path !== null);
+  const [gridNotice, setGridNotice] = useState<string | null>(null);
   const [meta, setMeta] = useState<ClipMeta | null>(null);
   // The library row for the open clip (null until the probe/upsert finishes).
   // The popup header shows and edits its display name.
@@ -130,7 +133,7 @@ function App() {
   }, [trackConfigs]);
 
   useEffect(() => {
-    getMediaEndpoint().then(setMediaEndpoint);
+    getMediaEndpoint().then(setMediaEndpoint).catch(err => setGridNotice(String(err)));
   }, []);
 
   // Live export progress streamed from the Rust engine (spec §4.5).
@@ -572,7 +575,8 @@ function App() {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if ((e.target as HTMLElement).tagName === "INPUT") return;
+      if (!path || e.defaultPrevented) return;
+      if (e.target instanceof HTMLInputElement && e.target.type === "text") return;
       if (e.key === "Escape") {
         // The WebView consumes Escape to leave fullscreen — don't close the
         // popup on that same keypress.
@@ -584,6 +588,7 @@ function App() {
         if (path) closeEditor();
         return;
       }
+      if (!meta || e.ctrlKey || e.altKey || e.metaKey || e.target instanceof HTMLSelectElement) return;
       if (e.key === "i" || e.key === "I") markIn();
       if (e.key === "o" || e.key === "O") markOut();
     }
@@ -594,7 +599,7 @@ function App() {
   function handleSetupComplete(result: SetupResult) {
     setAppRoot(result.rootPath);
     if (result.warnings.length > 0) {
-      setStatus(`Setup finished with warnings: ${result.warnings.join("; ")}`);
+      setGridNotice(`Setup finished with warnings: ${result.warnings.join("; ")}`);
     }
   }
 
@@ -853,48 +858,20 @@ function App() {
       const selected = await pickVideoFile();
       if (selected) await openClip(selected);
     } catch (e) {
-      setError(String(e));
+      setGridNotice(String(e));
     }
-  }
-
-  // Remove a clip from the library index only — the source file is untouched.
-  // (Reached from the delete dialog's "remove from Snippit only" option.)
-  async function removeClipFromIndex(entry: ClipRow) {
-    setLibrary(prev => prev.filter(x => x.id !== entry.id));
-    if (openRow?.id === entry.id) closeEditor();
-    if (entry.id < 0) return;
-    try {
-      await removeFromLibrary(entry.id);
-    } catch (err) {
-      console.error("Failed to remove clip from library:", err);
-    }
-  }
-
-  // ── Delete clip (confirmation dialog) ─────────────────────────────────────────
-  function requestDeleteClip(entry: ClipRow) {
-    setDeleteTarget(entry);
   }
 
   async function confirmDeleteClip(mode: DeleteMode) {
     const entry = deleteTarget;
     if (!entry) return;
     setDeleteTarget(null);
-
-    if (mode === "index") {
-      await removeClipFromIndex(entry);
-      return;
-    }
-
-    // Erase the file, then drop the row. The backend deletes the source and its
-    // index entry in one command, so a half-failed delete can't leave a row
-    // pointing at a file that no longer exists.
     try {
-      await deleteClipFile(entry.id, entry.path);
+      if (mode === "file") await deleteClipFile(entry.id, entry.path);
+      else if (entry.id >= 0) await removeFromLibrary(entry.id);
       setLibrary(prev => prev.filter(x => x.id !== entry.id));
-      if (openRow?.id === entry.id) closeEditor();
     } catch (err) {
-      console.error("Failed to delete clip file:", err);
-      // The file (and its row) are still there — reconcile with the index.
+      setGridNotice(String(err));
       loadView(activeView);
     }
   }
@@ -927,7 +904,7 @@ function App() {
         return next;
       });
     } catch (err) {
-      console.error("Failed to delete from server:", err);
+      setGridNotice(`Couldn't delete from server. ${err}`);
     }
   }
 
@@ -938,7 +915,12 @@ function App() {
     try {
       await renameLibraryClip(id, name);
     } catch (err) {
-      console.error("Failed to rename clip:", err);
+      if (openRow?.id === id) {
+        setOpenRow(openRow);
+        setError(String(err));
+      } else {
+        setGridNotice(String(err));
+      }
       loadView(activeView);
     }
   }
@@ -1002,7 +984,7 @@ function App() {
       setActiveView({ kind: "folder", id: folder.id });
     } catch (err) {
       console.error("Failed to create folder:", err);
-      setStatus(`Couldn't create folder: ${err}`);
+      setGridNotice(`Couldn't create folder: ${err}`);
     }
   }
 
@@ -1081,7 +1063,7 @@ function App() {
         onRemoveFromCurrentFolder={removeFromCurrentFolder}
         onRenameClip={doRename}
         onDeleteFromServer={deleteFromServer}
-        onRequestDelete={requestDeleteClip}
+        onRequestDelete={setDeleteTarget}
         mediaEndpoint={mediaEndpoint}
         storageProvider={storageProvider}
         syncedRels={syncedRels}
@@ -1092,6 +1074,12 @@ function App() {
         onAddClips={() => setAddOpen(true)}
       />
 
+      {!path && gridNotice && (
+        <div className="grid-notice" role="alert">
+          <span>{gridNotice}</span>
+          <button className="modal-close" aria-label="Dismiss" onClick={() => setGridNotice(null)}>×</button>
+        </div>
+      )}
       {path && (
         <div
           className="clip-modal-backdrop"
@@ -1100,6 +1088,7 @@ function App() {
           }}
         >
           <div
+            ref={editorRef}
             className="clip-modal"
             role="dialog"
             aria-modal="true"
@@ -1121,13 +1110,14 @@ function App() {
                     onBlur={commitHeaderRename}
                   />
                 ) : (
-                  <span
+                  <button
                     className="clip-name"
-                    title="Click to rename"
+                    disabled={!openRow}
+                    title="Rename clip"
                     onClick={startHeaderRename}
                   >
                     {openName}
-                  </span>
+                  </button>
                 )}
                 {meta && (
                   <span className="clip-details">
