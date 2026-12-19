@@ -3,8 +3,10 @@
 // the readouts stable in width (tabular numerals).
 export function formatTimecode(secs: number): string {
   const total = Number.isFinite(secs) && secs > 0 ? secs : 0;
-  const m = Math.floor(total / 60);
-  const s = Math.floor(total % 60);
-  const d = Math.floor((total % 1) * 10);
+  // Scale before splitting off the fraction so 1.2 doesn't become 1.1.
+  const tenths = Math.floor(total * 10);
+  const m = Math.floor(tenths / 600);
+  const s = Math.floor(tenths / 10) % 60;
+  const d = tenths % 10;
   return `${m}:${s.toString().padStart(2, "0")}.${d}`;
 }

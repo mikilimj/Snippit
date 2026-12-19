@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, getAppRoot, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type Folder, type TrackConfig, type SetupResult } from "./api";
@@ -45,6 +45,8 @@ function App() {
   const [proxyPath, setProxyPath] = useState<string | null>(null);
   const [proxyStatus, setProxyStatus] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  // A path alone cannot distinguish closing and reopening the same clip.
+  const previewGeneration = useRef(0);
   // The player block (picture + timetable + transport) — the fullscreen target.
   const playerShellRef = useRef<HTMLDivElement>(null);
   const [inPoint, setInPoint] = useState<number | null>(null);
@@ -250,16 +252,14 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appRoot, activeView]);
 
-  // Force-mute the native <video> element's own audio the moment Web Audio
-  // takes over. React's `muted` prop only sets the attribute; on an
-  // already-rendering <video> node WebKitGTK doesn't reliably re-read it from
-  // a prop diff, so the element's first (default) embedded track kept playing
-  // alongside the same track's Web Audio copy — set the DOM property directly.
-  // The transport's mute has to win too: before the engine is ready the element
-  // is still the one making sound, and it has no volume of its own to scale.
-  useEffect(() => {
-    if (videoRef.current) videoRef.current.muted = audioReady || masterMuted;
-  }, [audioReady, masterMuted]);
+  // Until Web Audio takes over, apply the transport to the element itself.
+  // Source swaps remount it even if neither volume nor mute changed.
+  useLayoutEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.volume = masterVolume;
+    video.muted = audioReady || masterMuted || masterVolume === 0;
+  }, [audioReady, masterMuted, masterVolume, path, proxyPath, videoOnlyPath]);
 
   // Apply the transport bar's master volume to the live engine (and remember it
   // for engines built later, i.e. the next clip).
@@ -385,13 +385,18 @@ function App() {
     v.currentTime = r.paused ? r.time : engineRef.current?.currentMediaTime() ?? r.time;
     // If resuming is refused, park the engine too — otherwise audio would keep
     // running against a frozen video with no timeupdate ticks to correct it.
-    if (!r.paused) v.play().catch(() => engineRef.current?.pause());
+    if (!r.paused) v.play().catch(() => {
+      if (videoRef.current !== v) return;
+      engineRef.current?.pause();
+      setPlaying(false);
+    });
   }
 
   // Native-first, proxy-fallback (spec §4.4): if the WebView can't decode the
   // original, transcode a 720p H.264 proxy in the background and switch to it.
   // If the proxy itself fails, surface the error instead of looping.
   function handleVideoError(e: React.SyntheticEvent<HTMLVideoElement>) {
+    if (e.currentTarget !== videoRef.current) return;
     const err = e.currentTarget.error;
     // A failing video-only remux is not a codec problem — the same streams just
     // played from the previous source. Drop back to it and don't retry.
@@ -410,12 +415,16 @@ function App() {
     if (path && shouldTryProxy(proxyPath)) {
       setVideoError(null);
       setProxyStatus("This format won't play natively. Building a compatible preview…");
+      const generation = previewGeneration.current;
       ensureProxy(path)
         .then(pp => {
+          if (generation !== previewGeneration.current) return;
+          setPreparedVideoOnly(null);
           setProxyPath(pp);
           setProxyStatus(null);
         })
         .catch(genErr => {
+          if (generation !== previewGeneration.current) return;
           setProxyStatus(null);
           setVideoError(`Couldn't build a preview: ${genErr}`);
         });
@@ -701,6 +710,7 @@ function App() {
   // Everything transient about the open clip lives here so the popup can be
   // opened and closed without leaking preview/audio state into the next clip.
   function resetPreview() {
+    previewGeneration.current++;
     setError(null);
     setVideoError(null);
     setProxyPath(null);
@@ -754,11 +764,13 @@ function App() {
     }
 
     resetPreview();
+    const generation = previewGeneration.current;
     setPath(p);
     setMeta(null);
 
     try {
       const m = await probeClip(p);
+      if (generation !== previewGeneration.current) return;
       setMeta(m);
       // The trim slider starts out covering the whole clip: from the very first
       // frame to the very last one.
@@ -769,12 +781,14 @@ function App() {
       // is unsorted, so it only appears in views that show new clips.
       addToLibrary(p, m)
         .then(row => {
+          if (generation !== previewGeneration.current) return;
           // The popup header reads (and renames) this row's display name.
           setOpenRow(row);
           if (!newClipBelongsInView(activeView)) return;
           setLibrary(prev => upsertByCapture(prev, row));
         })
         .catch(err => {
+          if (generation !== previewGeneration.current) return;
           console.error("Failed to add clip to library:", err);
           // In-session stand-in for the row the backend would have returned. Its
           // sort key must match the backend's `COALESCE(captured_at, file_mtime)`
@@ -818,15 +832,17 @@ function App() {
         const indices = m.audioTracks.map(t => t.index);
         prepareAudioTracks(p, indices)
           .then(paths => {
+            if (generation !== previewGeneration.current) return;
             setAudioTrackPaths(paths);
             setAudioPreparingMsg(null);
           })
           .catch(err => {
-            setAudioPreparingMsg(null);
-            console.error("Audio track extraction failed:", err);
+            if (generation !== previewGeneration.current) return;
+            setAudioPreparingMsg(`Preview mix unavailable. ${err}`);
           });
       }
     } catch (e) {
+      if (generation !== previewGeneration.current) return;
       setError(String(e));
       setMeta(null);
     }
@@ -1146,7 +1162,7 @@ function App() {
                   ref={videoRef}
                   key={previewPath(path, proxyPath, videoOnlyPath)}
                   src={mediaUrl(mediaEndpoint, previewPath(path, proxyPath, videoOnlyPath))}
-                  muted={audioReady || masterMuted}
+                  muted={audioReady || masterMuted || masterVolume === 0}
                   preload="metadata"
                   className="video-player"
                   draggable={false}

@@ -116,7 +116,7 @@ export class ChunkedAudioEngine {
    * new OS audio stream. Stopped sources are sample-accurate silence anyway.
    */
   pause() {
-    if (this.disposed) return;
+    if (this.disposed || !this.playing) return;
     // Read the position off the anchor pair before the engine clock stops being
     // meaningful: it decides which single chunk survives the prune below.
     const at = engineMediaTime(this.ctx.currentTime, this.anchorMedia, this.anchorCtx);
@@ -236,9 +236,14 @@ export class ChunkedAudioEngine {
     if (!this.active[track]) return Promise.resolve(null);
 
     const p = audioChunk(this.trackPaths[track], idx * CHUNK_SECONDS, CHUNK_SECONDS)
-      .then(bytes => this.ctx.decodeAudioData(bytes))
+      .then(bytes => {
+        if (this.disposed || !this.playing || !this.active[track]) return null;
+        return this.ctx.decodeAudioData(bytes);
+      })
       .then(buf => {
-        if (this.disposed || !this.active[track]) return null;
+        // pause() already pruned the cache. Late decodes from a seek must not
+        // repopulate it while the video is parked.
+        if (!buf || this.disposed || !this.playing || !this.active[track]) return null;
         this.buffers.set(key, buf);
         this.evictFarChunks(track);
         return buf;
@@ -256,9 +261,6 @@ export class ChunkedAudioEngine {
 
   /** Drop cached chunks far from the playhead so memory stays bounded. */
   private evictFarChunks(track: number) {
-    // While paused the anchor clock keeps running ahead of the real position, so
-    // an eviction here would throw away the chunk pause() deliberately kept.
-    if (!this.playing) return;
     const cur = chunkIndexAt(
       engineMediaTime(this.ctx.currentTime, this.anchorMedia, this.anchorCtx)
     );

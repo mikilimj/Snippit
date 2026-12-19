@@ -4,6 +4,8 @@ import { formatTimecode } from "./timecode";
 describe("formatTimecode", () => {
   it("formats sub-minute times", () => {
     expect(formatTimecode(0)).toBe("0:00.0");
+    expect(formatTimecode(1.2)).toBe("0:01.2");
+    expect(formatTimecode(61.4)).toBe("1:01.4");
     expect(formatTimecode(9.99)).toBe("0:09.9");
   });
 
