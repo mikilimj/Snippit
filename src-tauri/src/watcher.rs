@@ -82,9 +82,11 @@ fn scan_into(dir: &Path, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // Do not follow links out of the selected directory or into cycles.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
             scan_into(&path, out);
-        } else if is_video_extension(&path) {
+        } else if kind.is_file() && is_video_extension(&path) {
             out.push(path);
         }
     }
@@ -141,11 +143,11 @@ pub fn collect_import_files(
         };
         for file in found {
             let key = file.to_string_lossy().to_string();
-            if existing.contains(&key) {
-                skipped += 1;
+            if !seen.insert(key.clone()) {
                 continue;
             }
-            if !seen.insert(key) {
+            if existing.contains(&key) {
+                skipped += 1;
                 continue;
             }
             files.push(file);
@@ -256,6 +258,18 @@ mod tests {
         assert_eq!(found, vec!["a.mp4", "b.mkv", "c.MOV"]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn folder_scans_stay_inside_the_picked_tree() {
+        let root = temp_subdir("links");
+        let picked = root.join("picked");
+        fs::create_dir(&picked).unwrap();
+        fs::write(root.join("outside.mp4"), b"v").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.mp4"), picked.join("link.mp4")).unwrap();
+        std::os::unix::fs::symlink(&root, picked.join("loop")).unwrap();
+        assert!(scan_video_files(&picked).is_empty());
+    }
+
     #[test]
     fn scan_video_files_on_missing_dir_is_empty() {
         let root = temp_subdir("scan_missing");
@@ -271,8 +285,7 @@ mod tests {
         let a = root.join("a.mp4");
         let existing: HashSet<String> = [a.to_string_lossy().to_string()].into_iter().collect();
 
-        // The same folder twice plus its already-indexed file: a.mp4 is the only
-        // reported skip (twice, once per pick), and b.mov is queued once.
+        // Count each file only once even when individual and folder picks overlap.
         let picks = vec![root.clone(), root.clone(), a];
         let (files, skipped) = collect_import_files(&picks, &existing);
         let names: Vec<String> = files
@@ -280,7 +293,7 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["b.mov"]);
-        assert_eq!(skipped, 3);
+        assert_eq!(skipped, 1);
     }
 
     #[test]

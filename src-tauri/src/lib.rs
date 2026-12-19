@@ -704,19 +704,27 @@ fn list_watched_folders(app: tauri::AppHandle) -> Result<Vec<String>, String> {
 /// away; the live `notify` watcher re-targets on next launch, the same contract as
 /// relocating the source folder.
 #[tauri::command]
-fn add_watched_folder(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
+async fn add_watched_folder(app: tauri::AppHandle) -> Result<Option<Vec<String>>, String> {
     let root = resolve_root(&app)?;
     let root_path = Path::new(&root);
-    let canonical = dunce::canonicalize(&path).map_err(|e| format!("Can't open {path}: {e}"))?;
+    let picker = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        picker.dialog().file().set_title("Folder to watch").blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(picked) = picked else { return Ok(None) };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    let canonical = dunce::canonicalize(&path).map_err(|e| e.to_string())?;
     if !canonical.is_dir() {
         return Err(format!("{} is not a folder.", canonical.display()));
     }
-    let canonical = canonical.to_string_lossy().to_string();
+    let canonical = canonical.to_str().ok_or("Unsupported folder name.")?;
     let settings = setup::update_settings(root_path, |s| {
-        setup::add_extra_folder(s, root_path, &canonical)
+        setup::add_extra_folder(s, root_path, canonical)
     })?;
     scan_folders_now(&app);
-    Ok(settings.extra_folders)
+    Ok(Some(settings.extra_folders))
 }
 
 /// Stops watching an extra folder. Clips already indexed stay in the library, and
@@ -1219,6 +1227,9 @@ async fn ingest_file_inner(
     path: &Path,
     automatic: bool,
 ) -> Result<Option<library::ClipRow>, String> {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
     if automatic && library::was_removed(&open_library(app)?, &path.to_string_lossy())? {
         return Ok(None);
     }
@@ -1264,6 +1275,9 @@ async fn ingest_and_emit(
     if !in_flight.lock().unwrap().insert(path.clone()) {
         return false; // already being ingested from another event
     }
+    // Bound sidecar concurrency even when a new watched folder has hundreds of files.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _slot = SLOTS.acquire().await.expect("ingest semaphore stays open");
     let result = ingest_file_inner(&app, &path, automatic).await;
     in_flight.lock().unwrap().remove(&path);
     if let Ok(Some(row)) = result {
@@ -1363,6 +1377,38 @@ fn rescan_library(app: tauri::AppHandle) {
     scan_folders_now(&app);
 }
 
+/// Bulk import can grant player access by adding new rows. Accept only paths
+/// returned by the native picker, even when the dialog makes several picks.
+#[derive(Default)]
+struct ImportPicks(Mutex<HashSet<PathBuf>>);
+
+#[tauri::command]
+async fn pick_import_paths(app: tauri::AppHandle, folders: bool) -> Result<Vec<String>, String> {
+    let picker = app.clone();
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        let dialog = picker.dialog().file();
+        if folders {
+            dialog.set_title("Add folders of clips").blocking_pick_folders()
+        } else {
+            dialog.set_title("Add video files")
+                .add_filter("Video", setup::VIDEO_EXTENSIONS)
+                .blocking_pick_files()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    for picked in selected.unwrap_or_default() {
+        let path = picked.into_path().map_err(|e| e.to_string())?;
+        let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+        if (folders && path.is_dir()) || (!folders && setup::is_video_extension(&path) && path.is_file()) {
+            paths.push(path.to_str().ok_or("Unsupported file name.")?.to_owned());
+        }
+    }
+    app.state::<ImportPicks>().0.lock().unwrap().extend(paths.iter().map(PathBuf::from));
+    Ok(paths)
+}
+
 /// One bulk import at a time: a second dialog (or a reopened one) would otherwise
 /// interleave its progress with the running job's events.
 static IMPORT_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -1388,6 +1434,7 @@ struct ImportBatch {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportProgress {
+    import_id: u32,
     done: usize,
     total: usize,
     added: usize,
@@ -1397,6 +1444,7 @@ struct ImportProgress {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportResult {
+    import_id: u32,
     total: usize,
     skipped: usize,
     added: usize,
@@ -1408,22 +1456,36 @@ struct ImportResult {
 /// Skips files the library already has; reports progress via `import-progress`
 /// and completion via `import-done`.
 #[tauri::command]
-async fn import_paths(app: tauri::AppHandle, paths: Vec<String>) -> Result<ImportBatch, String> {
-    let Some((root, _folders)) = resolve_watched_folders(&app) else {
-        return Err("Finish setup before adding clips.".to_string());
-    };
-    let existing = indexed_clip_paths(&root);
-    let picks: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let (candidates, skipped) = watcher::collect_import_files(&picks, &existing);
-    let total = candidates.len();
+async fn import_paths(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+    import_id: u32,
+) -> Result<ImportBatch, String> {
+    let root = resolve_root(&app)?;
     if IMPORT_RUNNING.swap(true, Ordering::SeqCst) {
         return Err("An import is already running.".to_string());
     }
+    let guard = ImportGuard;
+    let picks: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    {
+        let allowed = app.state::<ImportPicks>();
+        let allowed = allowed.0.lock().unwrap();
+        if picks.iter().any(|p| !allowed.contains(p) || dunce::canonicalize(p).ok().as_ref() != Some(p)) {
+            return Err("Select the files or folders again.".into());
+        }
+    }
+    let (candidates, skipped) = tauri::async_runtime::spawn_blocking(move || {
+        let existing = indexed_clip_paths(&root.to_string_lossy());
+        watcher::collect_import_files(&picks, &existing)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let total = candidates.len();
     let in_flight = app.state::<InFlight>().0.clone();
     let app_for_task = app.clone();
 
     tauri::async_runtime::spawn(async move {
-        let _guard = ImportGuard;
+        let _guard = guard;
         let mut added = 0;
         // One file at a time: each ingest probes + thumbnails, and a folder of
         // hundreds must not launch hundreds of ffmpeg processes at once.
@@ -1434,13 +1496,14 @@ async fn import_paths(app: tauri::AppHandle, paths: Vec<String>) -> Result<Impor
             let _ = app_for_task.emit(
                 "import-progress",
                 ImportProgress {
+                    import_id,
                     done: i + 1,
                     total,
                     added,
                 },
             );
         }
-        let _ = app_for_task.emit("import-done", ImportResult { total, skipped, added });
+        let _ = app_for_task.emit("import-done", ImportResult { import_id, total, skipped, added });
     });
 
     Ok(ImportBatch { total, skipped })
@@ -2412,6 +2475,7 @@ pub fn run() {
             let (endpoint, access) = media_server::start(app.path().app_config_dir()?);
             app.manage(MediaEndpoint(endpoint));
             app.manage(access);
+            app.manage(ImportPicks::default());
             app.manage(WatchStarted(AtomicBool::new(false)));
             app.manage(watcher::LiveWatchers::default());
             app.manage(InFlight(Arc::new(Mutex::new(HashSet::new()))));
@@ -2504,6 +2568,7 @@ pub fn run() {
             remove_from_library,
             delete_clip_file,
             rescan_library,
+            pick_import_paths,
             import_paths,
             set_clip_favorite,
             rename_library_clip,

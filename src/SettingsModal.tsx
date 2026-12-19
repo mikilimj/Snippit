@@ -161,14 +161,14 @@ export function SettingsModal({
   }
 
   async function addFolder() {
-    const picked = await open({ directory: true, multiple: false, title: "Folder to watch" });
-    if (typeof picked !== "string") return;
     setFolderBusy(true);
     setNote(null);
     try {
-      setExtraFolders(await addWatchedFolder(picked));
+      const updated = await addWatchedFolder();
+      if (!updated) return;
+      setExtraFolders(updated);
       setNote({
-        text: `Indexing clips in ${picked}. Live watching starts next launch.`,
+        text: `Indexing clips in ${updated[updated.length - 1]}. Live watching starts next launch.`,
         error: false,
       });
     } catch (e) {

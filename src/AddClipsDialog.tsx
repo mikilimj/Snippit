@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
-import { importPaths, type ImportProgress, type ImportResult } from "./api";
+import { importSummary } from "./importSummary";
+import { importPaths, pickImportPaths, type ImportProgress, type ImportResult } from "./api";
 import { basename } from "./libraryPaths";
 import { Icon } from "./Icon";
 
-const VIDEO_FILTER = [{ name: "Video", extensions: ["mp4", "mkv", "mov", "avi", "webm", "flv"] }];
+let nextImportId = 0;
 
 /**
  * One-shot add: pick individual files and/or folders and index them. Picked
@@ -14,6 +14,7 @@ const VIDEO_FILTER = [{ name: "Video", extensions: ["mp4", "mkv", "mov", "avi", 
  * the grid header.
  */
 export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
+  const activeImport = useRef<number | null>(null);
   const [picked, setPicked] = useState<string[]>([]);
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
@@ -23,8 +24,12 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
   // Bulk import reports progress through events; the command itself only says
   // how many files it will walk through.
   useEffect(() => {
-    const progressSub = listen<ImportProgress>("import-progress", e => setProgress(e.payload));
+    const progressSub = listen<ImportProgress>("import-progress", e => {
+      if (e.payload.importId === activeImport.current) setProgress(e.payload);
+    });
     const doneSub = listen<ImportResult>("import-done", e => {
+      if (e.payload.importId !== activeImport.current) return;
+      activeImport.current = null;
       setResult(e.payload);
       setImporting(false);
     });
@@ -42,31 +47,29 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
-  function addPicks(paths: string[]) {
-    if (paths.length === 0) return;
-    setPicked(prev => [...new Set([...prev, ...paths])]);
-  }
-
-  async function pickFiles() {
-    const picked = await open({ multiple: true, title: "Add video files", filters: VIDEO_FILTER });
-    addPicks(Array.isArray(picked) ? picked : picked ? [picked] : []);
-  }
-
-  async function pickFolders() {
-    const picked = await open({ directory: true, multiple: true, title: "Add folders of clips" });
-    addPicks(Array.isArray(picked) ? picked : picked ? [picked] : []);
+  async function pick(folders: boolean) {
+    setError(null);
+    try {
+      const paths = await pickImportPaths(folders);
+      setPicked(prev => [...new Set([...prev, ...paths])]);
+    } catch (e) {
+      setError(String(e));
+    }
   }
 
   async function startImport() {
     setError(null);
     setResult(null);
-    setProgress({ done: 0, total: 0, added: 0 });
+    const importId = ++nextImportId;
+    activeImport.current = importId;
+    setProgress({ importId, done: 0, total: 0, added: 0 });
     setImporting(true);
     try {
-      const batch = await importPaths(picked);
+      const batch = await importPaths(picked, importId);
       // Keep the summary honest even if every pick was already indexed.
       setProgress(prev => (prev ? { ...prev, total: batch.total } : prev));
     } catch (e) {
+      activeImport.current = null;
       setError(String(e));
       setImporting(false);
     }
@@ -74,14 +77,7 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
 
   function summary(): string {
     if (error) return error;
-    if (result) {
-      if (result.total === 0 && result.skipped === 0) return "No videos found.";
-      const failed = result.total - result.added;
-      const parts = [`Added ${result.added} clip${result.added === 1 ? "" : "s"}.`];
-      if (result.skipped > 0) parts.push(`${result.skipped} already in the library.`);
-      if (failed > 0) parts.push(`${failed} couldn't be read.`);
-      return parts.join(" ");
-    }
+    if (result) return importSummary(result);
     if (importing) {
       return progress && progress.total > 0
         ? `Adding ${progress.done}/${progress.total}…`
@@ -114,11 +110,11 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
               Folders are scanned for videos. Nothing is copied or moved.
             </p>
             <div className="settings-actions">
-              <button className="btn-sm" onClick={pickFiles} disabled={importing || !!result}>
+              <button className="btn-sm" onClick={() => pick(false)} disabled={importing || !!result}>
                 <Icon name="plus" size={14} />
                 Files…
               </button>
-              <button className="btn-sm" onClick={pickFolders} disabled={importing || !!result}>
+              <button className="btn-sm" onClick={() => pick(true)} disabled={importing || !!result}>
                 <Icon name="folder-plus" size={14} />
                 Folder…
               </button>
@@ -166,7 +162,7 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
             {summary()}
           </span>
           <button className="btn-cancel" onClick={onClose}>
-            {result ? "Done" : "Cancel"}
+            {importing ? "Run in background" : result ? "Done" : "Cancel"}
           </button>
           {!result && (
             <button
@@ -182,4 +178,3 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
     </div>
   );
 }
-

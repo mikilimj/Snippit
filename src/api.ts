@@ -103,6 +103,10 @@ export function rescanLibrary(): Promise<void> {
   return invoke<void>("rescan_library");
 }
 
+export function pickImportPaths(folders: boolean): Promise<string[]> {
+  return invoke<string[]>("pick_import_paths", { folders });
+}
+
 /** What a one-shot bulk import will do: files to ingest and picks already indexed. */
 export interface ImportBatch {
   total: number;
@@ -111,6 +115,7 @@ export interface ImportBatch {
 
 /** Progress for a running bulk import (`import-progress` event). */
 export interface ImportProgress {
+  importId: number;
   done: number;
   total: number;
   added: number;
@@ -118,6 +123,7 @@ export interface ImportProgress {
 
 /** Final totals for a bulk import (`import-done` event). */
 export interface ImportResult extends ImportBatch {
+  importId: number;
   added: number;
 }
 
@@ -126,8 +132,8 @@ export interface ImportResult extends ImportBatch {
  * watched folders. Progress arrives via `import-progress`, completion via
  * `import-done`; each indexed clip is delivered as a `clip-added` event.
  */
-export function importPaths(paths: string[]): Promise<ImportBatch> {
-  return invoke<ImportBatch>("import_paths", { paths });
+export function importPaths(paths: string[], importId: number): Promise<ImportBatch> {
+  return invoke<ImportBatch>("import_paths", { paths, importId });
 }
 
 /** A virtual folder (user-named grouping of clips). Mirrors Rust `library::Folder`. */
@@ -315,8 +321,8 @@ export function listWatchedFolders(): Promise<string[]> {
 }
 
 /** Registers another folder to index; returns the updated list. */
-export function addWatchedFolder(path: string): Promise<string[]> {
-  return invoke<string[]>("add_watched_folder", { path });
+export function addWatchedFolder(): Promise<string[] | null> {
+  return invoke<string[] | null>("add_watched_folder");
 }
 
 /** Stops watching an extra folder; returns the updated list. Indexed clips stay. */
