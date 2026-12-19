@@ -83,7 +83,9 @@ fn scan_into(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         // Do not follow links out of the selected directory or into cycles.
-        let Ok(kind) = entry.file_type() else { continue };
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         if kind.is_dir() {
             scan_into(&path, out);
         } else if kind.is_file() && is_video_extension(&path) {
@@ -320,7 +322,10 @@ mod tests {
             vec![root.join("Clips")]
         );
         // empty mode: just Clips/
-        assert_eq!(watched_folders(root, "empty", None, &[]), vec![root.join("Clips")]);
+        assert_eq!(
+            watched_folders(root, "empty", None, &[]),
+            vec![root.join("Clips")]
+        );
     }
 
     #[test]

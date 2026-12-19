@@ -1,15 +1,15 @@
-pub mod probe;
 pub mod bundle;
+mod cache;
 pub mod export;
-pub mod setup;
 pub mod library;
 pub mod media;
-pub mod relocate;
-pub mod watcher;
-pub mod remote;
-pub mod sync;
-mod cache;
 mod media_server;
+pub mod probe;
+pub mod relocate;
+pub mod remote;
+pub mod setup;
+pub mod sync;
+pub mod watcher;
 
 use export::{
     build_compress_pass_args, build_sequence_args, build_trim_args, build_trim_compatible_args,
@@ -250,8 +250,10 @@ async fn prepare_audio_tracks(
                 .map_err(|e| e.to_string())?
                 .args([
                     "-y",
-                    "-i", &input,
-                    "-map", &format!("0:{idx}"),
+                    "-i",
+                    &input,
+                    "-map",
+                    &format!("0:{idx}"),
                     "-vn",
                     "-c:a", "aac",
                     "-b:a", "192k",
@@ -366,7 +368,10 @@ async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<Strin
         .shell()
         .sidecar("ffmpeg")
         .map_err(|e| e.to_string())?
-        .args(media::build_video_only_args(&input.to_string_lossy(), &out_str))
+        .args(media::build_video_only_args(
+            &input.to_string_lossy(),
+            &out_str,
+        ))
         .output()
         .await
         .map_err(|e| e.to_string())?;
@@ -709,11 +714,17 @@ async fn add_watched_folder(app: tauri::AppHandle) -> Result<Option<Vec<String>>
     let root_path = Path::new(&root);
     let picker = app.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || {
-        picker.dialog().file().set_title("Folder to watch").blocking_pick_folder()
+        picker
+            .dialog()
+            .file()
+            .set_title("Folder to watch")
+            .blocking_pick_folder()
     })
     .await
     .map_err(|e| e.to_string())?;
-    let Some(picked) = picked else { return Ok(None) };
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
     let path = picked.into_path().map_err(|e| e.to_string())?;
     let canonical = dunce::canonicalize(&path).map_err(|e| e.to_string())?;
     if !canonical.is_dir() {
@@ -1326,7 +1337,12 @@ fn scan_folders_now(app: &tauri::AppHandle) {
             if existing.contains(&file.to_string_lossy().to_string()) {
                 continue;
             }
-            tauri::async_runtime::spawn(ingest_and_emit(app.clone(), file, in_flight.clone(), true));
+            tauri::async_runtime::spawn(ingest_and_emit(
+                app.clone(),
+                file,
+                in_flight.clone(),
+                true,
+            ));
         }
     }
 }
@@ -1388,9 +1404,12 @@ async fn pick_import_paths(app: tauri::AppHandle, folders: bool) -> Result<Vec<S
     let selected = tauri::async_runtime::spawn_blocking(move || {
         let dialog = picker.dialog().file();
         if folders {
-            dialog.set_title("Add folders of clips").blocking_pick_folders()
+            dialog
+                .set_title("Add folders of clips")
+                .blocking_pick_folders()
         } else {
-            dialog.set_title("Add video files")
+            dialog
+                .set_title("Add video files")
                 .add_filter("Video", setup::VIDEO_EXTENSIONS)
                 .blocking_pick_files()
         }
@@ -1401,11 +1420,17 @@ async fn pick_import_paths(app: tauri::AppHandle, folders: bool) -> Result<Vec<S
     for picked in selected.unwrap_or_default() {
         let path = picked.into_path().map_err(|e| e.to_string())?;
         let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
-        if (folders && path.is_dir()) || (!folders && setup::is_video_extension(&path) && path.is_file()) {
+        if (folders && path.is_dir())
+            || (!folders && setup::is_video_extension(&path) && path.is_file())
+        {
             paths.push(path.to_str().ok_or("Unsupported file name.")?.to_owned());
         }
     }
-    app.state::<ImportPicks>().0.lock().unwrap().extend(paths.iter().map(PathBuf::from));
+    app.state::<ImportPicks>()
+        .0
+        .lock()
+        .unwrap()
+        .extend(paths.iter().map(PathBuf::from));
     Ok(paths)
 }
 
@@ -1470,7 +1495,10 @@ async fn import_paths(
     {
         let allowed = app.state::<ImportPicks>();
         let allowed = allowed.0.lock().unwrap();
-        if picks.iter().any(|p| !allowed.contains(p) || dunce::canonicalize(p).ok().as_ref() != Some(p)) {
+        if picks
+            .iter()
+            .any(|p| !allowed.contains(p) || dunce::canonicalize(p).ok().as_ref() != Some(p))
+        {
             return Err("Select the files or folders again.".into());
         }
     }
@@ -1503,7 +1531,15 @@ async fn import_paths(
                 },
             );
         }
-        let _ = app_for_task.emit("import-done", ImportResult { import_id, total, skipped, added });
+        let _ = app_for_task.emit(
+            "import-done",
+            ImportResult {
+                import_id,
+                total,
+                skipped,
+                added,
+            },
+        );
     });
 
     Ok(ImportBatch { total, skipped })
@@ -2376,8 +2412,11 @@ async fn storage_download_thumb(app: tauri::AppHandle, rel_name: String) -> Resu
     let local_str = local.to_string_lossy().to_string();
     let remote = remote::remote_dir(base.as_deref(), &format!("Thumbnails/{filename}"));
     run_rclone(&app, remote::download_args(&cfg, &remote, &local_str)).await?;
-    app.state::<Arc<MediaAccess>>()
-        .register_generated(&local_str, None, GeneratedKind::Thumbnail)?;
+    app.state::<Arc<MediaAccess>>().register_generated(
+        &local_str,
+        None,
+        GeneratedKind::Thumbnail,
+    )?;
     Ok(local_str)
 }
 

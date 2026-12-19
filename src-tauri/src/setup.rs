@@ -159,7 +159,8 @@ pub fn write_settings(root: &Path, settings: &SetupSettings) -> Result<(), Strin
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     // Readers (including sync) should only see complete settings documents.
     let pending = root.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
-    let result = fs::write(&pending, json).and_then(|_| fs::rename(&pending, root.join("settings.json")));
+    let result =
+        fs::write(&pending, json).and_then(|_| fs::rename(&pending, root.join("settings.json")));
     if result.is_err() {
         let _ = fs::remove_file(pending);
     }
@@ -274,14 +275,16 @@ pub fn add_extra_folder(
         return Err("Choose a folder first.".to_string());
     }
     let matches = |folder: &Path| {
-        folder == Path::new(path)
-            || dunce::canonicalize(folder).is_ok_and(|p| p == Path::new(path))
+        folder == Path::new(path) || dunce::canonicalize(folder).is_ok_and(|p| p == Path::new(path))
     };
     if matches(&root.join("Clips")) {
         return Err("Clips/ is always watched, so it cannot be added again.".to_string());
     }
     if (settings.ingestion_mode == "watch"
-        && settings.source_folder.as_ref().is_some_and(|p| matches(Path::new(p))))
+        && settings
+            .source_folder
+            .as_ref()
+            .is_some_and(|p| matches(Path::new(p))))
         || settings.extra_folders.iter().any(|f| matches(Path::new(f)))
     {
         return Err("That folder is already watched.".to_string());
@@ -537,7 +540,10 @@ mod tests {
         assert_eq!(recovered.remote_provider.as_deref(), Some("sftp"));
         assert_eq!(recovered.export_device.as_deref(), Some("vaapi"));
         assert!(update_settings(&root, |s| remove_extra_folder(s, "/unknown")).is_err());
-        assert_eq!(fs::read_to_string(root.join("settings.json")).unwrap(), json);
+        assert_eq!(
+            fs::read_to_string(root.join("settings.json")).unwrap(),
+            json
+        );
         update_settings(&root, |s| add_extra_folder(s, &root, "/games")).unwrap();
         let saved = read_settings(&root).unwrap();
         assert_eq!(saved.tray_enabled, Some(false));
