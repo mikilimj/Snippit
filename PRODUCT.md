@@ -81,9 +81,8 @@ move rather than presenting every possible move at once.
    at different zoom levels, not two modes with two toolbars. Structure must reflect
    that; duplicated navigation is the symptom to eliminate.
 
-4. **Reachable without the mouse.** The trim keys already exist (`I`/`O`); the rest
-   of the workflow should match, and every shortcut should be discoverable in place
-   rather than documented elsewhere. Keyboard is the fast path, not the fallback.
+4. **Discoverable controls.** Make clip selection, trimming, mixing, and export
+   easy to find. Show shortcut hints beside the controls they apply to.
 
 5. **Honest state.** Exporting shows real progress, failures show real error text,
    and lossless-vs-re-encode is visible before the user commits. Never imply work is
@@ -91,15 +90,14 @@ move rather than presenting every possible move at once.
 
 ## Accessibility & Inclusion
 
-Target **WCAG 2.2 AA**, keyboard-complete.
+Target **WCAG 2.2 AA**.
 
 - Body text ≥4.5:1 against its surface; large text ≥3:1. The existing
   `--text-faint` (white at 40%) fails this and must be re-derived.
 - A visible focus indicator on every interactive control. The current codebase has
   exactly one `focus-visible` rule across ~1,400 lines of CSS — this is the largest
   concrete accessibility gap.
-- A complete keyboard path through find → trim → mix → export, with no
-  mouse-only affordance (hover-reveal actions need a focus-reveal twin).
+- Reveal actions on focus as well as hover.
 - `prefers-reduced-motion` alternative for every animation, including any
   ambient/background motion.
 - Do not encode meaning in hue alone: in/out points, sync status, and error states

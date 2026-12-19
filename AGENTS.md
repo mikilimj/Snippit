@@ -100,8 +100,8 @@ into one output stream (video stream-copied, audio re-encoded to AAC).
   first, then the folder list, then delete — and card names rename in place on a
   single click. Cards are keyboard targets too: `Enter`/`Space` opens, `Shift+F10`
   or the menu key opens the menu at the card, `F2` renames, `F` toggles favourite,
-  and the open menu is walked with arrows/Home/End (focus returns to the card when
-  it closes), so nothing here needs a pointer.
+  and arrows/Home/End move through the open menu. Focus returns to the card when
+  the menu closes.
 - `DeleteClipDialog.tsx` — the delete confirmation: "remove from Snippit only"
   (offered only for files outside the app's `Clips/` folder, which the watcher
   would otherwise re-index) or "delete the file from disk".

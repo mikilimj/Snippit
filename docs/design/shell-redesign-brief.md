@@ -23,8 +23,7 @@ twenty good seconds in Discord in under a minute.
 
 ## 2. Primary User Action
 
-**Find a clip, set in/out, and export — without leaving the keyboard or reading a
-label twice.**
+**Find a clip, set the in/out points, and export.**
 
 Everything else on screen is subordinate to that sentence. The audio-track mixer is
 the single exception that earns permanent visibility: it is the reason the product
@@ -60,7 +59,7 @@ one click away in the clip actions.
 
 | Reference | What is being borrowed | What is *not* |
 |---|---|---|
-| **Raycast** | Controls surface on demand and vanish when irrelevant; keyboard as the primary path, discoverable in place | Not the command-palette-as-only-navigation model — search is a field, not a modal |
+| **Raycast** | Controls appear when relevant and are discoverable in place | Search stays in a visible field |
 | **Vercel / MUBI** | Achromatic near-black shell, flat and matte, depth from spacing not shadow | Not the marketing gloss; this is a tool |
 | **DaVinci Resolve** | Neutral surround as a *color-fidelity* requirement around video; tabular timecode | Not the panel density or the twenty-toolbar wall — explicitly an anti-reference |
 
@@ -308,7 +307,7 @@ the shared form-control vocabulary.
 
 ## 8. Interaction Model
 
-### Keyboard map — complete path, no mouse required
+### Proposed shortcuts
 
 | Key | Action |
 |---|---|
@@ -327,8 +326,7 @@ the shared form-control vocabulary.
 | `Ctrl+E` | Export |
 | `?` | Shortcut sheet |
 
-Today only `I` and `O` are bound globally. Discoverability is in-place: shortcut hints
-render inside the controls they belong to, not in a help document.
+Show shortcut hints beside the controls they apply to.
 
 ### Accessibility work items
 
