@@ -873,7 +873,7 @@ function App() {
     // index entry in one command, so a half-failed delete can't leave a row
     // pointing at a file that no longer exists.
     try {
-      await deleteClipFile(entry.path);
+      await deleteClipFile(entry.id, entry.path);
       setLibrary(prev => prev.filter(x => x.id !== entry.id));
       if (openRow?.id === entry.id) closeEditor();
     } catch (err) {

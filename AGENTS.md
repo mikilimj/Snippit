@@ -36,8 +36,9 @@ before you call Rust work done, `cargo test` must pass.
 
 **Playback goes through an embedded HTTP server, not a custom URI scheme.**
 `media_server.rs` runs an axum server on `127.0.0.1` at a random port, serving local
-files with HTTP range support at `/file?path=<absolute-path>`. The frontend's
-`<video>` element just points at that URL. This exists because custom URI protocols
+media with HTTP range support at `/file?token=<session-token>&path=<absolute-path>`.
+Use `mediaUrl` with the endpoint from `getMediaEndpoint`. The server checks native
+picker selections, library membership and registered preview files on each request. This exists because custom URI protocols
 are unreliable for media in WebKitGTK; real HTTP works uniformly on Linux/Windows/macOS.
 
 **All preview audio flows through ONE shared AudioContext — the app must register

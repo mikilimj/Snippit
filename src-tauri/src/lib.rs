@@ -55,6 +55,10 @@ async fn pick_video_file(app: tauri::AppHandle) -> Result<Option<String>, String
         return Ok(None);
     };
     let path = selected.into_path().map_err(|e| e.to_string())?;
+    let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+    if !setup::is_video_extension(&path) {
+        return Err("Select a supported video file.".into());
+    }
     let path = path
         .into_os_string()
         .into_string()
@@ -210,10 +214,7 @@ async fn probe_path(app: &tauri::AppHandle, path: &str) -> Result<ClipMeta, Stri
 
 #[tauri::command]
 async fn probe_clip(app: tauri::AppHandle, path: String) -> Result<ClipMeta, String> {
-    let target = app
-        .state::<Arc<MediaAccess>>()
-        .source(&path)
-        .ok_or(MEDIA_ACCESS_DENIED)?;
+    let target = app.state::<Arc<MediaAccess>>().source(&path)?;
     probe_path(&app, &target.to_string_lossy()).await
 }
 
@@ -228,7 +229,7 @@ async fn prepare_audio_tracks(
     stream_indices: Vec<u32>,
 ) -> Result<Vec<String>, String> {
     let access = app.state::<Arc<MediaAccess>>();
-    let target = access.source(&path).ok_or(MEDIA_ACCESS_DENIED)?;
+    let target = access.source(&path)?;
     let input = target.to_string_lossy();
     let tmp_dir = std::env::temp_dir();
     let mut hasher = DefaultHasher::new();
@@ -990,11 +991,11 @@ fn add_to_library(
     path: String,
     meta: ClipMeta,
 ) -> Result<library::ClipRow, String> {
-    app.state::<Arc<MediaAccess>>()
-        .source(&path)
-        .ok_or(MEDIA_ACCESS_DENIED)?;
+    app.state::<Arc<MediaAccess>>().source(&path)?;
     let conn = open_library(&app)?;
-    library::upsert_clip(&conn, &path, &meta, None)
+    let row = library::upsert_clip(&conn, &path, &meta, None)?;
+    app.state::<Arc<MediaAccess>>().finish_selection(&path);
+    Ok(row)
 }
 
 #[tauri::command]
@@ -1006,28 +1007,17 @@ fn list_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>, String> 
 #[tauri::command]
 fn remove_from_library(app: tauri::AppHandle, id: i64) -> Result<(), String> {
     let conn = open_library(&app)?;
-    library::remove_clip(&conn, id)
+    library::remove_clip(&conn, id)?;
+    emit_status(&app);
+    Ok(())
 }
 
-/// Deletes a clip's source file from disk and drops it from the library index.
-/// The confirmation (and the "index only" alternative) lives in the UI; this
-/// command only ever runs against a regular file the library knows about.
 #[tauri::command]
-fn delete_clip_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let file = std::path::Path::new(&path);
-    if !file.is_file() {
-        return Err(format!("Not a file: {path}"));
-    }
-    std::fs::remove_file(file).map_err(|e| format!("Could not delete {path}: {e}"))?;
-    // The file is gone either way — a failed index cleanup must not report the
-    // delete as failed, it would leave the user thinking the file survived.
-    match open_library(&app).and_then(|conn| library::remove_clip_by_path(&conn, &path)) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            eprintln!("Deleted {path} but could not drop its index row: {err}");
-            Ok(())
-        }
-    }
+fn delete_clip_file(app: tauri::AppHandle, id: i64, path: String) -> Result<(), String> {
+    let conn = open_library(&app)?;
+    library::delete_clip_file(&conn, id, &path)?;
+    emit_status(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1097,7 +1087,7 @@ fn list_unsorted_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>,
 #[tauri::command]
 async fn ensure_proxy(app: tauri::AppHandle, path: String) -> Result<String, String> {
     let access = app.state::<Arc<MediaAccess>>();
-    let input = access.source(&path).ok_or(MEDIA_ACCESS_DENIED)?;
+    let input = access.source(&path)?;
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
@@ -1229,7 +1219,11 @@ fn file_mtime_unix(path: &Path) -> i64 {
 async fn ingest_file_inner(
     app: &tauri::AppHandle,
     path: &Path,
+    automatic: bool,
 ) -> Result<Option<library::ClipRow>, String> {
+    if automatic && library::was_removed(&open_library(app)?, &path.to_string_lossy())? {
+        return Ok(None);
+    }
     if !wait_for_stable_size(path).await {
         return Ok(None);
     }
@@ -1248,8 +1242,16 @@ async fn ingest_file_inner(
     let thumb_opt =
         ensure_thumbnail(app, Path::new(&root), &path_str, meta.duration_secs).await;
 
-    let conn = library::open_db(&Path::new(&root).join("library.db"))?;
-    let row = library::upsert_clip(&conn, &path_str, &meta, thumb_opt.as_deref())?;
+    let mut conn = library::open_db(&Path::new(&root).join("library.db"))?;
+    // A user may have removed the clip while the probe/thumbnail was running.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if !path.is_file() || (automatic && library::was_removed(&tx, &path_str)?) {
+        return Ok(None);
+    }
+    let row = library::upsert_clip(&tx, &path_str, &meta, thumb_opt.as_deref())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(row))
 }
 
@@ -1259,11 +1261,12 @@ async fn ingest_and_emit(
     app: tauri::AppHandle,
     path: PathBuf,
     in_flight: Arc<Mutex<HashSet<PathBuf>>>,
+    automatic: bool,
 ) -> bool {
     if !in_flight.lock().unwrap().insert(path.clone()) {
         return false; // already being ingested from another event
     }
-    let result = ingest_file_inner(&app, &path).await;
+    let result = ingest_file_inner(&app, &path, automatic).await;
     in_flight.lock().unwrap().remove(&path);
     if let Ok(Some(row)) = result {
         let _ = app.emit("clip-added", row);
@@ -1311,7 +1314,7 @@ fn scan_folders_now(app: &tauri::AppHandle) {
             if existing.contains(&file.to_string_lossy().to_string()) {
                 continue;
             }
-            tauri::async_runtime::spawn(ingest_and_emit(app.clone(), file, in_flight.clone()));
+            tauri::async_runtime::spawn(ingest_and_emit(app.clone(), file, in_flight.clone(), true));
         }
     }
 }
@@ -1348,7 +1351,7 @@ fn start_watching(app: &tauri::AppHandle) {
             tauri::async_runtime::spawn(async move {
                 // Discard events that were queued before the folder was removed.
                 if app.state::<watcher::LiveWatchers>().is_watching(&folder) {
-                    ingest_and_emit(app, path, in_flight).await;
+                    ingest_and_emit(app, path, in_flight, true).await;
                 }
             });
         }
@@ -1427,7 +1430,7 @@ async fn import_paths(app: tauri::AppHandle, paths: Vec<String>) -> Result<Impor
         // One file at a time: each ingest probes + thumbnails, and a folder of
         // hundreds must not launch hundreds of ffmpeg processes at once.
         for (i, file) in candidates.into_iter().enumerate() {
-            if ingest_and_emit(app_for_task.clone(), file, in_flight.clone()).await {
+            if ingest_and_emit(app_for_task.clone(), file, in_flight.clone(), false).await {
                 added += 1;
             }
             let _ = app_for_task.emit(
@@ -2252,7 +2255,7 @@ async fn storage_import_clips(app: tauri::AppHandle, rel_names: Vec<String>) -> 
         let local_str = local.to_string_lossy().to_string();
         run_rclone(&app, remote::download_args(&cfg, &remote, &local_str)).await?;
 
-        if let Ok(Some(row)) = ingest_file_inner(&app, &local).await {
+        if let Ok(Some(row)) = ingest_file_inner(&app, &local, false).await {
             let _ = app.emit("clip-added", row);
             let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
             let mtime = file_mtime_unix(&local);

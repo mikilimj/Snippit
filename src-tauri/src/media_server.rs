@@ -1,3 +1,4 @@
+use crate::library::MediaPath;
 use axum::{
     body::Body,
     extract::{Query, State},
@@ -65,25 +66,33 @@ impl MediaAccess {
         Ok(())
     }
 
-    pub fn source(&self, path: &str) -> Option<PathBuf> {
+    /// Once the native selection is indexed, the index controls access, including
+    /// revocation on removal and replacement during a bundle import.
+    pub fn finish_selection(&self, path: &str) {
+        self.selected.lock().unwrap().remove(path);
+    }
+
+    pub fn source(&self, path: &str) -> Result<PathBuf, String> {
         let selected = self.selected.lock().unwrap().get(path).cloned();
         if let Some(target) = selected {
-            return regular_file(path).filter(|actual| *actual == target);
+            return regular_file(path)
+                .filter(|actual| *actual == target)
+                .ok_or_else(|| "The selected video moved or is unavailable.".into());
         }
-        // Watcher imports, bundle imports, and removals all update the index.
-        // Consult it at read time so those changes apply to the next request.
-        let root = self.library_root()?;
-        if !crate::library::contains_media_path(&root.join("library.db"), path, false) {
-            return None;
+        let root = self.library_root().ok_or(crate::MEDIA_ACCESS_DENIED)?;
+        if !crate::library::contains_media_path(&root.join("library.db"), path, MediaPath::Clip)? {
+            return Err(crate::MEDIA_ACCESS_DENIED.into());
         }
-        regular_file(path)
+        regular_non_link(path).ok_or_else(|| format!("Clip is missing or unavailable: {path}"))
     }
 
     pub fn video(&self, path: &str) -> Option<(String, PathBuf)> {
         if let Some(file) = self.generated(path, GeneratedKind::Video) {
             return Some((file.source?, file.target));
         }
-        self.source(path).map(|target| (path.to_owned(), target))
+        self.source(path)
+            .ok()
+            .map(|target| (path.to_owned(), target))
     }
 
     pub fn audio(&self, path: &str) -> Option<PathBuf> {
@@ -97,7 +106,7 @@ impl MediaAccess {
         source: Option<&str>,
         kind: GeneratedKind,
     ) -> Result<(), String> {
-        let target = cache_file(path).ok_or("The preview cache file is unavailable.")?;
+        let target = regular_non_link(path).ok_or("The preview cache file is unavailable.")?;
         self.generated.lock().unwrap().insert(
             path.to_owned(),
             GeneratedFile {
@@ -111,11 +120,11 @@ impl MediaAccess {
 
     fn generated(&self, path: &str, kind: GeneratedKind) -> Option<GeneratedFile> {
         let file = self.generated.lock().unwrap().get(path).cloned()?;
-        if file.kind != kind || cache_file(path)? != file.target {
+        if file.kind != kind || regular_non_link(path)? != file.target {
             return None;
         }
         if let Some(source) = &file.source {
-            self.source(source)?;
+            self.source(source).ok()?;
         }
         Some(file)
     }
@@ -132,11 +141,17 @@ impl MediaAccess {
             return Some(file.target);
         }
         let root = self.library_root()?;
-        if !crate::library::contains_media_path(&root.join("library.db"), path, true) {
+        if !crate::library::contains_media_path(
+            &root.join("library.db"),
+            path,
+            MediaPath::Thumbnail,
+        )
+        .ok()?
+        {
             return None;
         }
         let cache_dir = dunce::canonicalize(root.join("Cache").join("thumbnails")).ok()?;
-        cache_file(path).filter(|target| target.parent() == Some(cache_dir.as_path()))
+        regular_non_link(path).filter(|target| target.parent() == Some(cache_dir.as_path()))
     }
 }
 
@@ -149,8 +164,8 @@ fn regular_file(path: &str) -> Option<PathBuf> {
     target.is_file().then_some(target)
 }
 
-// Cached media must be a regular file, even when reusing an existing output.
-fn cache_file(path: &str) -> Option<PathBuf> {
+// An indexed or cached file must not be a link to a different file.
+fn regular_non_link(path: &str) -> Option<PathBuf> {
     let path = Path::new(path);
     if !path.is_absolute() {
         return None;
@@ -370,6 +385,12 @@ mod tests {
                     b"123"
                 );
             }
+            access.select_video(&indexed).unwrap();
+            access.finish_selection(&indexed);
+            assert!(access.source(&indexed).is_ok());
+            std::fs::remove_file(&indexed).unwrap();
+            assert!(access.source(&indexed).unwrap_err().contains("missing"));
+            std::fs::write(&indexed, b"restored").unwrap();
             crate::library::remove_clip(&conn, clip.id).unwrap();
             for path in [&indexed, &cached_video, &thumbnail] {
                 assert_eq!(
@@ -398,11 +419,11 @@ mod tests {
         let access = MediaAccess::new(root.join("config"));
         let link_str = link.to_str().unwrap();
         access.select_video(link_str).unwrap();
-        assert!(access.source(link_str).is_some());
+        assert!(access.source(link_str).is_ok());
 
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&unrelated, &link).unwrap();
-        assert!(access.source(link_str).is_none());
+        assert!(access.source(link_str).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 

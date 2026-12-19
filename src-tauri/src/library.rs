@@ -95,6 +95,12 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             captured_at       INTEGER,
             file_mtime        INTEGER
         );
+        CREATE INDEX IF NOT EXISTS clips_thumbnail_path ON clips(thumbnail_path);
+        CREATE TABLE IF NOT EXISTS removed_clips (path TEXT PRIMARY KEY);
+        CREATE TRIGGER IF NOT EXISTS restore_removed_clip AFTER INSERT ON clips
+        BEGIN
+            DELETE FROM removed_clips WHERE path = NEW.path;
+        END;
         CREATE TABLE IF NOT EXISTS folders (
             id         INTEGER PRIMARY KEY,
             name       TEXT NOT NULL UNIQUE,
@@ -332,24 +338,36 @@ pub fn list_clips(conn: &Connection) -> Result<Vec<ClipRow>, String> {
     Ok(rows)
 }
 
-/// Checks current library membership without creating or migrating a database.
-pub(crate) fn contains_media_path(db: &Path, path: &str, thumbnail: bool) -> bool {
-    let Ok(conn) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return false;
-    };
-    let sql = if thumbnail {
-        "SELECT EXISTS(SELECT 1 FROM clips WHERE thumbnail_path = ?1)"
-    } else {
-        "SELECT EXISTS(SELECT 1 FROM clips WHERE path = ?1)"
-    };
-    conn.query_row(sql, params![path], |row| row.get::<_, bool>(0))
-        .unwrap_or(false)
+/// Check current library membership without creating or migrating a database.
+pub(crate) enum MediaPath {
+    Clip,
+    Thumbnail,
 }
 
-/// Removes a clip from the index only. The source file on disk is never touched
-/// (spec §4.2: removal is index-only by default). Any folder memberships pointing
-/// at the clip are dropped too, so no orphaned `clip_folders` rows remain.
-pub fn remove_clip(conn: &Connection, id: i64) -> Result<(), String> {
+pub(crate) fn contains_media_path(db: &Path, path: &str, kind: MediaPath) -> Result<bool, String> {
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    let sql = match kind {
+        MediaPath::Clip => "SELECT EXISTS(SELECT 1 FROM clips WHERE path = ?1)",
+        MediaPath::Thumbnail => "SELECT EXISTS(SELECT 1 FROM clips WHERE thumbnail_path = ?1)",
+    };
+    conn.query_row(sql, params![path], |row| row.get(0))
+        .map_err(|e| e.to_string())
+}
+
+/// Auto-import must respect index-only removal, including after a restart.
+/// An explicit Open or Add inserts the clip again and clears the exclusion.
+pub fn was_removed(conn: &Connection, path: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM removed_clips WHERE path = ?1)",
+        params![path],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn drop_clip_rows(conn: &Connection, id: i64, path: &str) -> Result<(), String> {
+    sync_state_remove(conn, path)?;
     conn.execute("DELETE FROM clip_folders WHERE clip_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM clips WHERE id = ?1", params![id])
@@ -357,13 +375,36 @@ pub fn remove_clip(conn: &Connection, id: i64) -> Result<(), String> {
     Ok(())
 }
 
-/// Drops the index entry for a source path, if there is one. Used when the file
-/// itself was deleted: the row would otherwise linger as a "missing" clip.
-pub fn remove_clip_by_path(conn: &Connection, path: &str) -> Result<(), String> {
-    if let Some(id) = clip_id_by_path(conn, path)? {
-        remove_clip(conn, id)?;
+/// Remove only from the index. The file stays in place.
+pub fn remove_clip(conn: &Connection, id: i64) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let path: String = tx
+        .query_row("SELECT path FROM clips WHERE id = ?1", [id], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    tx.execute("INSERT OR IGNORE INTO removed_clips VALUES (?1)", [&path])
+        .map_err(|e| e.to_string())?;
+    drop_clip_rows(&tx, id, &path)?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
+/// The confirmed row and path must still agree. Stage all SQL before touching
+/// the file so a read-only database or failed unlink leaves the index intact.
+pub fn delete_clip_file(conn: &Connection, id: i64, path: &str) -> Result<(), String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if clip_id_by_path(&tx, path)? != Some(id) {
+        return Err("The library entry changed. Select the clip again.".into());
     }
-    Ok(())
+    let file = Path::new(path);
+    if !file.is_absolute()
+        || !crate::setup::is_video_extension(file)
+        || !file.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return Err(format!("Not a regular video file: {path}"));
+    }
+    drop_clip_rows(&tx, id, path)?;
+    std::fs::remove_file(file).map_err(|e| format!("Could not delete {path}: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("File deleted, but updating the library failed: {e}"))
 }
 
 /// Toggles a clip's favorite flag.
@@ -1118,22 +1159,35 @@ mod tests {
     }
 
     #[test]
-    fn remove_clip_by_path_drops_that_row_and_is_a_no_op_otherwise() {
+    fn deletion_requires_the_confirmed_library_entry_and_clears_related_rows() {
         let conn = mem_db();
+        let file = std::env::temp_dir().join(format!("{}.mp4", uuid::Uuid::new_v4()));
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, b"video").unwrap();
+        assert!(delete_clip_file(&conn, 1, path).is_err());
+        let row = upsert_clip(&conn, path, &sample_meta(), None).unwrap();
         let folder = create_folder(&conn, "Games").unwrap();
-        let row = upsert_clip(&conn, "/vids/a.mp4", &sample_meta(), None).unwrap();
         add_clip_to_folder(&conn, row.id, folder.id).unwrap();
-        upsert_clip(&conn, "/vids/b.mp4", &sample_meta(), None).unwrap();
-
-        remove_clip_by_path(&conn, "/vids/a.mp4").unwrap();
-        let clips = list_clips(&conn).unwrap();
-        assert_eq!(clips.len(), 1);
-        assert_eq!(clips[0].path, "/vids/b.mp4");
+        sync_state_upsert(&conn, path, 5, 1, "clip.mp4").unwrap();
+        assert!(delete_clip_file(&conn, row.id + 1, path).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"video");
+        delete_clip_file(&conn, row.id, path).unwrap();
+        assert!(!file.exists());
+        assert!(list_clips(&conn).unwrap().is_empty());
         assert!(list_clips_in_folder(&conn, folder.id).unwrap().is_empty());
+        assert!(sync_state_list(&conn).unwrap().is_empty());
+        assert!(!was_removed(&conn, path).unwrap());
+    }
 
-        // A path that was never indexed (or already gone) must not error.
-        remove_clip_by_path(&conn, "/vids/a.mp4").unwrap();
-        assert_eq!(list_clips(&conn).unwrap().len(), 1);
+    #[test]
+    fn index_only_removal_suppresses_auto_import_until_added_again() {
+        let conn = mem_db();
+        let path = "/watched/clip.mp4";
+        let row = upsert_clip(&conn, path, &sample_meta(), None).unwrap();
+        remove_clip(&conn, row.id).unwrap();
+        assert!(was_removed(&conn, path).unwrap());
+        upsert_clip(&conn, path, &sample_meta(), None).unwrap();
+        assert!(!was_removed(&conn, path).unwrap());
     }
 
     #[test]
