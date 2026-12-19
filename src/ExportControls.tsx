@@ -1,7 +1,8 @@
-import type { ExportMode } from "./api";
-import { TARGET_SIZE_PRESETS } from "./exportOptions";
+import type { ExportMode, TrackConfig } from "./api";
+import { fastExportLabel, TARGET_SIZE_PRESETS } from "./exportOptions";
 
 interface Props {
+  tracks: TrackConfig[];
   inPoint: number | null;
   outPoint: number | null;
   /** Size selection: "original", a preset in MB, or "custom". */
@@ -23,6 +24,7 @@ interface Props {
  * destination.
  */
 export default function ExportControls({
+  tracks,
   inPoint,
   outPoint,
   size,
@@ -63,6 +65,7 @@ export default function ExportControls({
           min={1}
           step={1}
           placeholder="MB"
+          aria-label="Custom size in MB"
           value={customMb}
           onChange={e => onCustomMbChange(e.target.value)}
           className="export-size-custom"
@@ -77,12 +80,12 @@ export default function ExportControls({
             className="export-size-select"
             title="Fast = instant stream copy at keyframes; Compatible = H.264 re-encode for universal playback"
           >
-            <option value="fast">Fast (lossless copy)</option>
+            <option value="fast">{fastExportLabel(tracks)}</option>
             <option value="compatible">Compatible (H.264)</option>
           </select>
         </label>
       )}
-      <button className="btn-export" onClick={onExport} disabled={exporting}>
+      <button className="btn-export" onClick={onExport} disabled={exporting || inPoint === null || outPoint === null}>
         {exporting ? "Exporting…" : "Export trim"}
       </button>
       {exporting && (

@@ -1,3 +1,5 @@
+import type { TrackConfig } from "./api";
+
 /** Discord-friendly target-size presets, in MB (design spec §4.5). */
 export const TARGET_SIZE_PRESETS = [8, 10, 25, 50, 100] as const;
 
@@ -20,4 +22,14 @@ export function isCustomSelectionValid(selection: string, customMb: string): boo
   if (selection !== "custom") return true;
   const n = parseFloat(customMb);
   return Number.isFinite(n) && n > 0;
+}
+
+/** Match the fast trim path's stream-copy and AAC mixing rules in export.rs. */
+export function fastExportLabel(tracks: TrackConfig[]): string {
+  const enabled = tracks.filter(t => t.enabled);
+  if (tracks.length && !enabled.length) return "Fast (video only)";
+  if (enabled.length > 1 || (enabled.length === 1 && Math.abs(enabled[0].volume - 1) >= 0.001)) {
+    return "Fast (copy video, mix AAC)";
+  }
+  return "Fast (lossless copy)";
 }

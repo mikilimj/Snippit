@@ -202,7 +202,10 @@ pub fn build_trim_args(
     let enabled: Vec<&TrackConfig> = tracks.iter().filter(|t| t.enabled).collect();
 
     if enabled.is_empty() {
-        // No explicit config or all muted → copy all streams as before
+        // An explicit all-muted mix must never fall back to ffmpeg's default audio.
+        if !tracks.is_empty() {
+            args.extend(["-map".to_string(), "0:v:0".to_string(), "-an".to_string()]);
+        }
         args.extend(["-c".to_string(), "copy".to_string(), output.to_string()]);
         return args;
     }

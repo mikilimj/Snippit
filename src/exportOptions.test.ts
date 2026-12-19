@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isCustomSelectionValid, resolveTargetMb, TARGET_SIZE_PRESETS } from "./exportOptions";
+import { fastExportLabel, isCustomSelectionValid, resolveTargetMb, TARGET_SIZE_PRESETS } from "./exportOptions";
 
 describe("resolveTargetMb", () => {
   it("returns null for original quality (no size target)", () => {
@@ -36,4 +36,13 @@ describe("isCustomSelectionValid", () => {
     expect(isCustomSelectionValid("custom", "")).toBe(false);
     expect(isCustomSelectionValid("custom", "0")).toBe(false);
   });
+});
+
+it("describes the fast export for the enabled mix", () => {
+  const track = { streamIndex: 1, enabled: true, volume: 1 };
+  expect(fastExportLabel([])).toBe("Fast (lossless copy)");
+  expect(fastExportLabel([track])).toBe("Fast (lossless copy)");
+  expect(fastExportLabel([{ ...track, enabled: false }])).toBe("Fast (video only)");
+  expect(fastExportLabel([{ ...track, volume: 0.5 }])).toContain("mix AAC");
+  expect(fastExportLabel([track, { ...track, streamIndex: 2 }])).toContain("mix AAC");
 });

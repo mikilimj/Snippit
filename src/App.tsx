@@ -1235,6 +1235,7 @@ function App() {
               )}
 
               <ExportControls
+                tracks={trackConfigs}
                 inPoint={inPoint}
                 outPoint={outPoint}
                 size={sizeSelection}
