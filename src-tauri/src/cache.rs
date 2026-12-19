@@ -21,26 +21,60 @@ use std::time::{Duration, SystemTime};
 /// short enough that interrupted runs don't pile up.
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Scratch entry names the app creates itself. Underscore forms are directories
-/// (export/import/bundle runs), hyphen forms are files (audio tracks, chunk
-/// WAVs, two-pass logs) — cargo-test artifacts like `snippit_src.mp4` are
-/// deliberately *not* matched.
-const ARTIFACT_PREFIXES: [&str; 5] = [
-    "snippit_export_",
-    "snippit_import_",
-    "snippit_bundle_",
-    "snippit-2pass-",
-    "snippit-seq2pass-",
-];
+const SCRATCH_MARKER: &str = ".snippit-scratch";
 
-/// Whether `name` is a temp artifact this app created (never somebody's file).
-pub fn is_temp_artifact(name: &str) -> bool {
-    if ARTIFACT_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        return true;
+/// Claim a fresh directory, never reuse or clear an existing directory in shared temp.
+pub fn scratch_dir(kind: &str) -> Result<PathBuf, String> {
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("snippit_{kind}_{}_{nonce}", std::process::id()));
+    std::fs::create_dir(&path).map_err(|e| e.to_string())?;
+    std::fs::write(path.join(SCRATCH_MARKER), []).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn hash(s: &str) -> bool {
+    (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_scratch_dir(name: &str) -> bool {
+    name.strip_prefix("snippit_export_")
+        .or_else(|| name.strip_prefix("snippit_import_"))
+        .and_then(|s| s.split_once('_'))
+        .is_some_and(|(pid, nonce)| decimal(pid) && decimal(nonce))
+}
+
+/// Only match actual output names. A shared prefix is insufficient in the OS temp dir.
+fn is_temp_artifact(name: &str) -> bool {
+    if let Some(track) = name
+        .strip_prefix("snippit-a")
+        .and_then(|s| s.strip_suffix("-fs.m4a"))
+    {
+        return track
+            .split_once('-')
+            .is_some_and(|(id, key)| decimal(id) && hash(key));
     }
-    // Extracted preview-audio track, and one chunk's decoded WAV.
-    (name.starts_with("snippit-a") && name.ends_with("-fs.m4a"))
-        || (name.starts_with("snippit-chunk-") && name.ends_with(".wav"))
+    if let Some(chunk) = name
+        .strip_prefix("snippit-chunk-")
+        .and_then(|s| s.strip_suffix(".wav"))
+    {
+        return chunk
+            .split_once('-')
+            .is_some_and(|(pid, seq)| decimal(pid) && decimal(seq));
+    }
+    name.strip_prefix("snippit-2pass-")
+        .or_else(|| name.strip_prefix("snippit-seq2pass-"))
+        .and_then(|s| {
+            s.strip_suffix("-0.log")
+                .or_else(|| s.strip_suffix("-0.log.mbtree"))
+        })
+        .is_some_and(hash)
 }
 
 /// Deletes `is_temp_artifact` entries in `dir` whose mtime is older than
@@ -57,11 +91,12 @@ pub fn sweep_dir(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !is_temp_artifact(name) {
+        if !is_temp_artifact(name) && !is_scratch_dir(name) {
             continue;
         }
         // No mtime (vanished, or a future timestamp from a clock jump) => leave it.
-        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else {
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else {
             continue;
         };
         let Ok(age) = now.duration_since(modified) else {
@@ -70,8 +105,11 @@ pub fn sweep_dir(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
         if age < max_age {
             continue;
         }
-        if remove_entry(&entry.path()) {
-            removed += 1;
+        let path = entry.path();
+        if meta.is_file() && is_temp_artifact(name) {
+            removed += usize::from(std::fs::remove_file(path).is_ok());
+        } else if meta.is_dir() && is_scratch_dir(name) && path.join(SCRATCH_MARKER).is_file() {
+            removed += usize::from(std::fs::remove_dir_all(path).is_ok());
         }
     }
     removed
@@ -82,21 +120,12 @@ pub fn sweep_temp_dir() -> usize {
     sweep_dir(&std::env::temp_dir(), SystemTime::now(), MAX_AGE)
 }
 
-/// Best-effort delete of the artifacts one session created (files or dirs).
+/// Session paths are audio files. Never recursively delete a replacement directory.
 pub fn remove_paths(paths: &[PathBuf]) -> usize {
-    paths.iter().filter(|p| remove_entry(p)).count()
-}
-
-/// Removes a file or a whole directory tree.
-fn remove_entry(path: &Path) -> bool {
-    let is_dir = std::fs::symlink_metadata(path)
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
-    if is_dir {
-        std::fs::remove_dir_all(path).is_ok()
-    } else {
-        std::fs::remove_file(path).is_ok()
-    }
+    paths
+        .iter()
+        .filter(|p| std::fs::remove_file(p).is_ok())
+        .count()
 }
 
 #[cfg(test)]
@@ -118,11 +147,8 @@ mod tests {
             "snippit-a1-1b9d927bff749269-fs.m4a",
             "snippit-a0-ff-fs.m4a",
             "snippit-chunk-4242-7.wav",
-            "snippit-2pass-9a1f",
-            "snippit-seq2pass-1f2e.log",
-            "snippit_export_123",
-            "snippit_import_123",
-            "snippit_bundle_123",
+            "snippit-2pass-9a1f-0.log",
+            "snippit-seq2pass-1f2e-0.log.mbtree",
         ] {
             assert!(is_temp_artifact(name), "{name} should be swept");
         }
@@ -133,6 +159,10 @@ mod tests {
             "snippit_mig_mtime_123",
             "snippit-a1.m4a",
             "snippit-chunk-1.txt",
+            "snippit-chunk-my-recording.wav",
+            "snippit-archive-fs.m4a",
+            "snippit-2pass-notes",
+            "snippit_export_backup",
         ] {
             assert!(!is_temp_artifact(name), "{name} must be left alone");
         }
@@ -143,11 +173,21 @@ mod tests {
         let dir = test_dir("stale");
         let stale_track = dir.join("snippit-a1-deadbeef-fs.m4a");
         let stale_chunk = dir.join("snippit-chunk-1-1.wav");
-        let stale_dir = dir.join("snippit_export_1");
+        let stale_dir = dir.join("snippit_export_1_42");
         let keep = dir.join("keep.txt");
         fs::write(&stale_track, b"x").expect("write track");
         fs::write(&stale_chunk, b"x").expect("write chunk");
         fs::create_dir(&stale_dir).expect("scratch dir");
+        fs::write(stale_dir.join(SCRATCH_MARKER), []).unwrap();
+        let other_dirs = [
+            "snippit_export_backup",
+            "snippit_import_1_42",
+            "snippit-chunk-3-7.wav",
+        ];
+        for other in other_dirs {
+            fs::create_dir(dir.join(other)).unwrap();
+            fs::write(dir.join(other).join("keep"), b"mine").unwrap();
+        }
         fs::write(&keep, b"x").expect("write keep");
 
         // A max_age of zero makes everything that matches stale.
@@ -155,6 +195,9 @@ mod tests {
         assert!(!stale_track.exists());
         assert!(!stale_chunk.exists());
         assert!(!stale_dir.exists());
+        for other in other_dirs {
+            assert!(dir.join(other).join("keep").exists());
+        }
         assert!(keep.exists(), "non-artifacts must survive the sweep");
 
         let _ = fs::remove_dir_all(&dir);

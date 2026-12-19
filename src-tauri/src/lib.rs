@@ -833,9 +833,7 @@ async fn export_library(
     let dest_path = PathBuf::from(&dest);
     let done = tauri::async_runtime::spawn_blocking(move || {
         let src_conn = open_library(&app2)?;
-        let tmp = std::env::temp_dir().join(format!("snippit_export_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let tmp = cache::scratch_dir("export")?;
         let bundle_db = tmp.join("library.db");
         let files = library::export_index(&src_conn, &bundle_db, &relativize_root)?;
         let clip_files: Vec<(String, PathBuf)> = if include_files {
@@ -886,8 +884,7 @@ async fn import_library(
     let bundle_p = PathBuf::from(&bundle_path);
     let new_root_p = PathBuf::from(&new_root);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let tmp = std::env::temp_dir().join(format!("snippit_import_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = cache::scratch_dir("import")?;
         let bundle_db = bundle::read_bundle(&bundle_p, &tmp)?;
 
         // If the bundle carried clip files, lay them down under the chosen root.
