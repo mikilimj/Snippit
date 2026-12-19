@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import {
   mediaUrl,
-  getAppRoot,
   getWatchedFolder,
   listWatchedFolders,
   type ClipRow,
   type Folder,
 } from "./api";
 import { captureLabel, type LibraryView } from "./libraryView";
-import { basename, clipRelName, clipsDir } from "./libraryPaths";
+import { clipRelName } from "./libraryPaths";
 import {
   allSelected,
   filterClips,
+  librarySources,
   reconcileSelection,
   toggleAll,
   toggleSource,
@@ -54,7 +54,8 @@ interface LibraryGridProps {
   mediaEndpoint: string | null;
   storageProvider: string | null;
   syncedRels: Set<string>;
-  appRoot: string | null | undefined;
+  appRoot: string;
+  settingsOpen: boolean;
   // Toolbar
   onRescan: () => void;
   onSettings: () => void;
@@ -88,6 +89,7 @@ export default function LibraryGrid({
   storageProvider,
   syncedRels,
   appRoot,
+  settingsOpen,
   onRescan,
   onSettings,
   onPickClip,
@@ -108,28 +110,19 @@ export default function LibraryGrid({
   const filterRef = useRef<HTMLDivElement | null>(null);
   const visible = filterClips(library, sources, sourceFilter);
 
-  function refreshSources() {
-    Promise.all([getAppRoot(), getWatchedFolder(), listWatchedFolders()])
-      .then(([root, watched, extras]) => {
-        const seen = new Set<string>();
-        const list: Source[] = [];
-        const push = (path: string, label: string) => {
-          if (seen.has(path)) return;
-          seen.add(path);
-          list.push({ key: path, label, path });
-        };
-        if (root) push(clipsDir(root), "Clips/");
-        if (watched) push(watched, basename(watched));
-        for (const extra of extras) push(extra, basename(extra));
+  useEffect(() => {
+    if (settingsOpen) return;
+    let stale = false;
+    Promise.all([getWatchedFolder(), listWatchedFolders()])
+      .then(([watched, extras]) => {
+        if (stale) return;
+        const list = librarySources(appRoot, watched, extras);
         setSources(list);
         setSourceFilter(f => reconcileSelection(f, list.map(s => s.key)));
       })
       .catch(err => console.error("Failed to load source folders:", err));
-  }
-
-  useEffect(() => {
-    refreshSources();
-  }, []);
+    return () => { stale = true; };
+  }, [appRoot, settingsOpen, filterOpen]);
 
   // The popover closes on Escape or a click anywhere outside it.
   useEffect(() => {
@@ -222,10 +215,7 @@ export default function LibraryGrid({
                 className={`btn-sm source-filter-btn${sourceFilter.all ? "" : " on"}`}
                 aria-expanded={filterOpen}
                 title="Sort the grid by source folder"
-                onClick={() => {
-                  setFilterOpen(open => !open);
-                  if (!filterOpen) refreshSources();
-                }}
+                onClick={() => setFilterOpen(open => !open)}
               >
                 <Icon name="sort" size={14} />
                 {sourceFilter.all

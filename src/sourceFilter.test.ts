@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   allSelected,
   filterClips,
+  librarySources,
   reconcileSelection,
   sourceKeyForPath,
   toggleAll,
@@ -72,6 +73,11 @@ const SOURCES: Source[] = [
   { key: "/rec", label: "rec", path: "/rec" },
   { key: "/rec/nested", label: "nested", path: "/rec/nested" },
 ];
+
+it("combines the library, watched and extra sources without duplicate folders", () => {
+  expect(librarySources("/lib", "/rec", ["/lib/Clips/", "/rec/nested"])).toEqual(SOURCES);
+  expect(librarySources("C:\\home", null, ["C:/home/Clips"])).toHaveLength(1);
+});
 
 describe("sourceKeyForPath", () => {
   it("finds the source a clip lives under", () => {

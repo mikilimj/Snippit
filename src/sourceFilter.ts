@@ -1,3 +1,5 @@
+import { basename, clipsDir } from "./libraryPaths";
+
 // Which source folders the grid is showing. A source is a filesystem root the
 // app indexes from: `Clips/`, the watch-mode folder, or a watched extra.
 //
@@ -10,6 +12,19 @@ export interface Source {
   key: string;
   label: string;
   path: string;
+}
+
+/** Preserve the Clips/ label when more than one setting names the same folder. */
+export function librarySources(root: string, watched: string | null, extras: string[]): Source[] {
+  const sources = new Map<string, Source>();
+  for (const path of [clipsDir(root), watched, ...extras]) {
+    if (!path) continue;
+    const key = normalize(path).replace(/\/+$/, "") || "/";
+    if (!sources.has(key)) {
+      sources.set(key, { key, path, label: sources.size === 0 ? "Clips/" : basename(path) });
+    }
+  }
+  return [...sources.values()];
 }
 
 export interface SourceFilter {

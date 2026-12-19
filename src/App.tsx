@@ -1068,6 +1068,7 @@ function App() {
         storageProvider={storageProvider}
         syncedRels={syncedRels}
         appRoot={appRoot}
+        settingsOpen={settingsOpen}
         onRescan={() => rescanLibrary().catch(err => console.error("Rescan failed:", err))}
         onSettings={() => setSettingsOpen(true)}
         onPickClip={pickClip}
