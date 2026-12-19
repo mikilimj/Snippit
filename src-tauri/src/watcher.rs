@@ -45,9 +45,7 @@ impl LiveWatchers {
         root: &Path,
         path: &str,
     ) -> Result<Vec<String>, String> {
-        let mut settings = setup::read_settings_or_default(root);
-        setup::remove_extra_folder(&mut settings, path)?;
-        setup::write_settings(root, &settings)?;
+        let settings = setup::update_settings(root, |s| setup::remove_extra_folder(s, path))?;
         let remaining = watched_folders(
             root,
             &settings.ingestion_mode,

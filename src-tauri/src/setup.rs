@@ -157,7 +157,13 @@ pub fn is_writable(path: &Path) -> bool {
 
 pub fn write_settings(root: &Path, settings: &SetupSettings) -> Result<(), String> {
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(root.join("settings.json"), json).map_err(|e| e.to_string())
+    // Readers (including sync) should only see complete settings documents.
+    let pending = root.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
+    let result = fs::write(&pending, json).and_then(|_| fs::rename(&pending, root.join("settings.json")));
+    if result.is_err() {
+        let _ = fs::remove_file(pending);
+    }
+    result.map_err(|e| e.to_string())
 }
 
 pub fn write_pointer_file(config_dir: &Path, root_path: &str) -> Result<(), String> {
@@ -196,10 +202,13 @@ pub fn read_settings_or_default(root: &Path) -> SetupSettings {
 /// Read-modify-write for settings, through the repairing reader above.
 pub fn update_settings(
     root: &Path,
-    edit: impl FnOnce(&mut SetupSettings),
+    edit: impl FnOnce(&mut SetupSettings) -> Result<(), String>,
 ) -> Result<SetupSettings, String> {
+    // Folder management, export preferences and remote sync share this file.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITER.lock().map_err(|e| e.to_string())?;
     let mut settings = read_settings_or_default(root);
-    edit(&mut settings);
+    edit(&mut settings)?;
     write_settings(root, &settings)?;
     Ok(settings)
 }
@@ -264,11 +273,16 @@ pub fn add_extra_folder(
     if path.trim().is_empty() {
         return Err("Choose a folder first.".to_string());
     }
-    if Path::new(path) == root.join("Clips") {
+    let matches = |folder: &Path| {
+        folder == Path::new(path)
+            || dunce::canonicalize(folder).is_ok_and(|p| p == Path::new(path))
+    };
+    if matches(&root.join("Clips")) {
         return Err("Clips/ is always watched, so it cannot be added again.".to_string());
     }
-    if settings.source_folder.as_deref() == Some(path)
-        || settings.extra_folders.iter().any(|f| f == path)
+    if (settings.ingestion_mode == "watch"
+        && settings.source_folder.as_ref().is_some_and(|p| matches(Path::new(p))))
+        || settings.extra_folders.iter().any(|f| matches(Path::new(f)))
     {
         return Err("That folder is already watched.".to_string());
     }
@@ -515,12 +529,30 @@ mod tests {
     }
 
     #[test]
+    fn repair_preserves_the_provider_and_preferences_or_leaves_the_file_alone() {
+        let root = temp_subdir("repair_sync");
+        let json = r#"{"remote_provider":"sftp","export_device":"vaapi","tray_enabled":false}"#;
+        fs::write(root.join("settings.json"), json).unwrap();
+        let recovered = read_settings_or_default(&root);
+        assert_eq!(recovered.remote_provider.as_deref(), Some("sftp"));
+        assert_eq!(recovered.export_device.as_deref(), Some("vaapi"));
+        assert!(update_settings(&root, |s| remove_extra_folder(s, "/unknown")).is_err());
+        assert_eq!(fs::read_to_string(root.join("settings.json")).unwrap(), json);
+        update_settings(&root, |s| add_extra_folder(s, &root, "/games")).unwrap();
+        let saved = read_settings(&root).unwrap();
+        assert_eq!(saved.tray_enabled, Some(false));
+        assert_eq!(saved.remote_provider, recovered.remote_provider);
+        assert_eq!(saved.export_device, recovered.export_device);
+    }
+
+    #[test]
     fn update_settings_writes_a_file_that_was_missing() {
         let root = temp_subdir("update_settings_repairs");
         // The reported bug: choosing a GPU failed with "No settings found." because
         // the write path required an existing file. It must create one instead.
         update_settings(&root, |s| {
             s.export_device = Some("nvenc".to_string());
+            Ok(())
         })
         .unwrap();
         let read = read_settings(&root).unwrap();
@@ -542,7 +574,10 @@ mod tests {
 
         // The watch-mode source folder is already watched, so it cannot be added twice.
         settings.source_folder = Some("/rec".to_string());
+        settings.ingestion_mode = "watch".into();
         assert!(add_extra_folder(&mut settings, root, "/rec").is_err());
+        settings.ingestion_mode = "import".into();
+        add_extra_folder(&mut settings, root, "/rec").unwrap();
     }
 
     #[test]

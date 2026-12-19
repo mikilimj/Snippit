@@ -58,6 +58,7 @@ export function SettingsModal({
   // Extra watched folders, on top of Clips/ and the watch-mode source folder.
   // `null` means "still loading" so an empty list is not shown before the query.
   const [extraFolders, setExtraFolders] = useState<string[] | null>(null);
+  const [folderError, setFolderError] = useState<string | null>(null);
   const [folderBusy, setFolderBusy] = useState(false);
 
   // Export encode device (GPU acceleration, 2026-07-05 design)
@@ -79,8 +80,7 @@ export function SettingsModal({
     listWatchedFolders()
       .then(setExtraFolders)
       .catch(err => {
-        console.error("Watched folder list failed:", err);
-        setExtraFolders([]);
+        setFolderError(String(err));
       });
     getExportDevice()
       .then(setDevice)
@@ -226,7 +226,9 @@ export function SettingsModal({
               Clips/ in the library folder is always watched. Add the folders your recorder
               writes to and their videos get indexed as well.
             </p>
-            {watched === undefined || extraFolders === null ? (
+            {folderError !== null ? (
+              <p className="msg-error">Couldn't load watched folders. {folderError}</p>
+            ) : watched === undefined || extraFolders === null ? (
               <p className="settings-hint">Loading…</p>
             ) : watched === null && extraFolders.length === 0 ? (
               <p className="settings-hint">
@@ -274,7 +276,7 @@ export function SettingsModal({
             )}
             {moving && progress && <ProgressBar progress={progress} />}
             <div className="settings-actions">
-              <button className="btn-sm" onClick={addFolder} disabled={folderBusy || moving}>
+              <button className="btn-sm" onClick={addFolder} disabled={folderBusy || moving || folderError !== null}>
                 <Icon name="folder-plus" size={14} />
                 Add folder…
               </button>

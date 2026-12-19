@@ -164,20 +164,17 @@ fn get_export_device(app: tauri::AppHandle) -> String {
 fn set_export_device(app: tauri::AppHandle, device: String) -> Result<(), String> {
     let root = resolve_root(&app)?;
     let id = ExportDevice::from_id(&device).id().to_string();
-    setup::update_settings(&root, |s| s.export_device = Some(id))?;
+    setup::update_settings(&root, |s| {
+        s.export_device = Some(id);
+        Ok(())
+    })?;
     Ok(())
 }
 
 /// Resolves the configured export device, defaulting to CPU when setup hasn't
 /// run, the field is unset, or the id is unknown.
 fn current_export_device(app: &tauri::AppHandle) -> ExportDevice {
-    let device = app
-        .path()
-        .app_config_dir()
-        .ok()
-        .and_then(|dir| setup::read_pointer_file(&dir))
-        .and_then(|root| setup::read_settings(std::path::Path::new(&root)))
-        .and_then(|s| s.export_device);
+    let device = resolve_settings(app).and_then(|s| s.export_device);
     match device {
         Some(id) => ExportDevice::from_id(&id),
         None => ExportDevice::Cpu,
@@ -710,14 +707,14 @@ fn list_watched_folders(app: tauri::AppHandle) -> Result<Vec<String>, String> {
 fn add_watched_folder(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
     let root = resolve_root(&app)?;
     let root_path = Path::new(&root);
-    let canonical = std::fs::canonicalize(&path).map_err(|e| format!("Can't open {path}: {e}"))?;
+    let canonical = dunce::canonicalize(&path).map_err(|e| format!("Can't open {path}: {e}"))?;
     if !canonical.is_dir() {
         return Err(format!("{} is not a folder.", canonical.display()));
     }
     let canonical = canonical.to_string_lossy().to_string();
-    let mut settings = setup::read_settings_or_default(root_path);
-    setup::add_extra_folder(&mut settings, root_path, &canonical)?;
-    setup::write_settings(root_path, &settings)?;
+    let settings = setup::update_settings(root_path, |s| {
+        setup::add_extra_folder(s, root_path, &canonical)
+    })?;
     scan_folders_now(&app);
     Ok(settings.extra_folders)
 }
@@ -820,6 +817,7 @@ async fn relocate_watched_folder(app: tauri::AppHandle, dest: String) -> Result<
     // Keep settings changes made while the folder was moving.
     setup::update_settings(&root_path, |settings| {
         settings.source_folder = Some(dest.clone());
+        Ok(())
     })?;
     Ok(dest)
 }
@@ -1665,10 +1663,7 @@ fn current_status(app: &tauri::AppHandle) -> StorageStatus {
         (inner.state.clone(), inner.message.clone())
     };
     let pending_count = engine.queue.lock().unwrap().len() as u32;
-    let provider = resolve_root(app)
-        .ok()
-        .and_then(|r| setup::read_settings(&r))
-        .and_then(|s| s.remote_provider);
+    let provider = resolve_settings(app).and_then(|s| s.remote_provider);
     let synced_count = open_library(app)
         .ok()
         .and_then(|c| library::sync_state_list(&c).ok())
@@ -2132,16 +2127,17 @@ async fn finalize_connect(
 
     let identity = remote::identity(provider, identity_host, user, base);
     let root = resolve_root(app)?;
-    let mut settings = setup::read_settings_or_default(&root);
-    // A different remote than last time invalidates the whole upload ledger.
-    if settings.remote_identity.as_deref() != Some(identity.as_str()) {
-        let conn = open_library(app)?;
-        library::sync_state_clear(&conn)?;
-    }
-    settings.remote_provider = Some(provider.to_string());
-    settings.remote_base_path = base_path.clone();
-    settings.remote_identity = Some(identity);
-    setup::write_settings(&root, &settings)?;
+    setup::update_settings(&root, |settings| {
+        // A different remote than last time invalidates the whole upload ledger.
+        if settings.remote_identity.as_deref() != Some(identity.as_str()) {
+            let conn = open_library(app)?;
+            library::sync_state_clear(&conn)?;
+        }
+        settings.remote_provider = Some(provider.to_string());
+        settings.remote_base_path = base_path;
+        settings.remote_identity = Some(identity);
+        Ok(())
+    })?;
 
     set_status(app, "idle", None);
     enqueue_sync_scan(app);
@@ -2197,10 +2193,11 @@ async fn storage_disconnect(app: tauri::AppHandle) -> Result<(), String> {
     let cfg = rclone_config_path(&app)?;
     let _ = run_rclone(&app, remote::delete_remote_args(&cfg)).await; // best-effort
     let root = resolve_root(&app)?;
-    let mut settings = setup::read_settings_or_default(&root);
-    settings.remote_provider = None;
-    settings.remote_base_path = None;
-    setup::write_settings(&root, &settings)?;
+    setup::update_settings(&root, |settings| {
+        settings.remote_provider = None;
+        settings.remote_base_path = None;
+        Ok(())
+    })?;
     {
         let engine = app.state::<SyncEngine>();
         engine.queue.lock().unwrap().clear();
@@ -2369,6 +2366,7 @@ fn set_sync_settings(
         s.upload_size_percent = upload_size_percent;
         s.local_size_percent = local_size_percent;
         s.tray_enabled = Some(tray_enabled);
+        Ok(())
     })?;
     Ok(())
 }
