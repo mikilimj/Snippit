@@ -1,8 +1,12 @@
+import { useDialogFocus } from "./useDialogFocus";
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   getWatchedFolder,
+  listWatchedFolders,
+  addWatchedFolder,
+  removeWatchedFolder,
   relocateWatchedFolder,
   cancelRelocate,
   exportLibrary,
@@ -15,6 +19,7 @@ import {
   type ExportProgress,
 } from "./api";
 import { StorageSection } from "./StorageSettings";
+import { Icon } from "./Icon";
 
 function ProgressBar({ progress }: { progress: ExportProgress }) {
   return (
@@ -43,10 +48,20 @@ export function SettingsModal({
   onClose: () => void;
   onOpenDiff?: () => void;
 }) {
+  const dialogRef = useDialogFocus();
   const [watched, setWatched] = useState<string | null | undefined>(undefined);
   const [moving, setMoving] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+
+  // One note line for every watched-folder action (move, add, remove), so the
+  // section never stacks two stale messages from different gestures.
+  const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
+
+  // Extra watched folders, on top of Clips/ and the watch-mode source folder.
+  // `null` means "still loading" so an empty list is not shown before the query.
+  const [extraFolders, setExtraFolders] = useState<string[] | null>(null);
+  const [folderError, setFolderError] = useState<string | null>(null);
+  const [folderBusy, setFolderBusy] = useState(false);
 
   // Export encode device (GPU acceleration, 2026-07-05 design)
   const [devices, setDevices] = useState<ExportDeviceInfo[] | null>(null);
@@ -64,6 +79,11 @@ export function SettingsModal({
     getWatchedFolder()
       .then(setWatched)
       .catch(() => setWatched(null));
+    listWatchedFolders()
+      .then(setExtraFolders)
+      .catch(err => {
+        setFolderError(String(err));
+      });
     getExportDevice()
       .then(setDevice)
       .catch(() => setDevice("cpu"));
@@ -131,7 +151,7 @@ export function SettingsModal({
       setBundleMsg(
         `Imported ${stats.added} clip${stats.added === 1 ? "" : "s"} and ${stats.folders} folder${
           stats.folders === 1 ? "" : "s"
-        }${stats.missing > 0 ? ` — ${stats.missing} not found at that root` : ""}.`
+        }${stats.missing > 0 ? ` · ${stats.missing} not found at that root` : ""}.`
       );
     } catch (e) {
       const msg = String(e);
@@ -142,19 +162,51 @@ export function SettingsModal({
     }
   }
 
+  async function addFolder() {
+    setFolderBusy(true);
+    setNote(null);
+    try {
+      const updated = await addWatchedFolder();
+      if (!updated) return;
+      setExtraFolders(updated);
+      setNote({
+        text: `Indexing clips in ${updated[updated.length - 1]}. Live watching starts next launch.`,
+        error: false,
+      });
+    } catch (e) {
+      setNote({ text: `Couldn't add that folder: ${e}`, error: true });
+    } finally {
+      setFolderBusy(false);
+    }
+  }
+
+  async function removeFolder(path: string) {
+    setFolderBusy(true);
+    setNote(null);
+    try {
+      setExtraFolders(await removeWatchedFolder(path));
+      setNote({ text: `Removed ${path} from watched folders. Clips already indexed stay.`, error: false });
+    } catch (e) {
+      setNote({ text: `Couldn't remove that folder: ${e}`, error: true });
+    } finally {
+      setFolderBusy(false);
+    }
+  }
+
   async function moveTo() {
     const dest = await open({ directory: true, multiple: false });
     if (typeof dest !== "string") return;
     setMoving(true);
     setProgress({ fraction: 0, phase: "Preparing…" });
-    setMessage(null);
+    setNote(null);
     try {
       const to = await relocateWatchedFolder(dest);
       setWatched(to);
-      setMessage(`Moved to ${to}. The watcher re-targets on next launch.`);
+      setNote({ text: `Moved to ${to}. The watcher re-targets on next launch.`, error: false });
     } catch (e) {
       const msg = String(e);
-      setMessage(/cancel/i.test(msg) ? "Move cancelled." : `Move failed: ${msg}`);
+      const cancelled = /cancel/i.test(msg);
+      setNote({ text: cancelled ? "Move cancelled." : `Move failed: ${msg}`, error: !cancelled });
     } finally {
       setMoving(false);
       setProgress(null);
@@ -163,7 +215,15 @@ export function SettingsModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={e => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+        onKeyDown={e => { if (e.key === "Escape") onClose(); }}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="modal-header">
           <span className="modal-title">Settings</span>
           <button className="modal-close" onClick={onClose} aria-label="Close">×</button>
@@ -171,41 +231,72 @@ export function SettingsModal({
 
         <div className="modal-body">
           <div className="settings-section">
-            <span className="settings-label">Watched folder</span>
-            {watched === undefined ? (
+            <span className="settings-label">Watched folders</span>
+            <p className="settings-hint">
+              Clips/ in the library folder is always watched. Add the folders your recorder
+              writes to and their videos get indexed as well.
+            </p>
+            {folderError !== null ? (
+              <p className="msg-error">Couldn't load watched folders. {folderError}</p>
+            ) : watched === undefined || extraFolders === null ? (
               <p className="settings-hint">Loading…</p>
-            ) : watched === null ? (
+            ) : watched === null && extraFolders.length === 0 ? (
               <p className="settings-hint">
-                No watched folder is configured, so there's nothing to relocate here.
+                Only Clips/ is watched. Add a folder to index recordings where they already are.
               </p>
             ) : (
-              <>
-                <p className="settings-path" title={watched}>{watched}</p>
-                <div className="settings-actions">
-                  <button className="btn-sm" onClick={moveTo} disabled={moving}>
-                    {moving ? "Moving…" : "Move to…"}
-                  </button>
-                  {moving && (
-                    <button
-                      className="btn-cancel"
-                      onClick={() => cancelRelocate().catch(() => {})}
-                    >
-                      Cancel
+              <ul className="settings-folder-list">
+                {/* The setup folder is the one that can move to another disk, because
+                    moving it also re-homes every indexed clip path. */}
+                {watched && (
+                  <li className="settings-folder-row">
+                    <span className="settings-folder-path" title={watched}>
+                      {watched}
+                    </span>
+                    <button className="btn-sm" onClick={moveTo} disabled={moving}>
+                      {moving ? "Moving…" : "Move to…"}
                     </button>
-                  )}
-                </div>
-                <p className="settings-hint">
-                  Same-disk moves are instant; moving to another disk copies file-by-file and is
-                  safe to cancel — nothing is deleted until its copy is verified.
-                </p>
-              </>
+                    {moving && (
+                      <button
+                        className="btn-cancel"
+                        onClick={() => cancelRelocate().catch(() => {})}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </li>
+                )}
+                {extraFolders.map(folder => (
+                  <li className="settings-folder-row" key={folder}>
+                    <span className="settings-folder-path" title={folder}>
+                      {folder}
+                    </span>
+                    <button
+                      className="settings-folder-remove"
+                      onClick={() => removeFolder(folder)}
+                      disabled={folderBusy}
+                      aria-label={`Stop watching ${folder}`}
+                      title="Stop watching this folder"
+                    >
+                      <Icon name="close" size={14} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
             )}
-
             {moving && progress && <ProgressBar progress={progress} />}
-
-            {message && (
-              <div className={/fail/i.test(message) ? "msg-error" : "msg-ok"}>{message}</div>
-            )}
+            <div className="settings-actions">
+              <button className="btn-sm" onClick={addFolder} disabled={folderBusy || moving || folderError !== null}>
+                <Icon name="folder-plus" size={14} />
+                Add folder…
+              </button>
+            </div>
+            <p className="settings-hint">
+              Added folders are indexed immediately; watching them live starts on the next
+              launch. Moving the setup folder copies file-by-file across disks and is safe to
+              cancel. Removing a folder never deletes clips or files.
+            </p>
+            {note && <div className={note.error ? "msg-error" : "msg-ok"}>{note.text}</div>}
           </div>
 
           <div className="settings-section">
@@ -226,7 +317,7 @@ export function SettingsModal({
                 {devices.map(d => (
                   <option key={d.id} value={d.id} disabled={!d.available}>
                     {d.label}
-                    {d.available ? "" : " — not available"}
+                    {d.available ? "" : " (not available)"}
                   </option>
                 ))}
               </select>

@@ -8,6 +8,7 @@
 
 import { audioChunk } from "./api";
 import {
+  CACHED_CHUNKS_PER_TRACK,
   CHUNK_SECONDS,
   chunkIndexAt,
   chunkSchedule,
@@ -16,18 +17,23 @@ import {
   needsResync,
 } from "./audioChunks";
 
-/** Decoded chunks kept per track: current, neighbour, and one for history. */
-const CACHE_CHUNKS_PER_TRACK = 3;
-
 export class ChunkedAudioEngine {
   private readonly ctx: AudioContext;
   private readonly trackPaths: string[];
   private readonly totalDur: number;
   private readonly gains: GainNode[];
+  /** Master gain the transport bar's volume/mute acts on — preview only. */
+  private readonly master: GainNode;
 
   private buffers = new Map<string, AudioBuffer>();
   private inflight = new Map<string, Promise<AudioBuffer | null>>();
   private scheduled = new Map<string, AudioBufferSourceNode>();
+  /**
+   * Tracks with a non-zero gain. A muted (or disabled) track is never fetched,
+   * decoded or cached — on a multi-track recording only the audible ones cost
+   * RAM — and its sources are stopped the moment it goes quiet.
+   */
+  private active: boolean[];
 
   private anchorMedia = 0;
   private anchorCtx = 0;
@@ -40,18 +46,46 @@ export class ChunkedAudioEngine {
     this.ctx = ctx;
     this.trackPaths = trackPaths;
     this.totalDur = totalDur;
+    // Every track gain feeds this one node, which feeds the destination: the
+    // transport's volume/mute is a single multiply on top of the per-track mix,
+    // and the app still registers exactly one output stream with the OS.
+    this.master = ctx.createGain();
+    this.master.connect(ctx.destination);
     this.gains = trackPaths.map((_, i) => {
       const g = ctx.createGain();
       g.gain.value = initialGains[i] ?? 1;
-      g.connect(ctx.destination);
+      g.connect(this.master);
       return g;
     });
+    this.active = initialGains.map(g => g > 0);
   }
 
-  /** Live per-track volume (0 when the track is muted), same as the old sliders. */
+  /**
+   * Live per-track volume (0 when the track is muted), same as the old sliders.
+   * Crossing zero also gates the fetching: a track that comes back gets its
+   * current chunk scheduled at the right offset, a track that goes quiet drops
+   * its buffers and sources immediately instead of at the next eviction.
+   */
   setTrackGain(i: number, value: number) {
     const g = this.gains[i];
     if (g) g.gain.value = value;
+    if (i >= this.active.length) return;
+    const on = value > 0;
+    if (on === this.active[i]) return;
+    this.active[i] = on;
+    if (on) {
+      // Start this track where the playhead is. ensureWindow is idempotent, so
+      // the tracks that were already playing are left alone.
+      const at = this.currentMediaTime();
+      if (this.playing && at !== null) this.ensureWindow(at);
+    } else {
+      this.releaseTrack(i);
+    }
+  }
+
+  /** Master preview volume (0..1). Export ignores it — it mixes the track configs. */
+  setMasterGain(value: number) {
+    this.master.gain.value = Math.max(0, value);
   }
 
   /**
@@ -82,9 +116,19 @@ export class ChunkedAudioEngine {
    * new OS audio stream. Stopped sources are sample-accurate silence anyway.
    */
   pause() {
-    if (this.disposed) return;
+    if (this.disposed || !this.playing) return;
+    // Read the position off the anchor pair before the engine clock stops being
+    // meaningful: it decides which single chunk survives the prune below.
+    const at = engineMediaTime(this.ctx.currentTime, this.anchorMedia, this.anchorCtx);
     this.playing = false;
     this.stopSources();
+    // A paused clip holds one chunk per audible track (~3.7MB) instead of the
+    // lookahead window, so an editor left open on a parked clip doesn't sit on
+    // decoded PCM. That one chunk is what makes resuming instant.
+    const cur = chunkIndexAt(at);
+    for (let track = 0; track < this.trackPaths.length; track++) {
+      if (this.active[track]) this.pruneTrack(track, cur, 1);
+    }
   }
 
   seek(at: number) {
@@ -118,6 +162,7 @@ export class ChunkedAudioEngine {
     this.disposed = true;
     this.stopSources();
     this.gains.forEach(g => g.disconnect());
+    this.master.disconnect();
     this.buffers.clear();
     this.inflight.clear();
   }
@@ -139,6 +184,7 @@ export class ChunkedAudioEngine {
   private ensureWindow(t: number) {
     for (const idx of chunkWindow(t, this.totalDur)) {
       for (let track = 0; track < this.trackPaths.length; track++) {
+        if (!this.active[track]) continue;
         void this.scheduleChunk(track, idx);
       }
     }
@@ -146,11 +192,19 @@ export class ChunkedAudioEngine {
 
   private async scheduleChunk(track: number, idx: number) {
     const key = `${track}:${idx}`;
-    if (this.scheduled.has(key)) return;
+    if (!this.active[track] || this.scheduled.has(key)) return;
     const epoch = this.epoch;
     const buf = await this.getBuffer(track, idx);
-    // The world may have moved on while the chunk was fetched/decoded.
-    if (!buf || this.disposed || !this.playing || epoch !== this.epoch || this.scheduled.has(key)) {
+    // The world may have moved on while the chunk was fetched/decoded — and the
+    // track may have been muted meanwhile, which voids the whole fetch.
+    if (
+      !buf ||
+      this.disposed ||
+      !this.playing ||
+      !this.active[track] ||
+      epoch !== this.epoch ||
+      this.scheduled.has(key)
+    ) {
       return;
     }
     const spec = chunkSchedule(
@@ -178,11 +232,18 @@ export class ChunkedAudioEngine {
     if (cached) return Promise.resolve(cached);
     const pending = this.inflight.get(key);
     if (pending) return pending;
+    // Silent track: don't spawn ffmpeg for audio nobody can hear.
+    if (!this.active[track]) return Promise.resolve(null);
 
     const p = audioChunk(this.trackPaths[track], idx * CHUNK_SECONDS, CHUNK_SECONDS)
-      .then(bytes => this.ctx.decodeAudioData(bytes))
+      .then(bytes => {
+        if (this.disposed || !this.playing || !this.active[track]) return null;
+        return this.ctx.decodeAudioData(bytes);
+      })
       .then(buf => {
-        if (this.disposed) return null;
+        // pause() already pruned the cache. Late decodes from a seek must not
+        // repopulate it while the video is parked.
+        if (!buf || this.disposed || !this.playing || !this.active[track]) return null;
         this.buffers.set(key, buf);
         this.evictFarChunks(track);
         return buf;
@@ -203,16 +264,40 @@ export class ChunkedAudioEngine {
     const cur = chunkIndexAt(
       engineMediaTime(this.ctx.currentTime, this.anchorMedia, this.anchorCtx)
     );
+    this.pruneTrack(track, cur, CACHED_CHUNKS_PER_TRACK);
+  }
+
+  /** Keep the `keep` cached chunks closest to `center` for one track. */
+  private pruneTrack(track: number, center: number, keep: number) {
     const prefix = `${track}:`;
     const owned = [...this.buffers.keys()].filter(k => k.startsWith(prefix));
-    if (owned.length <= CACHE_CHUNKS_PER_TRACK) return;
+    if (owned.length <= keep) return;
     owned
       .sort(
         (a, b) =>
-          Math.abs(Number(b.slice(prefix.length)) - cur) -
-          Math.abs(Number(a.slice(prefix.length)) - cur)
+          Math.abs(Number(b.slice(prefix.length)) - center) -
+          Math.abs(Number(a.slice(prefix.length)) - center)
       )
-      .slice(0, owned.length - CACHE_CHUNKS_PER_TRACK)
+      .slice(0, owned.length - keep)
       .forEach(k => this.buffers.delete(k));
+  }
+
+  /** Stop a track's sources and forget its PCM (muted or disabled mid-playback). */
+  private releaseTrack(track: number) {
+    const prefix = `${track}:`;
+    this.scheduled.forEach((src, key) => {
+      if (!key.startsWith(prefix)) return;
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // never started or already stopped — nothing to do
+      }
+      src.disconnect();
+      this.scheduled.delete(key);
+    });
+    for (const key of [...this.buffers.keys()]) {
+      if (key.startsWith(prefix)) this.buffers.delete(key);
+    }
   }
 }

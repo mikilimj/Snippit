@@ -17,7 +17,7 @@ export function formatSize(bytes: number): string {
 }
 
 export function formatDate(unixSecs: number): string {
-  if (unixSecs <= 0) return "—";
+  if (unixSecs <= 0) return "n/a";
   return new Date(unixSecs * 1000).toLocaleDateString();
 }
 

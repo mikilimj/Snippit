@@ -1,6 +1,6 @@
 use std::process::Command;
 
-use snippit_lib::export::build_trim_copy_args;
+use snippit_lib::export::{build_trim_args, build_trim_copy_args, TrackConfig};
 
 fn probe_duration(path: &str) -> f64 {
     let out = Command::new("ffprobe")
@@ -46,6 +46,32 @@ fn trims_a_generated_clip_to_requested_span() {
 
     let d = probe_duration(dst_s);
     assert!((d - 2.0).abs() < 0.5, "expected ~2.0s, got {d}");
+
+    // The fast path must respect an explicitly silent mix as well.
+    let muted = [TrackConfig {
+        stream_index: 1,
+        enabled: false,
+        volume: 1.0,
+    }];
+    let trim = Command::new("ffmpeg")
+        .args(build_trim_args(src_s, 1.0, 3.0, dst_s, &muted))
+        .status()
+        .unwrap();
+    assert!(trim.success());
+    let streams = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "csv=p=0",
+            dst_s,
+        ])
+        .output()
+        .unwrap();
+    assert!(streams.status.success());
+    assert_eq!(String::from_utf8_lossy(&streams.stdout).trim(), "video");
 
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&dst);

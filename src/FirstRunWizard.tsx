@@ -140,10 +140,6 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
 
   return (
     <div className="wiz-stage">
-      <div className="aurora-blob aurora-blob-1" />
-      <div className="aurora-blob aurora-blob-2" />
-      <div className="aurora-blob aurora-blob-3" />
-
       <div className="wiz-panel">
         <div className="wiz-dots">
           <div className={`wiz-dot${step === 0 ? " active" : ""}`} />
@@ -179,13 +175,13 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
             </div>
             {rootNonEmptyWarning && (
               <div className="wiz-warning">
-                This folder isn't empty — Snippit will add Clips/Exports/Cache
+                This folder isn't empty. Snippit will add Clips/Exports/Cache
                 subfolders here.
               </div>
             )}
             {!rootWritable && (
               <div className="wiz-warning wiz-error">
-                Snippit can't write to this folder — choose a different one.
+                Snippit can't write to this folder. Choose a different one.
               </div>
             )}
             <div className="wiz-nav">
@@ -204,7 +200,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
         {step === 2 && (
           <>
             <div className="wiz-title">How should Snippit get your clips?</div>
-            <div className="wiz-desc">Choose one — you can change this later.</div>
+            <div className="wiz-desc">Choose one. You can change this later.</div>
             <div className="wiz-modes">
               <label className={`wiz-mode-option${mode === "import" ? " selected" : ""}`}>
                 <input
@@ -308,7 +304,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
                 ) : remoteDiff === null ? (
                   <div className="wiz-desc">Scanning the remote library…</div>
                 ) : remoteDiff.remoteOnly.length === 0 ? (
-                  <div className="wiz-warning">Nothing to restore — the remote library is empty.</div>
+                  <div className="wiz-warning">Nothing to restore: the remote library is empty.</div>
                 ) : (
                   <ul className="wiz-restore-list">
                     {remoteDiff.remoteOnly.map(f => (

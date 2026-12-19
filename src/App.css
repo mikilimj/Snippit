@@ -1,139 +1,121 @@
-/* ─── Editor UI — consumes the Midnight aurora tokens from theme.css ─────────── */
+/* ─── Editor UI ──────────────────────────────────────────────────────────────
+   Consumes the instrument tokens from theme.css. No literal colours live in this
+   file: every value here is a token, so the palette is decided in one place. */
 
-.app-layout {
-  display: flex;
-  height: 100vh;
-  overflow: hidden;
-  background: var(--bg);
-}
+/* ─── Custom window chrome ──────────────────────────────────────────────────────
+   The OS titlebar is disabled (`decorations: false`), so this slim bar is the only
+   chrome: brand + drag region on the left, window controls on the right. Its
+   height is the `--titlebar-h` token, which the screens below offset against. */
 
-/* ─── Library sidebar ───────────────────────────────────────────────────────── */
-.library-panel {
-  min-width: 184px;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  background: var(--panel-solid);
-  border-right: 1px solid var(--border);
-  overflow: hidden;
-}
-
-/* ─── Resize handles ────────────────────────────────────────────────────────── */
-.resize-handle-x {
-  width: 6px;
-  flex-shrink: 0;
-  cursor: col-resize;
-  background: transparent;
-  transition: background 0.15s ease;
-  touch-action: none;
-}
-
-.resize-handle-x:hover {
-  background: var(--accent-border);
-}
-
-.brand-row {
+.titlebar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--titlebar-h);
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px;
+  background: var(--surface);
   border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
+  z-index: 90;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
 }
 
-.brand-logo {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
+/* Whole subtree drags (`data-tauri-drag-region="deep"`); the buttons below are
+   clickable elements, which Tauri's drag script hit-tests out. */
+.titlebar-drag {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 12px;
+  overflow: hidden;
+}
+
+.titlebar-logo {
+  width: 16px;
+  height: 16px;
+  border-radius: var(--radius-sm);
   display: block;
+  flex: none;
 }
 
-.brand-name {
-  font-size: 14px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
+.titlebar-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.titlebar-controls {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  flex: none;
+}
+
+/* Minimal geometric glyphs (underscore / square-or-restore / cross) drawn as inline
+   SVG, so no icon font or asset is needed and they stay crisp at 10px. */
+.titlebar-btn {
+  width: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.titlebar-btn:hover {
+  background: var(--surface-hover);
   color: var(--text);
 }
 
-.library-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  flex-shrink: 0;
+.titlebar-btn:active {
+  background: var(--surface-hover);
 }
 
-.library-title {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+/* The one destructive affordance in the chrome, so the one place --danger appears
+   outside a dialog. */
+.titlebar-btn-close:hover {
+  background: var(--danger);
+  color: var(--on-danger);
 }
 
-.library-empty {
-  padding: 20px 12px;
-  color: var(--text-faint);
-  font-size: 12px;
-  text-align: center;
-  margin: 0;
+.titlebar-btn-close:active {
+  background: var(--danger-dim);
+  color: var(--on-danger);
 }
 
-.library-list {
-  list-style: none;
-  margin: 0;
-  padding: 4px 6px;
-  overflow-y: auto;
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+/* Invisible edge grips: an undecorated window loses the WM's resize borders
+   (notably on Linux), so these hand the drag to the window server directly. */
+.window-resize-layer {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 95;
 }
 
-.library-item {
-  padding: 7px 8px;
-  cursor: pointer;
-  border-radius: var(--radius-sm);
-  border: 1px solid transparent;
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 6px;
+.window-resize-handle {
+  position: absolute;
+  pointer-events: auto;
 }
 
-.library-item:hover { background: var(--panel-raised); }
-.library-item.active {
-  background: var(--accent-tint);
-  border-color: var(--accent-border);
-}
-
-.library-item-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  flex: 1;
-  min-width: 0;
-}
-
-.library-thumb {
-  flex: none;
-  width: 44px;
-  height: 26px;
-  border-radius: var(--radius-sm);
-  object-fit: cover;
-  background: var(--panel-raised);
-  border: 1px solid var(--border);
-}
-
-.library-thumb-empty {
-  background: linear-gradient(135deg, var(--panel-raised), var(--panel));
-}
-
-.library-header-actions {
-  display: flex;
-  gap: 4px;
-  align-items: center;
-}
+.rz-s  { left: 0; right: 0; bottom: 0; height: 4px;  cursor: ns-resize; }
+.rz-e  { top: 0; right: 0; bottom: 0; width: 4px;   cursor: ew-resize; }
+.rz-w  { top: 0; left: 0; bottom: 0;  width: 4px;   cursor: ew-resize; }
+.rz-sw { left: 0; bottom: 0;  width: 12px; height: 12px; cursor: nesw-resize; }
+.rz-se { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
 
 .library-remove {
   flex: none;
@@ -145,76 +127,51 @@
   padding: 0;
   border: none;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-muted);
   border-radius: var(--radius-sm);
   font-size: 15px;
   line-height: 1;
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+  transition: background 120ms ease, color 120ms ease;
 }
 
-.library-item:hover .library-remove { opacity: 1; }
 .library-remove:hover {
-  background: var(--panel);
+  background: var(--surface-hover);
   color: var(--text);
 }
 
-.library-cloud-delete { font-size: 13px; }
-.library-cloud-delete:disabled {
-  cursor: default;
-  opacity: 0;
-}
-.library-item:hover .library-cloud-delete:disabled { opacity: 0.35; }
-.library-cloud-delete:disabled:hover {
-  background: transparent;
-  color: var(--text-faint);
-}
-
-.library-name {
-  font-size: 12px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-}
-
-.library-item.active .library-name { color: var(--accent-strong); }
-
-.library-meta {
-  font-size: 11px;
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
-}
-
-/* Favorite marker in the meta line — the ★ action button is hidden until
-   hover, so this keeps favorited clips recognizable at rest. */
-.fav-inline { color: var(--warn); }
+/* Favorite marker on a card's name line — per-clip actions live in the
+   right-click menu, so this keeps favorited clips recognizable at rest. */
+.fav-inline { color: var(--accent); }
 
 /* ─── Folder rail (virtual-folder filters) ──────────────────────────────────── */
+/* Sits inside .grid-header, so it takes the free space between the window edge
+   and the toolbar and drops its own divider — the header already has one. */
 .folder-rail {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 4px;
-  padding: 4px 10px 8px;
-  border-bottom: 1px solid var(--border);
-  flex-shrink: 0;
+  padding: 0;
+  flex: 1;
+  min-width: 0;
 }
 
 .folder-chip {
   padding: 3px 9px;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   border-radius: var(--radius-sm);
-  background: var(--panel-raised);
-  border: 1px solid var(--border);
-  color: var(--text-dim);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
   cursor: pointer;
 }
-.folder-chip:hover { background: var(--panel-hover); color: var(--text); }
+.folder-chip:hover { background: var(--surface-hover); color: var(--text); }
+/* Selection is what the accent is for: a wash plus a full-strength border. */
 .folder-chip.active {
   background: var(--accent-tint);
-  border-color: var(--accent-border);
-  color: var(--accent-strong);
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 /* A user folder chip pairs a label button with an inline delete button. */
@@ -240,142 +197,90 @@
   line-height: 1;
   border: none;
   background: transparent;
-  color: var(--text-faint);
+  color: var(--text-muted);
   cursor: pointer;
   opacity: 0;
   transition: opacity 120ms ease, color 120ms ease;
 }
-.folder-chip-user:hover .folder-chip-delete { opacity: 1; }
-.folder-chip-delete:hover { background: transparent; color: var(--out-color); border-color: transparent; }
+/* Revealed on hover for pointer users and on focus for keyboard users, so the
+   delete action is reachable without a mouse. */
+.folder-chip-user:hover .folder-chip-delete,
+.folder-chip-user:focus-within .folder-chip-delete { opacity: 1; }
+.folder-chip-delete:hover { background: transparent; color: var(--danger); border-color: transparent; }
 
-.folder-new { color: var(--text-faint); border-style: dashed; }
+.folder-new { color: var(--text-muted); border-style: dashed; }
 .folder-new-input {
   padding: 3px 8px;
-  font-size: 11px;
+  font-size: var(--fs-micro);
   width: 110px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-border);
-  background: var(--panel-raised);
+  border: 1px solid var(--border-control);
+  background: var(--surface-raised);
   color: var(--text);
 }
 
-/* ─── Per-clip actions (favorite / add-to-folder / remove) ───────────────────── */
-/* Collapsed until the row is hovered: the clip name runs all the way to the
-   panel edge, and the actions expand into that space on hover. */
-.library-actions {
-  flex: none;
+/* ─── Clip popup: the editor floats over the grid, never fullscreen ─────────── */
+.clip-modal-backdrop {
+  position: fixed;
+  /* Start below the window chrome so the bar (and its controls) stay live. */
+  inset: var(--titlebar-h) 0 0 0;
+  background: rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: center;
-  gap: 2px;
-  width: 0;
-  overflow: hidden;
-}
-.library-item:hover .library-actions,
-.library-item:focus-within .library-actions {
-  width: auto;
+  justify-content: center;
+  padding: 24px;
+  z-index: 40;
 }
 
-.library-fav {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--text-faint);
-  font-size: 14px;
-  line-height: 1;
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 120ms ease, color 120ms ease;
-}
-.library-item:hover .library-fav { opacity: 1; }
-.library-fav:hover { background: transparent; border-color: transparent; color: var(--warn); }
-/* A set favorite stays visible even when the row isn't hovered. */
-.library-fav.on { opacity: 1; color: var(--warn); }
-
-.library-folder-select {
-  flex: none;
-  max-width: 74px;
-  padding: 2px 4px;
-  font-size: 10px;
-  border-radius: var(--radius-sm);
+.clip-modal {
+  width: min(1100px, 92vw);
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
   border: 1px solid var(--border);
-  background: var(--panel-raised);
-  color: var(--text-dim);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 120ms ease;
-}
-.library-item:hover .library-folder-select { opacity: 1; }
-
-.library-rename-input {
-  width: 100%;
-  padding: 2px 6px;
-  font-size: 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-border);
-  background: var(--panel-raised);
-  color: var(--text);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+  /* Dragging the timeline/handles must not select the UI text around it. */
+  user-select: none;
+  -webkit-user-select: none;
 }
 
-/* ─── Editor area ───────────────────────────────────────────────────────────── */
-.editor-panel {
-  flex: 1;
+/* The block is a player, not a document — but text fields and paths stay
+   selectable (grid rename / folder name inputs live outside the popup). */
+input,
+textarea,
+.settings-path {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+img,
+video {
+  -webkit-user-drag: none;
+}
+
+.clip-modal-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px 10px 16px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.clip-modal-header .clip-info { flex: 1; min-width: 0; }
+
+.clip-modal-close { flex-shrink: 0; }
+
+.clip-modal-body {
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 14px;
-  overflow-y: auto;
-  min-width: 0;
-  position: relative;
-}
-
-/* ─── Empty state: the wizard's aurora carries into the app ─────────────────── */
-.empty-state {
-  flex: 1;
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-  border-radius: var(--radius-lg);
-}
-
-.empty-card {
-  position: relative;
-  z-index: 2;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  padding: 36px 44px;
-  border-radius: var(--radius-lg);
-  background: var(--panel-glass);
-  backdrop-filter: blur(18px);
-  border: 1px solid var(--border);
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
-  text-align: center;
-}
-
-.empty-logo {
-  width: 56px;
-  height: 56px;
-  border-radius: 14px;
-  display: block;
-}
-
-.empty-card h1 {
-  margin: 4px 0 0;
-  font-size: 22px;
-  font-weight: 700;
-  color: var(--text);
-}
-
-.empty-card p {
-  margin: 0 0 10px;
-  font-size: 13px;
-  color: var(--text-dim);
 }
 
 /* ─── Clip info bar ─────────────────────────────────────────────────────────── */
@@ -389,16 +294,37 @@
 }
 
 .clip-name {
+  text-align: left;
+  background: transparent;
+  padding: 0;
+  border: none;
   color: var(--text);
+  font-size: var(--fs-md);
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  /* Clicking the name in the popup header renames the clip. */
+  cursor: text;
+}
+
+.clip-name:hover { color: var(--accent); }
+
+.clip-name-input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 8px;
+  font-size: var(--fs-small);
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--surface-raised);
+  color: var(--text);
 }
 
 .clip-details {
-  color: var(--text-faint);
+  color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -407,16 +333,64 @@
 /* ─── Video player ──────────────────────────────────────────────────────────── */
 .video-player {
   width: 100%;
-  background: #000;
+  max-height: var(--video-max-height, 50vh);
+  background: var(--stage);
+  /* Contain, not cover: if the reserved ratio is ever clamped by max-height the
+     picture letterboxes instead of stretching. */
+  object-fit: contain;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   flex-shrink: 0;
+  cursor: pointer;
+  /* Clicking the picture toggles playback — drag/select must not get in the way. */
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+/* ─── Player block: picture + timetable + transport (fullscreen target) ─────── */
+.player-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.player-shell .resize-handle-y { margin: -4px 0; }
+
+.player-shell:fullscreen,
+.player-shell.player-shell-expanded {
+  background: var(--stage);
+  justify-content: center;
+  padding: 16px;
+  gap: 10px;
+}
+
+.player-shell.player-shell-expanded {
+  position: fixed;
+  /* In-window fullscreen fallback: keep the window chrome reachable. */
+  inset: var(--titlebar-h) 0 0 0;
+  z-index: 60;
+}
+
+.player-shell:fullscreen .video-player,
+.player-shell.player-shell-expanded .video-player {
+  max-height: none;
+  flex: 1;
+  min-height: 0;
+  object-fit: contain;
+  border: none;
+  border-radius: 0;
+}
+
+.player-shell:fullscreen .resize-handle-y,
+.player-shell.player-shell-expanded .resize-handle-y {
+  display: none;
 }
 
 .resize-handle-y {
   height: 6px;
   flex-shrink: 0;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   cursor: row-resize;
   background: transparent;
   transition: background 0.15s ease;
@@ -424,41 +398,172 @@
 }
 
 .resize-handle-y:hover {
-  background: var(--accent-border);
+  background: var(--border-control);
 }
 
-/* ─── Timeline ──────────────────────────────────────────────────────────────── */
+/* ─── Transport bar (the app's only playback controller) ─────────────────────── */
+.player-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  padding: 6px 10px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.pc-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 26px;
+  padding: 0 6px;
+  font-size: 12px;
+  line-height: 1;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  cursor: pointer;
+}
+.pc-btn:hover { background: var(--surface-hover); }
+
+.pc-bar {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  /* Rounds the shared focus ring to the shape of the bar. */
+  border-radius: var(--radius-sm);
+}
+
+.pc-track {
+  position: absolute;
+  left: 0; right: 0;
+  top: 11px; bottom: 11px;
+  background: var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.pc-fill {
+  position: absolute;
+  left: 0;
+  top: 11px; bottom: 11px;
+  background: var(--accent);
+  border-radius: var(--radius-sm);
+  pointer-events: none;
+}
+
+.pc-thumb {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.pc-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Pushes the sound + fullscreen controls to the right of the bar. */
+.pc-spacer { flex: 1; }
+
+.pc-volume {
+  flex: none;
+  width: 84px;
+  height: 3px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  accent-color: var(--accent);
+}
+
+/* ─── Timeline: scrub surface + trim handles in one bar ─────────────────────── */
 .tl-bar {
   position: relative;
-  height: 40px;
-  cursor: pointer;
+  height: 42px;
   user-select: none;
   touch-action: none;
   flex-shrink: 0;
+  cursor: pointer;
+  /* Rounds the shared focus ring to the shape of the bar. */
+  border-radius: var(--radius-md);
+}
+
+.tl-scrub {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
 }
 
 .tl-track {
   position: absolute;
   left: 0; right: 0;
-  top: 14px; bottom: 14px;
-  background: var(--panel-raised);
+  top: 15px; bottom: 15px;
+  background: var(--surface-raised);
   border: 1px solid var(--border);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
 
-.tl-range {
+/* Played portion of the clip, behind the kept in→out range. */
+.tl-played {
   position: absolute;
-  top: 14px; bottom: 14px;
-  background: rgba(45, 212, 191, 0.22);
+  left: 0;
+  top: 16px; bottom: 16px;
+  background: var(--surface-hover);
+  border-radius: var(--radius-sm);
   pointer-events: none;
 }
 
+/* The kept range is the selection, so it is the accent at 20%. */
+.tl-range {
+  position: absolute;
+  top: 15px; bottom: 15px;
+  background: var(--accent-range);
+  pointer-events: none;
+}
+
+/* The handle is an 18px-wide grab area centred on the cut point; the visible
+   mark is the 2px line inside it, so it is easy to catch with the pointer. */
 .tl-handle {
   position: absolute;
   top: 0; bottom: 0;
-  width: 2px;
-  pointer-events: none;
+  width: 18px;
+  margin-left: -9px;
+  cursor: ew-resize;
+  touch-action: none;
 }
+
+/* Half of the 2px line width, so the visible mark has round caps. Not a system
+   radius: it exists to cap a hairline and would be wrong on any larger box. */
+.tl-handle-line {
+  position: absolute;
+  top: 4px; bottom: 4px;
+  left: 50%;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+}
+
+/* Both handles are the accent; the I and O letters are what tell them apart, so
+   meaning never rides on hue alone. */
+.tl-in .tl-handle-line,
+.tl-out .tl-handle-line { background: var(--accent); }
 
 .tl-handle span {
   position: absolute;
@@ -468,22 +573,31 @@
   font-size: 9px;
   font-weight: 700;
   padding: 1px 3px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   line-height: 1.2;
 }
 
-.tl-in { background: var(--in-color); }
-.tl-in span { background: var(--in-color); color: #042f2a; }
-
-.tl-out { background: var(--out-color); }
-.tl-out span { background: var(--out-color); color: #4c0519; }
+.tl-in span,
+.tl-out span { background: var(--accent); color: var(--on-accent); }
 
 .tl-cursor {
   position: absolute;
-  top: 0; bottom: 0;
+  top: 4px; bottom: 4px;
   width: 2px;
   background: var(--text);
   transform: translateX(-1px);
+  pointer-events: none;
+}
+
+.tl-thumb {
+  position: absolute;
+  top: 50%;
+  width: 11px;
+  height: 11px;
+  margin: -5.5px 0 0 -5.5px;
+  border-radius: 50%;
+  background: var(--text);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.5);
   pointer-events: none;
 }
 
@@ -491,14 +605,14 @@
   position: absolute;
   bottom: 0;
   font-size: 10px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   pointer-events: none;
   font-variant-numeric: tabular-nums;
 }
 .tl-time-left { left: 0; }
 .tl-time-right { right: 0; }
 
-/* ─── Trim controls ─────────────────────────────────────────────────────────── */
+/* ─── Trim / export controls ────────────────────────────────────────────────── */
 .trim-controls {
   display: flex;
   align-items: center;
@@ -508,12 +622,32 @@
 }
 
 .trim-readout {
-  flex: 1;
-  text-align: center;
   font-size: 12px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
+  margin-right: auto;
 }
+
+/* ─── Form controls ─────────────────────────────────────────────────────────── */
+/* One vocabulary for every text, number and select control: raised surface,
+   control-strength boundary (3.35:1 on this surface), 6px radius. Components set
+   width and padding only; nothing restyles the base. :where() keeps specificity
+   at zero so a class rule can always win. */
+:where(input:not([type="range"]):not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-control);
+  padding: 6px 8px;
+  font-size: var(--fs-base);
+  font-family: inherit;
+  color: var(--text);
+  background: var(--surface-raised);
+}
+
+:where(input:not([type="range"]):not([type="checkbox"]):not([type="radio"]), select, textarea):hover {
+  border-color: var(--text-muted);
+}
+
+::placeholder { color: var(--text-muted); }
 
 /* ─── Export size picker ────────────────────────────────────────────────────── */
 .export-size {
@@ -522,77 +656,63 @@
   gap: 6px;
 }
 
+/* Sentence case, no tracking: this is a control label, not an eyebrow. */
 .export-size-label {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: #666;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
 }
 
-.export-size-select,
-.export-size-custom {
-  border-radius: 5px;
-  border: 1px solid #3a3a3a;
-  padding: 5px 8px;
-  font-size: 13px;
-  font-family: inherit;
-  color: #d0d0d0;
-  background: #2a2a2a;
-  cursor: pointer;
-}
-.export-size-select:hover,
-.export-size-custom:hover { border-color: #4a8fc0; }
-.export-size-select:focus,
-.export-size-custom:focus { outline: none; border-color: #4a8fc0; }
-
-.export-size-custom { width: 70px; cursor: text; }
+.export-size-custom { width: 70px; }
 
 /* ─── Buttons ───────────────────────────────────────────────────────────────── */
 button {
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-control);
   padding: 6px 14px;
-  font-size: 13px;
+  font-size: var(--fs-base);
   font-weight: 600;
   font-family: inherit;
   color: var(--text);
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
   white-space: nowrap;
 }
-button:hover  { border-color: var(--accent-border); background: var(--panel-hover); }
-button:active { background: var(--panel-raised); }
-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:hover  { background: var(--surface-hover); }
+/* Pressed reads darker than rest, so hover and active stay distinguishable. */
+button:active { background: var(--surface); }
+button:disabled { opacity: 0.45; }
 
+/* Compact toolbar variant. Neutral on purpose: a toolbar is not a primary action.
+   Inline-flex so an icon-only button keeps its 16px glyph centred. */
 .btn-sm {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   padding: 3px 9px;
-  font-size: 11px;
-  background: var(--accent-tint);
-  border-color: var(--accent-border);
-  color: var(--accent-strong);
+  font-size: var(--fs-micro);
 }
-.btn-sm:hover { background: rgba(167, 139, 250, 0.24); }
 
+/* The editor's one primary action. Solid accent, no glow. */
 .btn-export {
-  background: var(--grad-primary);
-  border: none;
-  color: #fff;
+  background: var(--accent);
+  border: 1px solid var(--accent);
+  color: var(--on-accent);
   padding: 7px 18px;
-  box-shadow: var(--grad-shadow);
 }
-.btn-export:hover { filter: brightness(1.08); background: var(--grad-primary); }
-.btn-export:active { filter: brightness(0.95); }
-.btn-export:disabled { filter: grayscale(0.4) brightness(0.8); cursor: default; }
+.btn-export:hover { background: var(--accent-dim); border-color: var(--accent-dim); }
+.btn-export:active { background: var(--accent-dim); }
+.btn-export:disabled { opacity: 0.55; }
 
+/* Cancel is a step back, not a destructive act, so it stays neutral. */
 .btn-cancel {
   background: transparent;
-  border: 1px solid var(--out-color);
-  color: var(--out-color);
+  border: 1px solid var(--border-control);
+  color: var(--text);
   padding: 7px 14px;
 }
-.btn-cancel:hover { background: rgba(251, 113, 133, 0.12); border-color: var(--out-color); }
+.btn-cancel:hover { background: var(--surface-hover); }
 
 /* ─── Export progress bar (spec §4.5) ───────────────────────────────────────── */
 .export-progress {
@@ -603,23 +723,23 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .export-progress-track {
   flex: 1;
   height: 6px;
-  border-radius: 3px;
-  background: var(--panel-raised);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   overflow: hidden;
 }
 .export-progress-fill {
   height: 100%;
   width: 100%;
-  background: var(--grad-primary);
-  border-radius: 3px;
+  background: var(--accent);
+  border-radius: var(--radius-sm);
   transform-origin: left center;
   transform: scaleX(0);
   transition: transform 160ms ease;
 }
 .export-progress-label {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -627,7 +747,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* ─── Settings modal (spec §4.7 folder relocation) ──────────────────────────── */
 .modal-backdrop {
   position: fixed;
-  inset: 0;
+  /* Below the custom window chrome (--titlebar-h) so it stays clickable. */
+  inset: var(--titlebar-h) 0 0 0;
   background: rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: center;
@@ -641,7 +762,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   max-height: 85vh;
   display: flex;
   flex-direction: column;
-  background: var(--panel-solid);
+  background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
@@ -672,28 +793,27 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   line-height: 1;
   background: transparent;
   border: none;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
-.modal-close:hover { background: var(--panel-raised); color: var(--text); }
+.modal-close:hover { background: var(--surface-raised); color: var(--text); }
 .settings-section {
   padding: 16px;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
+/* Form labels are read, not scanned: sentence case, secondary ink. */
 .settings-label {
-  font-size: 11px;
+  font-size: var(--fs-small);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text-secondary);
 }
 .settings-path {
   margin: 0;
   font-size: 12px;
   color: var(--text);
   word-break: break-all;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 6px 8px;
@@ -702,11 +822,181 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   display: flex;
   gap: 8px;
 }
+
+/* Watched-folder rows: the path is the content, the remove control is secondary
+   until it is hovered or focused, when it turns destructive. */
+.settings-folder-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.settings-folder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+}
+
+/* Row actions keep their width when a long path fills the row. */
+.settings-folder-row .btn-sm,
+.settings-folder-row .btn-cancel,
+.settings-folder-row .settings-folder-remove {
+  flex: none;
+}
+
+/* Paths are read character by character (one wrong letter is a missing folder),
+   so this is the second place, besides the wizard, where a data face is allowed. */
+.settings-folder-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: monospace;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
+}
+
+.settings-folder-remove {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+}
+
+.settings-folder-remove:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: var(--danger);
+}
 .settings-hint {
   margin: 0;
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   line-height: 1.4;
+}
+
+/* ─── Source lists (Add dialog + grid source filter) ───────────────────────── */
+.add-dialog { max-width: 520px; }
+
+/* Every row is one hit target: the checkbox and its label toggle together. */
+.source-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.source-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 4px 3px 6px;
+  border-radius: var(--radius-sm);
+}
+.source-row:hover { background: var(--surface-raised); }
+
+.source-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.source-name {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-small);
+  color: var(--text);
+}
+
+/* A picked file has no path line, so its name takes the free width. */
+.source-name-fill {
+  flex: 1;
+  max-width: none;
+  min-width: 0;
+}
+
+/* Disambiguates two folders that share a name; truncates before the name does. */
+.source-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: monospace;
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+}
+
+/* Grid header filter: a popover, so the list never pushes the grid down. */
+.source-filter { position: relative; flex: none; }
+.source-filter-btn { white-space: nowrap; }
+/* An active filter is a selection, so it takes the same accent as a folder chip. */
+.source-filter-btn.on {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--text);
+}
+.source-filter-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 45;
+  width: 340px;
+  max-width: 70vw;
+  padding: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+.source-filter-panel .source-list { max-height: 45vh; }
+
+/* Names what the checkboxes below do, so "Sort" is not a mystery panel. */
+.source-filter-title {
+  margin: 0;
+  padding: 4px 8px 6px;
+  font-size: var(--fs-micro);
+  color: var(--text-muted);
+}
+
+.add-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.add-summary {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
 }
 
 /* ─── Storage settings (cloud sync, spec Task 8) ────────────────────────────── */
@@ -723,15 +1013,15 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   flex: 1;
   padding: 8px 10px;
   font-size: 12px;
-  background: var(--panel-raised);
-  border: 1px solid var(--border-strong);
-  color: var(--text-dim);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
+  color: var(--text-secondary);
 }
-.storage-provider-btn:hover { border-color: var(--accent-border); color: var(--text); }
+.storage-provider-btn:hover { background: var(--surface-hover); color: var(--text); }
 .storage-provider-btn.active {
   background: var(--accent-tint);
-  border-color: var(--accent-border);
-  color: var(--accent-strong);
+  border-color: var(--accent);
+  color: var(--text);
 }
 
 .storage-form {
@@ -744,19 +1034,18 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   flex-direction: column;
   gap: 3px;
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .storage-field input {
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-control);
   padding: 6px 8px;
   font-size: 13px;
   font-family: inherit;
   color: var(--text);
-  background: var(--panel-raised);
+  background: var(--surface-raised);
 }
-.storage-field input:hover { border-color: var(--accent-border); }
-.storage-field input:focus { outline: none; border-color: var(--accent-border); }
+.storage-field input:hover { border-color: var(--text-muted); }
 .storage-field-port input { width: 90px; }
 
 .storage-actions-row {
@@ -795,8 +1084,8 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   border-radius: 50%;
   flex: none;
 }
-.storage-dot-idle { background: var(--ok); }
-.storage-dot-syncing { background: var(--warn); }
+.storage-dot-idle { background: var(--text-secondary); }
+.storage-dot-syncing { background: var(--accent); }
 .storage-dot-error { background: var(--danger); }
 
 .storage-size-row {
@@ -845,7 +1134,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   height: 14px;
   flex: none;
   border-radius: 50%;
-  border: 2px solid var(--border-strong);
+  border: 2px solid var(--border-control);
   border-top-color: var(--accent);
   animation: diff-spin 0.7s linear infinite;
 }
@@ -863,16 +1152,14 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   gap: 6px;
 }
 .diff-section-title {
-  font-size: 11px;
+  font-size: var(--fs-base);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text);
 }
 .diff-empty {
   margin: 0;
   font-size: 12px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   padding: 4px 8px;
 }
 .diff-list {
@@ -891,7 +1178,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
 }
-.diff-row:hover { background: var(--panel-raised); }
+.diff-row:hover { background: var(--surface-raised); }
 .diff-row input[type="checkbox"] {
   flex: none;
   width: 14px;
@@ -905,11 +1192,11 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   height: 36px;
   border-radius: var(--radius-sm);
   object-fit: cover;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
 }
 .diff-thumb-empty {
-  background: linear-gradient(135deg, var(--panel-raised), var(--panel));
+  background: var(--surface-raised);
 }
 .diff-row-text {
   flex: 1;
@@ -927,7 +1214,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .diff-row-meta {
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 .diff-delete-btn {
@@ -950,56 +1237,57 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 .diff-import-msg {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
 /* ─── Messages ──────────────────────────────────────────────────────────────── */
+/* State is carried by the copy and the tint, not by hue alone. */
 .msg-error {
   padding: 8px 10px;
-  background: var(--danger-bg);
-  border: 1px solid rgba(90, 20, 20, 0.5);
+  background: var(--danger-tint);
+  border: 1px solid var(--danger);
   border-radius: var(--radius-sm);
   color: var(--danger);
-  font-size: 12px;
+  font-size: var(--fs-small);
 }
 
 .msg-warn {
   padding: 8px 10px;
-  background: var(--warn-bg);
-  border: 1px solid rgba(90, 64, 0, 0.5);
+  background: var(--accent-tint);
+  border: 1px solid var(--accent);
   border-radius: var(--radius-sm);
-  color: var(--warn);
-  font-size: 12px;
+  color: var(--text);
+  font-size: var(--fs-small);
   line-height: 1.6;
 }
 
 .msg-warn code {
   background: rgba(0, 0, 0, 0.4);
   padding: 1px 4px;
-  border-radius: 3px;
-  font-size: 11px;
-  color: var(--accent-strong);
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-micro);
+  color: var(--text);
 }
 
 .msg-ok {
   padding: 8px 10px;
-  background: var(--ok-bg);
-  border: 1px solid rgba(20, 83, 74, 0.5);
+  background: var(--surface-raised);
+  border: 1px solid var(--border-control);
   border-radius: var(--radius-sm);
-  color: var(--ok);
-  font-size: 12px;
+  color: var(--text);
+  font-size: var(--fs-small);
 }
 
 /* ─── Scrollbar ─────────────────────────────────────────────────────────────── */
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
-::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.22); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: var(--radius-sm); }
+::-webkit-scrollbar-thumb:hover { background: var(--border-control); }
 
 /* ─── Audio panel ───────────────────────────────────────────────────────────── */
 .audio-panel {
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 10px 12px;
@@ -1011,7 +1299,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ─── Sequence panel (light timeline, spec §4.3) ────────────────────────────── */
 .sequence-panel {
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   padding: 10px 12px;
@@ -1026,12 +1314,12 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   justify-content: space-between;
   gap: 10px;
 }
+/* Panel headings are part of the hierarchy, so they get the title step, not a
+   tracked uppercase label. */
 .sequence-title {
-  font-size: 11px;
+  font-size: var(--fs-md);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text);
 }
 .sequence-actions {
   display: flex;
@@ -1040,7 +1328,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sequence-empty {
   margin: 0;
   font-size: 12px;
-  color: var(--text-faint);
+  color: var(--text-muted);
 }
 .sequence-list {
   list-style: none;
@@ -1056,7 +1344,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   gap: 8px;
   padding: 5px 8px;
   border-radius: var(--radius-sm);
-  background: var(--panel);
+  background: var(--surface);
   border: 1px solid var(--border);
 }
 .sequence-index {
@@ -1068,7 +1356,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   justify-content: center;
   border-radius: 50%;
   background: var(--accent-tint);
-  color: var(--accent-strong);
+  color: var(--accent);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
 }
@@ -1084,7 +1372,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sequence-span {
   flex: none;
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 .sequence-item-actions {
@@ -1100,12 +1388,12 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   font-size: 9px;
   background: transparent;
   border: 1px solid var(--border);
-  color: var(--text-dim);
+  color: var(--text-secondary);
 }
-.seq-move:disabled { opacity: 0.3; cursor: default; }
+.seq-move:disabled { opacity: 0.3; }
 .sequence-total {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   align-self: flex-end;
 }
@@ -1115,7 +1403,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   gap: 10px;
   padding: 6px 8px;
   border-radius: var(--radius-sm);
-  background: var(--panel);
+  background: var(--surface);
   border: 1px solid var(--border);
 }
 .music-name {
@@ -1125,7 +1413,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
-  color: var(--accent-strong);
+  color: var(--accent);
 }
 .music-loop {
   flex: none;
@@ -1133,7 +1421,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   align-items: center;
   gap: 4px;
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
 }
 .sequence-panel .library-remove { opacity: 0.7; }
 .sequence-panel .library-remove:hover { opacity: 1; }
@@ -1146,16 +1434,14 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 
 .audio-panel-title {
-  font-size: 11px;
+  font-size: var(--fs-md);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-faint);
+  color: var(--text);
 }
 
 .audio-preparing {
   font-size: 11px;
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-style: italic;
 }
 
@@ -1167,7 +1453,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   transition: opacity 0.15s;
 }
 
-.audio-track-row.muted { opacity: 0.45; }
+.audio-track-row.muted .audio-volume-slider { opacity: 0.45; }
 
 .audio-track-label {
   display: flex;
@@ -1188,7 +1474,7 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 
 .audio-track-name { color: var(--text); }
-.audio-track-meta { color: var(--text-faint); font-size: 11px; }
+.audio-track-meta { color: var(--text-muted); font-size: 11px; }
 
 .audio-track-volume {
   display: flex;
@@ -1207,11 +1493,11 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   background: transparent;
 }
 
-.audio-volume-slider:disabled { opacity: 0.3; cursor: default; }
+.audio-volume-slider:disabled { opacity: 0.3; }
 
 .audio-volume-pct {
   font-size: 11px;
-  color: var(--text-dim);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   min-width: 36px;
   text-align: right;
@@ -1223,14 +1509,40 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   display: flex;
   flex-direction: column;
   height: 100vh;
+  /* Sit under the custom window chrome instead of behind it, and keep the same
+     16px gutter at the bottom of the window that the cards get on the sides. */
+  padding: var(--titlebar-h) 0 16px;
   background: var(--bg);
   color: var(--text);
+  /* Click-dragging across cards must not paint text with the system selection
+     highlight (it shows up as blue strips over the grid). */
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.grid-notice {
+  position: fixed;
+  bottom: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: 90vw;
+  padding: 8px 12px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--text);
+  overflow-wrap: anywhere;
+  z-index: 20;
 }
 
 .grid-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -1240,11 +1552,50 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   display: flex;
   align-items: center;
   gap: 6px;
+  flex: none;
 }
 
+/* Load failure: the real error text plus exactly one way out of it. */
+.grid-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 32px 16px;
+}
+
+.grid-state .grid-empty { padding: 0; flex: none; }
+
+.grid-state-detail {
+  margin: 0;
+  max-width: 640px;
+  max-height: 160px;
+  overflow: auto;
+  font-family: monospace;
+  font-size: var(--fs-small);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Skeleton tiles keep the real card shape, so the grid does not jump when rows
+   land. Deliberately static: no shimmer, so there is no motion to disable. */
+.grid-card-skeleton { pointer-events: none; }
+
+.skeleton-line {
+  height: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-hover);
+  margin-bottom: 6px;
+}
+
+.skeleton-line-short { width: 45%; }
+
+/* Empty state reads at the title step in secondary ink: a statement, not a whisper. */
 .grid-empty {
-  color: var(--text-faint);
-  font-size: 13px;
+  color: var(--text-secondary);
+  font-size: var(--fs-md);
   text-align: center;
   margin: 0;
   padding: 40px 16px;
@@ -1254,37 +1605,49 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .grid-cards {
   flex: 1;
   overflow-y: auto;
-  padding: 16px;
+  /* No bottom padding: `.grid-view` already owns the window gutter, so a fully
+     scrolled row sits 16px above the window edge like it does on the sides. */
+  padding: 16px 16px 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  gap: var(--card-gap, 14px);
   align-content: flex-start;
-  justify-content: center;
+  /* Never centre: a short last row has to line up with the rows above it. */
+  justify-content: flex-start;
+  /* Column count drives the card width, so the cards resize with the window and
+     still fill the row exactly (no leftover strip on the right). */
+  --card-gap: 14px;
+  --card-cols: 3;
 }
 
 .grid-card {
-  flex: 1 1 260px;
-  max-width: 360px;
-  min-width: 220px;
+  /* Exactly one column wide: (100% − the gaps) ÷ columns. Cards in a short last
+     row keep that width instead of stretching to fill the row. */
+  flex: 0 1 calc((100% - (var(--card-cols) - 1) * var(--card-gap)) / var(--card-cols));
+  min-width: 0;
   border-radius: var(--radius-md);
   overflow: hidden;
-  background: var(--panel-raised);
+  background: var(--surface-raised);
   border: 1px solid var(--border);
   cursor: pointer;
-  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color 0.15s ease;
 }
 
 .grid-card:hover {
-  border-color: var(--accent-border);
-  transform: translateY(-2px);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  border-color: var(--border-control);
+}
+
+/* Hover is a brightness step on the picture, not a lift: the translate-and-shadow
+   card hover is the SaaS tell this app is not allowed to have. */
+.grid-card:hover .grid-thumb {
+  filter: brightness(1.12);
 }
 
 .grid-thumb-wrap {
   position: relative;
   aspect-ratio: 16 / 9;
   overflow: hidden;
-  background: var(--panel);
+  background: var(--surface-raised);
 }
 
 .grid-thumb {
@@ -1292,10 +1655,27 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   height: 100%;
   object-fit: cover;
   display: block;
+  transition: filter 0.15s ease;
 }
 
+/* No thumbnail yet: a flat plate, not a gradient. */
 .grid-thumb-empty {
-  background: linear-gradient(135deg, var(--panel-raised), var(--panel));
+  background: var(--surface-raised);
+}
+
+/* Favorite marker over the picture — the star action now lives in the
+   right-click menu, so favorited clips still need to be recognizable at rest. */
+.grid-fav-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: rgba(0, 0, 0, 0.7);
+  color: var(--accent);
+  font-size: 11px;
+  line-height: 1.4;
+  pointer-events: none;
 }
 
 .grid-duration {
@@ -1303,71 +1683,13 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   bottom: 6px;
   right: 6px;
   background: rgba(0, 0, 0, 0.78);
-  color: #fff;
+  color: var(--text);
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
-}
-
-.grid-card-actions-overlay {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.65) 0%, transparent 50%);
-  display: flex;
-  align-items: flex-end;
-  justify-content: flex-end;
-  padding: 8px;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.15s ease;
-}
-
-.grid-card:hover .grid-card-actions-overlay {
-  opacity: 1;
-  pointer-events: auto;
-}
-
-/* Override the sidebar action styles to work on the overlay */
-.grid-card-actions-overlay .library-actions {
-  width: auto;
-  overflow: visible;
-  opacity: 1;
-  gap: 4px;
-}
-
-.grid-card-actions-overlay .library-fav {
-  opacity: 1;
-  font-size: 16px;
-  width: auto;
-  height: auto;
-  color: #fff;
-}
-
-.grid-card-actions-overlay .library-remove {
-  opacity: 1;
-  font-size: 16px;
-  width: auto;
-  height: auto;
-  color: rgba(255, 255, 255, 0.85);
-}
-
-.grid-card-actions-overlay .library-cloud-delete {
-  opacity: 1;
-  font-size: 15px;
-}
-
-.grid-card-actions-overlay .library-folder-select {
-  opacity: 1;
-  font-size: 11px;
-  background: rgba(0, 0, 0, 0.5);
-  color: rgba(255, 255, 255, 0.85);
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: var(--radius-sm);
-  padding: 2px 4px;
-  max-width: 90px;
 }
 
 .grid-card-body {
@@ -1375,6 +1697,161 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 }
 
 .grid-card-name {
+  font-size: var(--fs-md);
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* Clicking the name renames the clip instead of opening it. */
+  cursor: text;
+  border-radius: var(--radius-sm);
+}
+
+.grid-card-name:hover {
+  color: var(--accent);
+}
+
+.grid-card-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+
+.grid-card-rename-input {
+  width: 100%;
+  padding: 2px 6px;
+  font-size: var(--fs-small);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-control);
+  background: var(--surface-raised);
+  color: var(--text);
+  box-sizing: border-box;
+}
+
+/* Column count by window width: the cards grow/shrink with the grid and always
+   fill the row, without ever leaving a short last row with oversized cards. */
+@media (min-width: 1180px) {
+  .grid-cards { --card-cols: 4; }
+}
+
+@media (min-width: 1560px) {
+  .grid-cards { --card-cols: 5; }
+}
+
+@media (max-width: 760px) {
+  .grid-cards { --card-cols: 2; }
+}
+
+@media (max-width: 480px) {
+  .grid-cards { --card-cols: 1; }
+}
+
+/* ─── Clip right-click menu ─────────────────────────────────────────────────── */
+.ctx-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+}
+
+.ctx-menu {
+  position: fixed;
+  min-width: 208px;
+  max-width: 280px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: var(--surface);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-md);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.55);
+}
+
+.ctx-title {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-label {
+  padding: 4px 8px 2px;
+  font-size: var(--fs-micro);
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.ctx-empty {
+  padding: 2px 8px 4px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  font-size: 12px;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.ctx-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.ctx-item:disabled {
+  opacity: 0.4;
+}
+
+.ctx-item-danger { color: var(--danger); }
+.ctx-item-danger:hover:not(:disabled) {
+  background: var(--danger-tint);
+  color: var(--danger);
+}
+
+.ctx-icon {
+  width: 14px;
+  flex: none;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.ctx-icon.on { color: var(--accent); }
+
+.ctx-sep {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border);
+}
+
+/* ─── Delete confirmation ───────────────────────────────────────────────────── */
+.delete-card {
+  max-width: 440px;
+}
+
+.delete-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.delete-name {
+  margin: 0;
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
@@ -1383,20 +1860,58 @@ button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   white-space: nowrap;
 }
 
-.grid-card-meta {
-  font-size: 11px;
-  color: var(--text-faint);
-  font-variant-numeric: tabular-nums;
-  margin-top: 2px;
+.delete-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  cursor: pointer;
 }
 
-.grid-card-rename-input {
-  width: 100%;
-  padding: 2px 6px;
-  font-size: 12px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--accent-border);
-  background: var(--panel-raised);
-  color: var(--text);
-  box-sizing: border-box;
+.delete-option.disabled {
+  opacity: 0.55;
+  cursor: default;
 }
+
+.delete-option input { margin-top: 2px; }
+
+.delete-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.delete-option-text strong {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.delete-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid var(--border);
+}
+
+.btn-danger {
+  background: var(--danger);
+  border: 1px solid var(--danger);
+  color: var(--on-danger);
+  padding: 7px 16px;
+  font-weight: 600;
+}
+
+.btn-danger:hover {
+  background: var(--danger-dim);
+  border-color: var(--danger-dim);
+}
+
+/* Focus rings for cards, timeline handles and every other control come from the
+   single :focus-visible rule in theme.css; per-component copies are gone so a
+   control cannot silently ship without a ring. */

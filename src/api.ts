@@ -30,6 +30,18 @@ export function probeClip(path: string): Promise<ClipMeta> {
   return invoke<ClipMeta>("probe_clip", { path });
 }
 
+export function pickVideoFile(): Promise<string | null> {
+  return invoke<string | null>("pick_video_file");
+}
+
+export function getMediaEndpoint(): Promise<string> {
+  return invoke<string>("get_media_endpoint");
+}
+
+export function mediaUrl(endpoint: string | null, path: string): string | undefined {
+  return endpoint ? `${endpoint}&path=${encodeURIComponent(path)}` : undefined;
+}
+
 /**
  * Ensure a 720p H.264 preview proxy exists for a clip the WebView can't play
  * natively, returning its file path (spec §4.4). Cached by source + mtime; the
@@ -76,11 +88,52 @@ export function removeFromLibrary(id: number): Promise<void> {
 }
 
 /**
+ * Delete a clip's source file from disk and drop it from the library index.
+ * The UI owns the confirmation; this is the destructive half of "delete clip".
+ */
+export function deleteClipFile(id: number, path: string): Promise<void> {
+  return invoke<void>("delete_clip_file", { id, path });
+}
+
+/**
  * Re-scan the configured watched folders for clips added since launch. Newly
  * indexed clips are delivered asynchronously via `clip-added` events.
  */
 export function rescanLibrary(): Promise<void> {
   return invoke<void>("rescan_library");
+}
+
+export function pickImportPaths(folders: boolean): Promise<string[]> {
+  return invoke<string[]>("pick_import_paths", { folders });
+}
+
+/** What a one-shot bulk import will do: files to ingest and picks already indexed. */
+export interface ImportBatch {
+  total: number;
+  skipped: number;
+}
+
+/** Progress for a running bulk import (`import-progress` event). */
+export interface ImportProgress {
+  importId: number;
+  done: number;
+  total: number;
+  added: number;
+}
+
+/** Final totals for a bulk import (`import-done` event). */
+export interface ImportResult extends ImportBatch {
+  importId: number;
+  added: number;
+}
+
+/**
+ * Index the videos in the given files/folders once, without registering them as
+ * watched folders. Progress arrives via `import-progress`, completion via
+ * `import-done`; each indexed clip is delivered as a `clip-added` event.
+ */
+export function importPaths(paths: string[], importId: number): Promise<ImportBatch> {
+  return invoke<ImportBatch>("import_paths", { paths, importId });
 }
 
 /** A virtual folder (user-named grouping of clips). Mirrors Rust `library::Folder`. */
@@ -260,6 +313,21 @@ export function getWatchedFolder(): Promise<string | null> {
 /** Move the watched source folder to `dest`; progress arrives via `relocate-progress`. */
 export function relocateWatchedFolder(dest: string): Promise<string> {
   return invoke<string>("relocate_watched_folder", { dest });
+}
+
+/** Extra folders watched on top of Clips/ and the watch-mode source folder. */
+export function listWatchedFolders(): Promise<string[]> {
+  return invoke<string[]>("list_watched_folders");
+}
+
+/** Registers another folder to index; returns the updated list. */
+export function addWatchedFolder(): Promise<string[] | null> {
+  return invoke<string[] | null>("add_watched_folder");
+}
+
+/** Stops watching an extra folder; returns the updated list. Indexed clips stay. */
+export function removeWatchedFolder(path: string): Promise<string[]> {
+  return invoke<string[]>("remove_watched_folder", { path });
 }
 
 /** Cancel the running folder relocation (safe at any point). */

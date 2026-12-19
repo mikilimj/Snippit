@@ -1,20 +1,22 @@
-pub mod probe;
 pub mod bundle;
+mod cache;
 pub mod export;
-pub mod setup;
 pub mod library;
 pub mod media;
-pub mod relocate;
-pub mod watcher;
-pub mod remote;
-pub mod sync;
 mod media_server;
+pub mod probe;
+pub mod relocate;
+pub mod remote;
+pub mod setup;
+pub mod sync;
+pub mod watcher;
 
 use export::{
     build_compress_pass_args, build_sequence_args, build_trim_args, build_trim_compatible_args,
     compute_target_bitrates, parse_progress_line, validate_trim, ExportDevice, MusicOverlay,
     Segment, SequenceTarget, TrackConfig,
 };
+use media_server::{GeneratedKind, MediaAccess};
 use probe::{parse_ffprobe_json, ClipMeta};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -24,14 +26,45 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
-struct MediaPort(u16);
+struct MediaEndpoint(String);
 
 #[tauri::command]
-fn get_media_port(state: tauri::State<MediaPort>) -> u16 {
-    state.0
+fn get_media_endpoint(state: tauri::State<MediaEndpoint>) -> String {
+    state.0.clone()
+}
+
+const MEDIA_ACCESS_DENIED: &str = "Open this clip or add it to the library first.";
+
+#[tauri::command]
+async fn pick_video_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let dialog_app = app.clone();
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .add_filter("Video", setup::VIDEO_EXTENSIONS)
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(selected) = selected else {
+        return Ok(None);
+    };
+    let path = selected.into_path().map_err(|e| e.to_string())?;
+    let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+    if !setup::is_video_extension(&path) {
+        return Err("Select a supported video file.".into());
+    }
+    let path = path
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "The selected video path contains unsupported characters.".to_string())?;
+    app.state::<Arc<MediaAccess>>().select_video(&path)?;
+    Ok(Some(path))
 }
 
 // ── Export encode device (GPU acceleration, 2026-07-05 design) ─────────────────
@@ -124,29 +157,24 @@ fn get_export_device(app: tauri::AppHandle) -> String {
     current_export_device(&app).id().to_string()
 }
 
-/// Persists the export device choice into `<root>/settings.json`.
+/// Persists the export device choice into `<root>/settings.json`. Uses the
+/// repairing reader, so choosing a GPU before (or without) a valid settings file
+/// saves the file instead of failing with "No settings found.".
 #[tauri::command]
 fn set_export_device(app: tauri::AppHandle, device: String) -> Result<(), String> {
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let root = setup::read_pointer_file(&config_dir)
-        .ok_or_else(|| "Library is not set up yet".to_string())?;
-    let root_path = std::path::Path::new(&root);
-    let mut settings =
-        setup::read_settings(root_path).ok_or_else(|| "No settings found.".to_string())?;
-    settings.export_device = Some(ExportDevice::from_id(&device).id().to_string());
-    setup::write_settings(root_path, &settings)
+    let root = resolve_root(&app)?;
+    let id = ExportDevice::from_id(&device).id().to_string();
+    setup::update_settings(&root, |s| {
+        s.export_device = Some(id);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 /// Resolves the configured export device, defaulting to CPU when setup hasn't
 /// run, the field is unset, or the id is unknown.
 fn current_export_device(app: &tauri::AppHandle) -> ExportDevice {
-    let device = app
-        .path()
-        .app_config_dir()
-        .ok()
-        .and_then(|dir| setup::read_pointer_file(&dir))
-        .and_then(|root| setup::read_settings(std::path::Path::new(&root)))
-        .and_then(|s| s.export_device);
+    let device = resolve_settings(app).and_then(|s| s.export_device);
     match device {
         Some(id) => ExportDevice::from_id(&id),
         None => ExportDevice::Cpu,
@@ -183,11 +211,12 @@ async fn probe_path(app: &tauri::AppHandle, path: &str) -> Result<ClipMeta, Stri
 
 #[tauri::command]
 async fn probe_clip(app: tauri::AppHandle, path: String) -> Result<ClipMeta, String> {
-    probe_path(&app, &path).await
+    let target = app.state::<Arc<MediaAccess>>().source(&path)?;
+    probe_path(&app, &target.to_string_lossy()).await
 }
 
-/// Extract individual audio tracks to temp M4A files so the frontend can play
-/// them as separate <audio> elements for per-track live volume control.
+/// Extract individual audio tracks to temp M4A files so the frontend can decode
+/// them in ~10s chunks for per-track live volume control.
 /// Returns one absolute path per requested stream index, in the same order.
 /// Reuses cached temp files if the same clip was prepared before.
 #[tauri::command]
@@ -196,9 +225,15 @@ async fn prepare_audio_tracks(
     path: String,
     stream_indices: Vec<u32>,
 ) -> Result<Vec<String>, String> {
+    let access = app.state::<Arc<MediaAccess>>();
+    let target = access.source(&path)?;
+    let input = target.to_string_lossy();
     let tmp_dir = std::env::temp_dir();
     let mut hasher = DefaultHasher::new();
     path.hash(&mut hasher);
+    // The mtime belongs in the key: a file re-encoded in place at the same path
+    // must not reuse the previous extraction, or preview audio goes stale.
+    file_mtime_unix(Path::new(&path)).hash(&mut hasher);
     let path_hash = hasher.finish();
 
     let mut results = Vec::new();
@@ -215,8 +250,10 @@ async fn prepare_audio_tracks(
                 .map_err(|e| e.to_string())?
                 .args([
                     "-y",
-                    "-i", &path,
-                    "-map", &format!("0:{idx}"),
+                    "-i",
+                    &input,
+                    "-map",
+                    &format!("0:{idx}"),
                     "-vn",
                     "-c:a", "aac",
                     "-b:a", "192k",
@@ -232,8 +269,16 @@ async fn prepare_audio_tracks(
             if !result.status.success() {
                 return Err(String::from_utf8_lossy(&result.stderr).to_string());
             }
+            // Remember what this session created so a clean exit can delete it;
+            // anything a crash leaves behind is handled by the startup sweep.
+            if let Some(artifacts) = app.try_state::<TempArtifacts>() {
+                if let Ok(mut set) = artifacts.0.lock() {
+                    set.insert(out_path.clone());
+                }
+            }
         }
 
+        access.register_generated(&out_str, Some(&path), GeneratedKind::Audio)?;
         results.push(out_str);
     }
     Ok(results)
@@ -255,6 +300,10 @@ async fn audio_chunk(
     if !(start.is_finite() && dur.is_finite() && dur > 0.0) {
         return Err(format!("invalid chunk window: start={start} dur={dur}"));
     }
+    let input = app
+        .state::<Arc<MediaAccess>>()
+        .audio(&path)
+        .ok_or(MEDIA_ACCESS_DENIED)?;
     // ffmpeg writes the WAV to a unique temp file which is read back and
     // deleted. NEVER capture it from stdout: the shell plugin collects stdout
     // line by line and re-joins with '\n', which corrupts binary PCM into
@@ -271,7 +320,12 @@ async fn audio_chunk(
         .shell()
         .sidecar("ffmpeg")
         .map_err(|e| e.to_string())?
-        .args(media::build_audio_chunk_args(&path, start.max(0.0), dur, &out_str))
+        .args(media::build_audio_chunk_args(
+            &input.to_string_lossy(),
+            start.max(0.0),
+            dur,
+            &out_str,
+        ))
         .output()
         .await
         .map_err(|e| e.to_string())?;
@@ -294,6 +348,8 @@ async fn audio_chunk(
 /// OS mixer and the app is left with exactly one — the AudioContext's.
 #[tauri::command]
 async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let access = app.state::<Arc<MediaAccess>>();
+    let (source, input) = access.video(&path).ok_or(MEDIA_ACCESS_DENIED)?;
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     // Cached beside the proxies when the library exists; temp dir otherwise.
     let cache = match setup::read_pointer_file(&config_dir) {
@@ -301,17 +357,21 @@ async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<Strin
         None => std::env::temp_dir(),
     };
     let _ = std::fs::create_dir_all(&cache);
-    let mtime = file_mtime_unix(std::path::Path::new(&path));
+    let mtime = file_mtime_unix(&input);
     let out = media::video_only_path(&cache, &path, mtime);
     let out_str = out.to_string_lossy().to_string();
     if out.exists() {
+        access.register_generated(&out_str, Some(&source), GeneratedKind::Video)?;
         return Ok(out_str); // reuse the cached remux
     }
     let result = app
         .shell()
         .sidecar("ffmpeg")
         .map_err(|e| e.to_string())?
-        .args(media::build_video_only_args(&path, &out_str))
+        .args(media::build_video_only_args(
+            &input.to_string_lossy(),
+            &out_str,
+        ))
         .output()
         .await
         .map_err(|e| e.to_string())?;
@@ -320,6 +380,7 @@ async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<Strin
         let _ = std::fs::remove_file(&out);
         return Err(String::from_utf8_lossy(&result.stderr).to_string());
     }
+    access.register_generated(&out_str, Some(&source), GeneratedKind::Video)?;
     Ok(out_str)
 }
 
@@ -629,12 +690,61 @@ async fn export_sequence(
 fn get_watched_folder(app: tauri::AppHandle) -> Option<String> {
     let config_dir = app.path().app_config_dir().ok()?;
     let root = setup::read_pointer_file(&config_dir)?;
-    let settings = setup::read_settings(std::path::Path::new(&root))?;
+    let settings = setup::read_settings_or_default(std::path::Path::new(&root));
     if settings.ingestion_mode == "watch" {
         settings.source_folder
     } else {
         None
     }
+}
+
+/// Folders watched in addition to `Clips/` and the watch-mode source folder.
+#[tauri::command]
+fn list_watched_folders(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let root = resolve_root(&app)?;
+    Ok(setup::read_settings_or_default(&root).extra_folders)
+}
+
+/// Registers an extra folder to index. Clips already inside are ingested straight
+/// away; the live `notify` watcher re-targets on next launch, the same contract as
+/// relocating the source folder.
+#[tauri::command]
+async fn add_watched_folder(app: tauri::AppHandle) -> Result<Option<Vec<String>>, String> {
+    let root = resolve_root(&app)?;
+    let root_path = Path::new(&root);
+    let picker = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        picker
+            .dialog()
+            .file()
+            .set_title("Folder to watch")
+            .blocking_pick_folder()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    let canonical = dunce::canonicalize(&path).map_err(|e| e.to_string())?;
+    if !canonical.is_dir() {
+        return Err(format!("{} is not a folder.", canonical.display()));
+    }
+    let canonical = canonical.to_str().ok_or("Unsupported folder name.")?;
+    let settings = setup::update_settings(root_path, |s| {
+        setup::add_extra_folder(s, root_path, canonical)
+    })?;
+    scan_folders_now(&app);
+    Ok(Some(settings.extra_folders))
+}
+
+/// Stops watching an extra folder. Clips already indexed stay in the library, and
+/// the files are never touched: this only stops watching for new ones.
+#[tauri::command]
+fn remove_watched_folder(app: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
+    let root = resolve_root(&app)?;
+    app.state::<watcher::LiveWatchers>()
+        .remove_extra_folder(&root, &path)
 }
 
 /// Fraction complete for a `(done, total)` progress pair; `total == 0` reads as done.
@@ -663,8 +773,7 @@ async fn relocate_watched_folder(app: tauri::AppHandle, dest: String) -> Result<
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
     let root_path = std::path::PathBuf::from(&root);
-    let settings =
-        setup::read_settings(&root_path).ok_or_else(|| "No settings found.".to_string())?;
+    let settings = setup::read_settings_or_default(&root_path);
     if settings.ingestion_mode != "watch" {
         return Err("Only a watch-mode source folder can be relocated.".to_string());
     }
@@ -724,20 +833,11 @@ async fn relocate_watched_folder(app: tauri::AppHandle, dest: String) -> Result<
         return Err("Move cancelled.".to_string());
     }
 
-    // Re-point the watched-folder setting at the new location.
-    let updated = setup::SetupSettings {
-        ingestion_mode: settings.ingestion_mode,
-        source_folder: Some(dest.clone()),
-        created_at: settings.created_at,
-        export_device: settings.export_device,
-        upload_size_percent: settings.upload_size_percent,
-        local_size_percent: settings.local_size_percent,
-        remote_provider: settings.remote_provider,
-        remote_base_path: settings.remote_base_path,
-        remote_identity: settings.remote_identity,
-        tray_enabled: settings.tray_enabled,
-    };
-    setup::write_settings(&root_path, &updated)?;
+    // Keep settings changes made while the folder was moving.
+    setup::update_settings(&root_path, |settings| {
+        settings.source_folder = Some(dest.clone());
+        Ok(())
+    })?;
     Ok(dest)
 }
 
@@ -786,7 +886,7 @@ async fn export_library(
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
     let root_path = PathBuf::from(&root);
-    let settings = setup::read_settings(&root_path);
+    let settings = Some(setup::read_settings_or_default(&root_path));
     let relativize_root = settings
         .as_ref()
         .filter(|s| s.ingestion_mode == "watch")
@@ -800,9 +900,7 @@ async fn export_library(
     let dest_path = PathBuf::from(&dest);
     let done = tauri::async_runtime::spawn_blocking(move || {
         let src_conn = open_library(&app2)?;
-        let tmp = std::env::temp_dir().join(format!("snippit_export_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        let tmp = cache::scratch_dir("export")?;
         let bundle_db = tmp.join("library.db");
         let files = library::export_index(&src_conn, &bundle_db, &relativize_root)?;
         let clip_files: Vec<(String, PathBuf)> = if include_files {
@@ -853,8 +951,7 @@ async fn import_library(
     let bundle_p = PathBuf::from(&bundle_path);
     let new_root_p = PathBuf::from(&new_root);
     let outcome = tauri::async_runtime::spawn_blocking(move || {
-        let tmp = std::env::temp_dir().join(format!("snippit_import_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let tmp = cache::scratch_dir("import")?;
         let bundle_db = bundle::read_bundle(&bundle_p, &tmp)?;
 
         // If the bundle carried clip files, lay them down under the chosen root.
@@ -911,8 +1008,11 @@ fn add_to_library(
     path: String,
     meta: ClipMeta,
 ) -> Result<library::ClipRow, String> {
+    app.state::<Arc<MediaAccess>>().source(&path)?;
     let conn = open_library(&app)?;
-    library::upsert_clip(&conn, &path, &meta, None)
+    let row = library::upsert_clip(&conn, &path, &meta, None)?;
+    app.state::<Arc<MediaAccess>>().finish_selection(&path);
+    Ok(row)
 }
 
 #[tauri::command]
@@ -924,7 +1024,17 @@ fn list_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>, String> 
 #[tauri::command]
 fn remove_from_library(app: tauri::AppHandle, id: i64) -> Result<(), String> {
     let conn = open_library(&app)?;
-    library::remove_clip(&conn, id)
+    library::remove_clip(&conn, id)?;
+    emit_status(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_clip_file(app: tauri::AppHandle, id: i64, path: String) -> Result<(), String> {
+    let conn = open_library(&app)?;
+    library::delete_clip_file(&conn, id, &path)?;
+    emit_status(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -993,18 +1103,20 @@ fn list_unsorted_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>,
 /// can't play the original natively; the original is still used for export.
 #[tauri::command]
 async fn ensure_proxy(app: tauri::AppHandle, path: String) -> Result<String, String> {
+    let access = app.state::<Arc<MediaAccess>>();
+    let input = access.source(&path)?;
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
     let cache = std::path::Path::new(&root).join("Cache").join("proxies");
     let _ = std::fs::create_dir_all(&cache);
-    let mtime = file_mtime_unix(std::path::Path::new(&path));
+    let mtime = file_mtime_unix(&input);
     let proxy = media::proxy_path(&cache, &path, mtime);
     let proxy_str = proxy.to_string_lossy().to_string();
-    if proxy.exists() {
-        return Ok(proxy_str); // reuse the cached proxy
+    if !proxy.exists() {
+        generate_proxy(&app, &input.to_string_lossy(), &proxy_str).await?;
     }
-    generate_proxy(&app, &path, &proxy_str).await?;
+    access.register_generated(&proxy_str, Some(&path), GeneratedKind::Video)?;
     Ok(proxy_str)
 }
 
@@ -1047,6 +1159,9 @@ fn complete_setup(
 struct WatchStarted(AtomicBool);
 /// Paths currently being ingested, so duplicate filesystem events are dropped.
 struct InFlight(Arc<Mutex<HashSet<PathBuf>>>);
+/// Temp artifacts this session created (extracted preview-audio tracks), deleted
+/// on a clean exit. Leftovers from a crash are swept at startup — see cache.rs.
+struct TempArtifacts(Arc<Mutex<HashSet<PathBuf>>>);
 
 /// Timestamp (seconds) to grab the thumbnail frame from — a little into the clip,
 /// but never past the end of very short clips.
@@ -1121,7 +1236,14 @@ fn file_mtime_unix(path: &Path) -> i64 {
 async fn ingest_file_inner(
     app: &tauri::AppHandle,
     path: &Path,
+    automatic: bool,
 ) -> Result<Option<library::ClipRow>, String> {
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Ok(None);
+    }
+    if automatic && library::was_removed(&open_library(app)?, &path.to_string_lossy())? {
+        return Ok(None);
+    }
     if !wait_for_stable_size(path).await {
         return Ok(None);
     }
@@ -1140,27 +1262,43 @@ async fn ingest_file_inner(
     let thumb_opt =
         ensure_thumbnail(app, Path::new(&root), &path_str, meta.duration_secs).await;
 
-    let conn = library::open_db(&Path::new(&root).join("library.db"))?;
-    let row = library::upsert_clip(&conn, &path_str, &meta, thumb_opt.as_deref())?;
+    let mut conn = library::open_db(&Path::new(&root).join("library.db"))?;
+    // A user may have removed the clip while the probe/thumbnail was running.
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    if !path.is_file() || (automatic && library::was_removed(&tx, &path_str)?) {
+        return Ok(None);
+    }
+    let row = library::upsert_clip(&tx, &path_str, &meta, thumb_opt.as_deref())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(row))
 }
 
 /// Ingests a file (de-duped against concurrent events) and emits `clip-added`.
+/// Returns whether a row was produced.
 async fn ingest_and_emit(
     app: tauri::AppHandle,
     path: PathBuf,
     in_flight: Arc<Mutex<HashSet<PathBuf>>>,
-) {
+    automatic: bool,
+) -> bool {
     if !in_flight.lock().unwrap().insert(path.clone()) {
-        return; // already being ingested from another event
+        return false; // already being ingested from another event
     }
-    let result = ingest_file_inner(&app, &path).await;
+    // Bound sidecar concurrency even when a new watched folder has hundreds of files.
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _slot = SLOTS.acquire().await.expect("ingest semaphore stays open");
+    let result = ingest_file_inner(&app, &path, automatic).await;
     in_flight.lock().unwrap().remove(&path);
     if let Ok(Some(row)) = result {
         let _ = app.emit("clip-added", row);
         // A fresh (or grown) clip may need uploading — plan it so new recordings
         // sync within seconds. No-ops when sync is off (no remote provider set).
         enqueue_sync_scan(&app);
+        true
+    } else {
+        false
     }
 }
 
@@ -1168,11 +1306,22 @@ async fn ingest_and_emit(
 fn resolve_watched_folders(app: &tauri::AppHandle) -> Option<(String, Vec<PathBuf>)> {
     let config_dir = app.path().app_config_dir().ok()?;
     let root = setup::read_pointer_file(&config_dir)?;
-    let (mode, source) = setup::read_settings(Path::new(&root))
-        .map(|s| (s.ingestion_mode, s.source_folder))
-        .unwrap_or_else(|| ("empty".to_string(), None));
-    let folders = watcher::watched_folders(Path::new(&root), &mode, source.as_deref());
+    let settings = setup::read_settings_or_default(Path::new(&root));
+    let folders = watcher::watched_folders(
+        Path::new(&root),
+        &settings.ingestion_mode,
+        settings.source_folder.as_deref(),
+        &settings.extra_folders,
+    );
     Some((root, folders))
+}
+
+/// Paths already in the library index, for skipping re-ingests.
+fn indexed_clip_paths(root: &str) -> HashSet<String> {
+    library::open_db(&Path::new(root).join("library.db"))
+        .and_then(|c| library::list_clips(&c))
+        .map(|rows| rows.into_iter().map(|r| r.path).collect())
+        .unwrap_or_default()
 }
 
 /// Scans every watched folder and ingests clips not already indexed.
@@ -1181,17 +1330,19 @@ fn scan_folders_now(app: &tauri::AppHandle) {
         return;
     };
     let in_flight = app.state::<InFlight>().0.clone();
-    let existing: HashSet<String> = library::open_db(&Path::new(&root).join("library.db"))
-        .and_then(|c| library::list_clips(&c))
-        .map(|rows| rows.into_iter().map(|r| r.path).collect())
-        .unwrap_or_default();
+    let existing = indexed_clip_paths(&root);
 
     for folder in &folders {
         for file in watcher::scan_video_files(folder) {
             if existing.contains(&file.to_string_lossy().to_string()) {
                 continue;
             }
-            tauri::async_runtime::spawn(ingest_and_emit(app.clone(), file, in_flight.clone()));
+            tauri::async_runtime::spawn(ingest_and_emit(
+                app.clone(),
+                file,
+                in_flight.clone(),
+                true,
+            ));
         }
     }
 }
@@ -1212,41 +1363,25 @@ fn start_watching(app: &tauri::AppHandle) {
 
     let in_flight = app.state::<InFlight>().0.clone();
     let app_for_thread = app.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<notify::Result<notify::Event>>();
-    let mut fs_watcher = match notify::recommended_watcher(move |res| {
-        let _ = tx.send(res);
-    }) {
-        Ok(w) => w,
-        Err(_) => return,
-    };
-
-    use notify::Watcher;
+    let watchers = app.state::<watcher::LiveWatchers>();
+    let (tx, rx) = std::sync::mpsc::channel();
     for folder in &folders {
         let _ = std::fs::create_dir_all(folder);
-        let _ = fs_watcher.watch(folder, notify::RecursiveMode::Recursive);
+        if let Err(err) = watchers.watch(folder, &tx) {
+            eprintln!("Could not watch {}: {err}", folder.display());
+        }
     }
 
     std::thread::spawn(move || {
-        // Holding the watcher here keeps it alive; dropping it stops watching.
-        let _keep_alive = fs_watcher;
-        for res in rx {
-            let Ok(event) = res else { continue };
-            if !matches!(
-                event.kind,
-                notify::EventKind::Create(_) | notify::EventKind::Modify(_)
-            ) {
-                continue;
-            }
-            for path in event.paths {
-                if !setup::is_video_extension(&path) {
-                    continue;
+        for (folder, path) in rx {
+            let app = app_for_thread.clone();
+            let in_flight = in_flight.clone();
+            tauri::async_runtime::spawn(async move {
+                // Discard events that were queued before the folder was removed.
+                if app.state::<watcher::LiveWatchers>().is_watching(&folder) {
+                    ingest_and_emit(app, path, in_flight, true).await;
                 }
-                tauri::async_runtime::spawn(ingest_and_emit(
-                    app_for_thread.clone(),
-                    path,
-                    in_flight.clone(),
-                ));
-            }
+            });
         }
     });
 }
@@ -1256,6 +1391,158 @@ fn start_watching(app: &tauri::AppHandle) {
 #[tauri::command]
 fn rescan_library(app: tauri::AppHandle) {
     scan_folders_now(&app);
+}
+
+/// Bulk import can grant player access by adding new rows. Accept only paths
+/// returned by the native picker, even when the dialog makes several picks.
+#[derive(Default)]
+struct ImportPicks(Mutex<HashSet<PathBuf>>);
+
+#[tauri::command]
+async fn pick_import_paths(app: tauri::AppHandle, folders: bool) -> Result<Vec<String>, String> {
+    let picker = app.clone();
+    let selected = tauri::async_runtime::spawn_blocking(move || {
+        let dialog = picker.dialog().file();
+        if folders {
+            dialog
+                .set_title("Add folders of clips")
+                .blocking_pick_folders()
+        } else {
+            dialog
+                .set_title("Add video files")
+                .add_filter("Video", setup::VIDEO_EXTENSIONS)
+                .blocking_pick_files()
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    for picked in selected.unwrap_or_default() {
+        let path = picked.into_path().map_err(|e| e.to_string())?;
+        let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+        if (folders && path.is_dir())
+            || (!folders && setup::is_video_extension(&path) && path.is_file())
+        {
+            paths.push(path.to_str().ok_or("Unsupported file name.")?.to_owned());
+        }
+    }
+    app.state::<ImportPicks>()
+        .0
+        .lock()
+        .unwrap()
+        .extend(paths.iter().map(PathBuf::from));
+    Ok(paths)
+}
+
+/// One bulk import at a time: a second dialog (or a reopened one) would otherwise
+/// interleave its progress with the running job's events.
+static IMPORT_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Clears the running flag even if the ingest task panics.
+struct ImportGuard;
+
+impl Drop for ImportGuard {
+    fn drop(&mut self) {
+        IMPORT_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What a one-shot bulk import will do, returned before the walk starts.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportBatch {
+    total: usize,
+    skipped: usize,
+}
+
+/// Per-file progress for a running bulk import.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportProgress {
+    import_id: u32,
+    done: usize,
+    total: usize,
+    added: usize,
+}
+
+/// Final totals for a bulk import.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportResult {
+    import_id: u32,
+    total: usize,
+    skipped: usize,
+    added: usize,
+}
+
+/// The Add dialog's one-shot import: expands the picked files/folders into new
+/// video files and ingests them in the background. Unlike the watched folders
+/// this changes no setting — it is a manual pull of what is already on disk.
+/// Skips files the library already has; reports progress via `import-progress`
+/// and completion via `import-done`.
+#[tauri::command]
+async fn import_paths(
+    app: tauri::AppHandle,
+    paths: Vec<String>,
+    import_id: u32,
+) -> Result<ImportBatch, String> {
+    let root = resolve_root(&app)?;
+    if IMPORT_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("An import is already running.".to_string());
+    }
+    let guard = ImportGuard;
+    let picks: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    {
+        let allowed = app.state::<ImportPicks>();
+        let allowed = allowed.0.lock().unwrap();
+        if picks
+            .iter()
+            .any(|p| !allowed.contains(p) || dunce::canonicalize(p).ok().as_ref() != Some(p))
+        {
+            return Err("Select the files or folders again.".into());
+        }
+    }
+    let (candidates, skipped) = tauri::async_runtime::spawn_blocking(move || {
+        let existing = indexed_clip_paths(&root.to_string_lossy());
+        watcher::collect_import_files(&picks, &existing)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let total = candidates.len();
+    let in_flight = app.state::<InFlight>().0.clone();
+    let app_for_task = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _guard = guard;
+        let mut added = 0;
+        // One file at a time: each ingest probes + thumbnails, and a folder of
+        // hundreds must not launch hundreds of ffmpeg processes at once.
+        for (i, file) in candidates.into_iter().enumerate() {
+            if ingest_and_emit(app_for_task.clone(), file, in_flight.clone(), false).await {
+                added += 1;
+            }
+            let _ = app_for_task.emit(
+                "import-progress",
+                ImportProgress {
+                    import_id,
+                    done: i + 1,
+                    total,
+                    added,
+                },
+            );
+        }
+        let _ = app_for_task.emit(
+            "import-done",
+            ImportResult {
+                import_id,
+                total,
+                skipped,
+                added,
+            },
+        );
+    });
+
+    Ok(ImportBatch { total, skipped })
 }
 
 /// Ensures a clip's thumbnail exists in the library thumbnail cache, returning its
@@ -1407,17 +1694,17 @@ fn resolve_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(PathBuf::from(root))
 }
 
-/// The persisted settings, or None before setup has run.
+/// The persisted settings, or None before the library is set up.
 fn resolve_settings(app: &tauri::AppHandle) -> Option<setup::SetupSettings> {
     let root = resolve_root(app).ok()?;
-    setup::read_settings(&root)
+    Some(setup::read_settings_or_default(&root))
 }
 
 /// Requires an active remote connection, returning `(root, base_path)`. Errors when
 /// no provider is configured — every remote-facing command gates on this.
 fn require_connection(app: &tauri::AppHandle) -> Result<(PathBuf, Option<String>), String> {
     let root = resolve_root(app)?;
-    let settings = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
+    let settings = setup::read_settings_or_default(&root);
     if settings.remote_provider.is_none() {
         return Err("No remote storage is connected.".to_string());
     }
@@ -1475,10 +1762,7 @@ fn current_status(app: &tauri::AppHandle) -> StorageStatus {
         (inner.state.clone(), inner.message.clone())
     };
     let pending_count = engine.queue.lock().unwrap().len() as u32;
-    let provider = resolve_root(app)
-        .ok()
-        .and_then(|r| setup::read_settings(&r))
-        .and_then(|s| s.remote_provider);
+    let provider = resolve_settings(app).and_then(|s| s.remote_provider);
     let synced_count = open_library(app)
         .ok()
         .and_then(|c| library::sync_state_list(&c).ok())
@@ -1625,9 +1909,7 @@ fn enqueue_sync_scan(app: &tauri::AppHandle) {
     let Ok(root) = resolve_root(app) else {
         return;
     };
-    let Some(settings) = setup::read_settings(&root) else {
-        return;
-    };
+    let settings = setup::read_settings_or_default(&root);
     if settings.remote_provider.is_none() {
         return;
     }
@@ -1760,7 +2042,7 @@ async fn sync_worker(app: &tauri::AppHandle) {
 /// (e.g. a full-size fallback) on success.
 async fn upload_one(app: &tauri::AppHandle, path: &Path) -> Result<Option<String>, String> {
     let root = resolve_root(app)?;
-    let settings = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
+    let settings = setup::read_settings_or_default(&root);
     let base = settings.remote_base_path.as_deref();
     let cfg = rclone_config_path(app)?;
     let clips_dir = root.join("Clips");
@@ -1944,17 +2226,17 @@ async fn finalize_connect(
 
     let identity = remote::identity(provider, identity_host, user, base);
     let root = resolve_root(app)?;
-    let mut settings =
-        setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
-    // A different remote than last time invalidates the whole upload ledger.
-    if settings.remote_identity.as_deref() != Some(identity.as_str()) {
-        let conn = open_library(app)?;
-        library::sync_state_clear(&conn)?;
-    }
-    settings.remote_provider = Some(provider.to_string());
-    settings.remote_base_path = base_path.clone();
-    settings.remote_identity = Some(identity);
-    setup::write_settings(&root, &settings)?;
+    setup::update_settings(&root, |settings| {
+        // A different remote than last time invalidates the whole upload ledger.
+        if settings.remote_identity.as_deref() != Some(identity.as_str()) {
+            let conn = open_library(app)?;
+            library::sync_state_clear(&conn)?;
+        }
+        settings.remote_provider = Some(provider.to_string());
+        settings.remote_base_path = base_path;
+        settings.remote_identity = Some(identity);
+        Ok(())
+    })?;
 
     set_status(app, "idle", None);
     enqueue_sync_scan(app);
@@ -2010,11 +2292,11 @@ async fn storage_disconnect(app: tauri::AppHandle) -> Result<(), String> {
     let cfg = rclone_config_path(&app)?;
     let _ = run_rclone(&app, remote::delete_remote_args(&cfg)).await; // best-effort
     let root = resolve_root(&app)?;
-    if let Some(mut settings) = setup::read_settings(&root) {
+    setup::update_settings(&root, |settings| {
         settings.remote_provider = None;
         settings.remote_base_path = None;
-        setup::write_settings(&root, &settings)?;
-    }
+        Ok(())
+    })?;
     {
         let engine = app.state::<SyncEngine>();
         engine.queue.lock().unwrap().clear();
@@ -2069,7 +2351,7 @@ async fn storage_import_clips(app: tauri::AppHandle, rel_names: Vec<String>) -> 
         let local_str = local.to_string_lossy().to_string();
         run_rclone(&app, remote::download_args(&cfg, &remote, &local_str)).await?;
 
-        if let Ok(Some(row)) = ingest_file_inner(&app, &local).await {
+        if let Ok(Some(row)) = ingest_file_inner(&app, &local, false).await {
             let _ = app.emit("clip-added", row);
             let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
             let mtime = file_mtime_unix(&local);
@@ -2118,13 +2400,23 @@ async fn storage_delete_remote(app: tauri::AppHandle, rel_name: String) -> Resul
 async fn storage_download_thumb(app: tauri::AppHandle, rel_name: String) -> Result<String, String> {
     let (root, base) = require_connection(&app)?;
     let cfg = rclone_config_path(&app)?;
-    let stem = thumb_stem(&rel_name);
+    let filename = format!("{}.jpg", thumb_stem(&rel_name));
+    if Path::new(&filename).file_name() != Some(std::ffi::OsStr::new(&filename))
+        || (cfg!(windows) && filename.contains(':'))
+    {
+        return Err("Invalid thumbnail filename.".to_string());
+    }
     let dir = root.join("Cache").join("remote-thumbs");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let local = dir.join(format!("{stem}.jpg"));
+    let local = dir.join(&filename);
     let local_str = local.to_string_lossy().to_string();
-    let remote = remote::remote_dir(base.as_deref(), &format!("Thumbnails/{stem}.jpg"));
+    let remote = remote::remote_dir(base.as_deref(), &format!("Thumbnails/{filename}"));
     run_rclone(&app, remote::download_args(&cfg, &remote, &local_str)).await?;
+    app.state::<Arc<MediaAccess>>().register_generated(
+        &local_str,
+        None,
+        GeneratedKind::Thumbnail,
+    )?;
     Ok(local_str)
 }
 
@@ -2149,7 +2441,7 @@ fn storage_synced_rel_names(app: tauri::AppHandle) -> Result<Vec<String>, String
 #[tauri::command]
 fn get_sync_settings(app: tauri::AppHandle) -> Result<SyncSettings, String> {
     let root = resolve_root(&app)?;
-    let s = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
+    let s = setup::read_settings_or_default(&root);
     Ok(SyncSettings {
         upload_size_percent: s.upload_size_percent,
         local_size_percent: s.local_size_percent,
@@ -2172,11 +2464,13 @@ fn set_sync_settings(
         }
     }
     let root = resolve_root(&app)?;
-    let mut s = setup::read_settings(&root).ok_or_else(|| "No settings found.".to_string())?;
-    s.upload_size_percent = upload_size_percent;
-    s.local_size_percent = local_size_percent;
-    s.tray_enabled = Some(tray_enabled);
-    setup::write_settings(&root, &s)
+    setup::update_settings(&root, |s| {
+        s.upload_size_percent = upload_size_percent;
+        s.local_size_percent = local_size_percent;
+        s.tray_enabled = Some(tray_enabled);
+        Ok(())
+    })?;
+    Ok(())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -2217,10 +2511,20 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let port = media_server::start();
-            app.manage(MediaPort(port));
+            let (endpoint, access) = media_server::start(app.path().app_config_dir()?);
+            app.manage(MediaEndpoint(endpoint));
+            app.manage(access);
+            app.manage(ImportPicks::default());
             app.manage(WatchStarted(AtomicBool::new(false)));
+            app.manage(watcher::LiveWatchers::default());
             app.manage(InFlight(Arc::new(Mutex::new(HashSet::new()))));
+            app.manage(TempArtifacts(Arc::new(Mutex::new(HashSet::new()))));
+            // Sweep leftovers from earlier runs off the UI thread. Close-to-tray
+            // means most sessions never reach a clean exit, so without this /tmp
+            // would keep a copy of every previewed clip's audio tracks forever.
+            std::thread::spawn(|| {
+                cache::sweep_temp_dir();
+            });
             app.manage(ExportJob::default());
             app.manage(RelocateJob::default());
             app.manage(BundleJob::default());
@@ -2289,7 +2593,8 @@ pub fn run() {
             export_compressed,
             export_sequence,
             cancel_export,
-            get_media_port,
+            get_media_endpoint,
+            pick_video_file,
             prepare_audio_tracks,
             audio_chunk,
             prepare_video_only,
@@ -2300,7 +2605,10 @@ pub fn run() {
             add_to_library,
             list_library,
             remove_from_library,
+            delete_clip_file,
             rescan_library,
+            pick_import_paths,
+            import_paths,
             set_clip_favorite,
             rename_library_clip,
             create_folder,
@@ -2312,6 +2620,9 @@ pub fn run() {
             list_unsorted_library,
             ensure_proxy,
             get_watched_folder,
+            list_watched_folders,
+            add_watched_folder,
+            remove_watched_folder,
             relocate_watched_folder,
             cancel_relocate,
             export_library,
@@ -2333,6 +2644,23 @@ pub fn run() {
             get_sync_settings,
             set_sync_settings
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|handle, event| {
+            // Clean quit: drop the preview-audio tracks this session extracted so
+            // /tmp doesn't keep them. Crash leftovers are swept on the next launch
+            // (cache.rs), and the sweep here also mops up chunk WAVs.
+            if let tauri::RunEvent::Exit = event {
+                handle.state::<watcher::LiveWatchers>().clear();
+                if let Some(artifacts) = handle.try_state::<TempArtifacts>() {
+                    let paths: Vec<PathBuf> = artifacts
+                        .0
+                        .lock()
+                        .map(|set| set.iter().cloned().collect())
+                        .unwrap_or_default();
+                    cache::remove_paths(&paths);
+                }
+                cache::sweep_temp_dir();
+            }
+        });
 }

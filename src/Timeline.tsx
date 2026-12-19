@@ -1,99 +1,162 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { formatTimecode } from "./timecode";
+import { timeAtClientX, timeForKey } from "./timelineGeometry";
+import { useVideoClock } from "./useVideoClock";
+
+/** What a timeline drag writes: the playhead, or one of the two trim points. */
+type DragTarget = "seek" | "in" | "out";
 
 interface Props {
   duration: number;
   videoRef: RefObject<HTMLVideoElement | null>;
   inPoint: number | null;
   outPoint: number | null;
+  /** Raw pointer position as a time; the caller clamps it against the other handle. */
+  onChangeIn: (time: number) => void;
+  onChangeOut: (time: number) => void;
   onSeek: (time: number) => void;
 }
 
-function fmt(secs: number) {
-  const m = Math.floor(secs / 60);
-  const s = Math.floor(secs % 60);
-  const d = Math.floor((secs % 1) * 10);
-  return `${m}:${s.toString().padStart(2, "0")}.${d}`;
-}
-
-export function Timeline({ duration, videoRef, inPoint, outPoint, onSeek }: Props) {
+/**
+ * The clip's timetable, sitting directly under the player: the bar itself is
+ * the scrub area for the playhead, and the two handles on it are the trim
+ * points. Dragging a handle moves the playhead to that exact time as you go, so
+ * the picture follows the cut in real time. There are no separate in/out
+ * buttons, and no second scrub bar anywhere else.
+ */
+export function Timeline({
+  duration,
+  videoRef,
+  inPoint,
+  outPoint,
+  onChangeIn,
+  onChangeOut,
+  onSeek,
+}: Props) {
   const barRef = useRef<HTMLDivElement>(null);
+  // Which gesture is in flight: scrubbing the playhead, or dragging a handle.
+  const dragRef = useRef<DragTarget | null>(null);
+  const currentTime = useVideoClock(videoRef);
 
-  // The playhead follows the video clock via rAF and stays local to this small
-  // component — the app must not re-render on every video timeupdate. Reading
-  // the ref each frame also survives the <video> element being swapped out for
-  // a proxy. Sub-frame changes bail out via functional setState.
-  const [currentTime, setCurrentTime] = useState(0);
-  useEffect(() => {
-    let raf = 0;
-    const start = () => {
-      raf = requestAnimationFrame(function tick() {
-        const t = videoRef.current?.currentTime ?? 0;
-        setCurrentTime(prev => (Math.abs(t - prev) < 0.03 ? prev : t));
-        raf = requestAnimationFrame(tick);
-      });
-    };
-    const stop = () => cancelAnimationFrame(raf);
-    // Hidden tabs/minimized windows don't need a live playhead; stopping the
-    // loop entirely (rather than relying on browser rAF throttling) avoids
-    // needless wake-ups while backgrounded.
-    const onVisibility = () => (document.hidden ? stop() : start());
-    document.addEventListener("visibilitychange", onVisibility);
-    if (!document.hidden) start();
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      stop();
-    };
-  }, [videoRef]);
+  const inSecs = inPoint ?? 0;
+  const outSecs = outPoint ?? duration;
+  const toPct = (t: number) => (duration > 0 ? (t / duration) * 100 : 0);
 
-  const seekAt = useCallback((clientX: number) => {
+  // Pointer x → time on the clip. Pointer capture keeps the events coming from
+  // the grabbed element even when the pointer runs off the bar mid-drag.
+  function timeAt(clientX: number): number {
     const bar = barRef.current;
-    if (!bar || duration <= 0) return;
-    const { left, width } = bar.getBoundingClientRect();
-    onSeek(Math.max(0, Math.min(1, (clientX - left) / width)) * duration);
-  }, [duration, onSeek]);
+    if (!bar) return 0;
+    return timeAtClientX(clientX, bar.getBoundingClientRect(), duration);
+  }
 
-  const toN = (t: number) => (duration > 0 ? (t / duration) * 100 : 0);
-  const pct = (t: number) => `${toN(t)}%`;
+  function emit(target: DragTarget, clientX: number) {
+    const t = timeAt(clientX);
+    if (target === "seek") onSeek(t);
+    else if (target === "in") onChangeIn(t);
+    else onChangeOut(t);
+  }
 
-  const inPct = inPoint !== null ? toN(inPoint) : null;
-  const outPct = outPoint !== null ? toN(outPoint) : null;
+  // One gesture for scrubbing and trimming alike: the grabbed target decides
+  // which point the drag writes, and the rest of the handling is identical.
+  function beginDrag(target: DragTarget, e: ReactPointerEvent<HTMLDivElement>) {
+    if (duration <= 0 || !e.isPrimary || e.button !== 0) return;
+    dragRef.current = target;
+    // Trimming shouldn't fight playback: park the video so the drag is a scrub.
+    if (target !== "seek") videoRef.current?.pause();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    emit(target, e.clientX);
+  }
+
+  function moveDrag(e: ReactPointerEvent<HTMLDivElement>) {
+    const target = dragRef.current;
+    if (target === null) return;
+    emit(target, e.clientX);
+  }
+
+  function endDrag(e: ReactPointerEvent<HTMLDivElement>) {
+    if (dragRef.current === null) return;
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  }
+
+  // Arrow keys nudge by a second (ten with Shift), Home/End jump to the ends.
+  // Returns null for keys the timeline doesn't own.
+  function keyStep(from: number, e: ReactKeyboardEvent<HTMLDivElement>): number | null {
+    const next = timeForKey(e.key, from, duration, e.shiftKey);
+    if (next !== null) e.preventDefault();
+    return next;
+  }
+
+  const handleProps = (which: "in" | "out", t: number) => ({
+    className: `tl-handle tl-${which}`,
+    style: { left: `${toPct(t)}%` },
+    role: "slider",
+    tabIndex: 0,
+    "aria-label": which === "in" ? "Trim start" : "Trim end",
+    "aria-keyshortcuts": which === "in" ? "I" : "O",
+    "aria-valuemin": which === "in" ? 0 : inSecs,
+    "aria-valuemax": which === "in" ? outSecs : duration,
+    "aria-valuenow": t,
+    "aria-valuetext": formatTimecode(t),
+    onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => beginDrag(which, e),
+    onPointerMove: moveDrag,
+    onPointerUp: endDrag,
+    onPointerCancel: endDrag,
+    onKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => {
+      const next = keyStep(t, e);
+      if (next === null) return;
+      if (which === "in") onChangeIn(next);
+      else onChangeOut(next);
+    },
+  });
 
   return (
-    <div
-      ref={barRef}
-      className="tl-bar"
-      onPointerDown={(e) => {
-        barRef.current?.setPointerCapture(e.pointerId);
-        seekAt(e.clientX);
-      }}
-      onPointerMove={(e) => {
-        if (e.buttons === 1) seekAt(e.clientX);
-      }}
-    >
+    <div ref={barRef} className="tl-bar">
       <div className="tl-track" />
+      <div
+        className="tl-scrub"
+        role="slider"
+        tabIndex={0}
+        aria-label="Playback position"
+        aria-valuemin={0}
+        aria-valuemax={duration}
+        aria-valuenow={Math.min(duration, currentTime)}
+        aria-valuetext={formatTimecode(currentTime)}
+        onPointerDown={e => beginDrag("seek", e)}
+        onPointerMove={moveDrag}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onKeyDown={e => {
+          const next = keyStep(currentTime, e);
+          if (next !== null) onSeek(next);
+        }}
+      />
 
-      {inPct !== null && outPct !== null && (
-        <div
-          className="tl-range"
-          style={{ left: `${inPct}%`, width: `${outPct - inPct}%` }}
-        />
-      )}
+      {/* How much of the clip has been played, then the kept in→out range. */}
+      <div className="tl-played" style={{ width: `${toPct(currentTime)}%` }} />
+      <div
+        className="tl-range"
+        style={{ left: `${toPct(inSecs)}%`, width: `${toPct(outSecs) - toPct(inSecs)}%` }}
+      />
 
-      {inPct !== null && (
-        <div className="tl-handle tl-in" style={{ left: `${inPct}%` }}>
-          <span>I</span>
-        </div>
-      )}
-      {outPct !== null && (
-        <div className="tl-handle tl-out" style={{ left: `${outPct}%` }}>
-          <span>O</span>
-        </div>
-      )}
+      <div {...handleProps("in", inSecs)}>
+        <div className="tl-handle-line" />
+        <span>I</span>
+      </div>
 
-      <div className="tl-cursor" style={{ left: pct(currentTime) }} />
+      <div {...handleProps("out", outSecs)}>
+        <div className="tl-handle-line" />
+        <span>O</span>
+      </div>
 
-      <span className="tl-time tl-time-left">{fmt(currentTime)}</span>
-      <span className="tl-time tl-time-right">{fmt(duration)}</span>
+      <div className="tl-cursor" style={{ left: `${toPct(currentTime)}%` }} />
+      <div className="tl-thumb" style={{ left: `${toPct(currentTime)}%` }} />
+
+      <span className="tl-time tl-time-left">{formatTimecode(inSecs)}</span>
+      <span className="tl-time tl-time-right">{formatTimecode(outSecs)}</span>
     </div>
   );
 }

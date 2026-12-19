@@ -1,5 +1,7 @@
+import { useDialogFocus } from "./useDialogFocus";
 import { useEffect, useRef, useState } from "react";
 import {
+  mediaUrl,
   storageScanDiff,
   storageImportClips,
   storageDeleteRemote,
@@ -9,10 +11,6 @@ import {
   type SyncDiffResult,
 } from "./api";
 import { formatSize, formatDate, displayNameFor } from "./syncDiff";
-
-function mediaUrl(mediaPort: number | null, path: string): string | undefined {
-  return mediaPort ? `http://127.0.0.1:${mediaPort}/file?path=${encodeURIComponent(path)}` : undefined;
-}
 
 // `localOnly` rel-names are `/`-separated paths relative to the watched Clips/
 // folder (same shape as `remoteOnly[].path`) — never an absolute path, so they
@@ -43,11 +41,11 @@ type LoadState =
 function DiffThumb({
   rel,
   localPath,
-  mediaPort,
+  mediaEndpoint,
 }: {
   rel: string | null; // set => lazily fetch this remote thumb when visible
   localPath: string | null; // pre-known local thumbnail, if any
-  mediaPort: number | null;
+  mediaEndpoint: string | null;
 }) {
   const [resolved, setResolved] = useState<string | null>(localPath);
   const [failed, setFailed] = useState(false);
@@ -79,7 +77,7 @@ function DiffThumb({
     };
   }, [rel, resolved, failed]);
 
-  const url = resolved ? mediaUrl(mediaPort, resolved) : undefined;
+  const url = resolved ? mediaUrl(mediaEndpoint, resolved) : undefined;
   if (url) {
     return <img className="diff-thumb" src={url} alt="" loading="lazy" />;
   }
@@ -99,13 +97,14 @@ export function SyncDiffModal({
   onClose,
   onImported,
   library,
-  mediaPort,
+  mediaEndpoint,
 }: {
   onClose: () => void;
   onImported: () => void;
   library: ClipRow[];
-  mediaPort: number | null;
+  mediaEndpoint: string | null;
 }) {
+  const dialogRef = useDialogFocus();
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [selectedRemote, setSelectedRemote] = useState<Set<string>>(new Set());
   const [selectedLocal, setSelectedLocal] = useState<Set<string>>(new Set());
@@ -254,7 +253,15 @@ export function SyncDiffModal({
 
   return (
     <div className="modal-backdrop" onClick={handleBackdropClick}>
-      <div className="modal-card modal-card-wide" onClick={e => e.stopPropagation()}>
+      <div
+        ref={dialogRef}
+        className="modal-card modal-card-wide"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Sync diff"
+        onKeyDown={e => { if (e.key === "Escape") handleBackdropClick(); }}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="modal-header">
           <span className="modal-title">Sync diff</span>
           <button
@@ -289,7 +296,7 @@ export function SyncDiffModal({
             <>
               <DiffSection title="On server, not on this PC">
                 {state.diff.remoteOnly.length === 0 ? (
-                  <p className="diff-empty">Nothing — the server matches this PC.</p>
+                  <p className="diff-empty">Nothing: the server matches this PC.</p>
                 ) : (
                   <ul className="diff-list">
                     {state.diff.remoteOnly.map(f => (
@@ -299,7 +306,7 @@ export function SyncDiffModal({
                           checked={selectedRemote.has(f.path)}
                           onChange={() => toggleRemote(f.path)}
                         />
-                        <DiffThumb rel={f.path} localPath={null} mediaPort={mediaPort} />
+                        <DiffThumb rel={f.path} localPath={null} mediaEndpoint={mediaEndpoint} />
                         <div className="diff-row-text">
                           <span className="diff-row-name" title={f.path}>
                             {displayNameFor(f.path, null)}
@@ -323,7 +330,7 @@ export function SyncDiffModal({
 
               <DiffSection title="On this PC, not on server">
                 {state.diff.localOnly.length === 0 ? (
-                  <p className="diff-empty">Nothing — this PC matches the server.</p>
+                  <p className="diff-empty">Nothing: this PC matches the server.</p>
                 ) : (
                   <ul className="diff-list">
                     {state.diff.localOnly.map(rel => {
@@ -335,13 +342,13 @@ export function SyncDiffModal({
                             checked={selectedLocal.has(rel)}
                             onChange={() => toggleLocal(rel)}
                           />
-                          <DiffThumb rel={null} localPath={row?.thumbnailPath ?? null} mediaPort={mediaPort} />
+                          <DiffThumb rel={null} localPath={row?.thumbnailPath ?? null} mediaEndpoint={mediaEndpoint} />
                           <div className="diff-row-text">
                             <span className="diff-row-name" title={rel}>
                               {row?.displayName ?? displayNameFor(rel, null)}
                             </span>
                             <span className="diff-row-meta">
-                              {row ? formatDate(row.addedAt) : "—"}
+                              {row ? formatDate(row.addedAt) : "n/a"}
                             </span>
                           </div>
                         </li>

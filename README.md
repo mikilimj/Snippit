@@ -31,16 +31,22 @@ nothing to install separately.
 
 ## Features
 
-- **Trim with instant preview** — set in/out points from the current playhead
-  (`I` / `O` keys) on a custom scrub timeline, with a fast lossless (`-c copy`)
-  export path whenever no re-encoding is needed.
+- **Trim with instant preview** — pick a clip in the grid and it opens in a
+  floating player: the timetable under the picture both scrubs the playhead and
+  holds the in/out handles, so dragging a cut point moves the video with it
+  (`I` / `O` keys still mark the playhead). Click the picture to play/pause, and
+  the transport has fullscreen, mute and master volume. Exports use a fast
+  lossless (`-c copy`) path whenever no re-encoding is needed.
 - **Live multi-track audio mixing** — mute or adjust the volume (0–200%) of each
   audio track independently while previewing, all routed through a single shared
   `AudioContext` so the OS only ever sees one audio stream. Export mixes exactly
   what you heard in preview.
 - **Clip library** — a persistent, searchable library with favorites and folders,
   backed by SQLite, plus watch-mode folders that auto-index new recordings as they
-  land on disk.
+  land on disk. Click a clip's name to rename it, right-click a card to file it
+  into a folder, favourite it, or delete it — with a confirmation that offers
+  "remove from Snippit only" (for files kept outside the app's `Clips/` folder)
+  or erasing the file itself.
 - **Sequence export & compression** — stitch multiple trimmed clips into one
   export, or re-encode down to a target file size.
 - **Remote storage sync** — mirror your `Clips/` folder to SFTP, Dropbox, or
