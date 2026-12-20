@@ -228,13 +228,13 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: 16px;
   z-index: 40;
 }
 
 .clip-modal {
-  width: min(1100px, 92vw);
-  max-height: 90vh;
+  width: min(1100px, 100%);
+  max-height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -281,6 +281,32 @@ video {
   flex-direction: column;
   gap: 10px;
   padding: 14px;
+}
+
+.clip-preview-pane,
+.clip-edit-pane {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
+  gap: 10px;
+}
+
+@media (min-width: 760px) {
+  .clip-modal-body {
+    flex-direction: row;
+    gap: 16px;
+    overflow: hidden;
+  }
+
+  .clip-preview-pane,
+  .clip-edit-pane {
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .clip-preview-pane { flex: 1.15; }
+  .clip-edit-pane { flex: 1; }
 }
 
 /* ─── Clip info bar ─────────────────────────────────────────────────────────── */
@@ -333,7 +359,7 @@ video {
 /* ─── Video player ──────────────────────────────────────────────────────────── */
 .video-player {
   width: 100%;
-  max-height: var(--video-max-height, 50vh);
+  max-height: var(--video-max-height, 30vh);
   background: var(--stage);
   /* Contain, not cover: if the reserved ratio is ever clamped by max-height the
      picture letterboxes instead of stretching. */
@@ -356,6 +382,7 @@ video {
 }
 
 .player-shell .resize-handle-y { margin: -4px 0; }
+.player-shell .tl-bar { margin-inline: 12px; }
 
 .player-shell:fullscreen,
 .player-shell.player-shell-expanded {
@@ -388,7 +415,10 @@ video {
 }
 
 .resize-handle-y {
-  height: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 12px;
   flex-shrink: 0;
   border-radius: var(--radius-sm);
   cursor: row-resize;
@@ -397,8 +427,17 @@ video {
   touch-action: none;
 }
 
-.resize-handle-y:hover {
+.resize-handle-y::before {
+  content: "";
+  width: 32px;
+  height: 3px;
+  border-radius: var(--radius-sm);
   background: var(--border-control);
+}
+
+.resize-handle-y:hover::before,
+.resize-handle-y:focus-visible::before {
+  background: var(--text-secondary);
 }
 
 /* ─── Transport bar (the app's only playback controller) ─────────────────────── */
@@ -1481,10 +1520,12 @@ button:disabled { opacity: 0.45; }
   align-items: center;
   gap: 6px;
   flex: 1;
+  min-width: 0;
 }
 
 .audio-volume-slider {
   flex: 1;
+  min-width: 0;
   height: 3px;
   cursor: pointer;
   accent-color: var(--accent);

@@ -31,6 +31,9 @@ function basename(p: string) {
   return p.split(/[\\/]/).pop() ?? p;
 }
 
+const MIN_PREVIEW_HEIGHT = 16;
+const MAX_PREVIEW_HEIGHT = 42;
+
 function App() {
   const [path, setPath] = useState<string | null>(null);
   const editorRef = useDialogFocus(path !== null);
@@ -93,9 +96,9 @@ function App() {
   const [playerExpanded, setPlayerExpanded] = useState(false);
   const videoHeight = useResizable({
     axis: "y",
-    defaultSize: 50,
-    min: 25,
-    max: 85,
+    defaultSize: 30,
+    min: MIN_PREVIEW_HEIGHT,
+    max: MAX_PREVIEW_HEIGHT,
     storageKey: "snippit:videoMaxHeightVh",
   });
   // `undefined` = still checking, `null` = needs first-run setup, string = configured root
@@ -1189,195 +1192,209 @@ function App() {
             </div>
 
             <div className="clip-modal-body">
-              {error && <div className="msg-error">{error}</div>}
-
-              {/* The player block: picture, then the timetable (scrub + trim
-                  handles) directly under it, then the transport buttons. This
-                  whole block is what the fullscreen button expands. */}
-              <div
-                ref={playerShellRef}
-                className={`player-shell${playerExpanded ? " player-shell-expanded" : ""}`}
-              >
-                {/* Video: original first, proxy fallback (§4.4), then the video-only
-                    remux once the audio engine has taken over; muted in the interim.
-                    `preload="metadata"` keeps a parked clip from buffering (and
-                    decoding) ahead of the playhead. */}
-                <video
-                  ref={videoRef}
-                  key={`${previewGeneration.current}:${previewPath(path, proxyPath, videoOnlyPath)}`}
-                  src={fileEdit ? undefined : mediaUrl(mediaEndpoint, previewPath(path, proxyPath, videoOnlyPath))}
-                  muted={audioReady || masterMuted || masterVolume === 0}
-                  preload="metadata"
-                  className="video-player"
-                  draggable={false}
-                  style={
-                    {
-                      "--video-max-height": `${videoHeight.size}vh`,
-                      /* Reserve the clip's real shape from the probe, so opening
-                         the popup does not reflow the stage or the panels below it. */
-                      ...(meta ? { aspectRatio: `${meta.width} / ${meta.height}` } : {}),
-                    } as React.CSSProperties
-                  }
-                  onClick={togglePlay}
-                  onLoadedMetadata={onVideoLoadedMetadata}
-                  onTimeUpdate={onVideoTimeUpdate}
-                  onPlay={onVideoPlay}
-                  onPlaying={onVideoPlay}
-                  onWaiting={onVideoWaiting}
-                  onPause={onVideoPause}
-                  onEnded={onVideoPause}
-                  onSeeked={onVideoSeeked}
-                  onVolumeChange={onVideoVolumeChange}
-                  onError={fileEdit ? undefined : handleVideoError}
-                />
-
+              <div className="clip-preview-pane">
+                {/* The player block: picture, then the timetable (scrub + trim
+                    handles) directly under it, then the transport buttons. This
+                    whole block is what the fullscreen button expands. */}
                 <div
-                  className="resize-handle-y"
-                  onPointerDown={videoHeight.onPointerDown}
-                  onPointerMove={videoHeight.onPointerMove}
-                  onPointerUp={videoHeight.onPointerUp}
-                  onPointerCancel={videoHeight.onPointerUp}
+                  ref={playerShellRef}
+                  className={`player-shell${playerExpanded ? " player-shell-expanded" : ""}`}
+                >
+                  {/* Video: original first, proxy fallback (§4.4), then the video-only
+                      remux once the audio engine has taken over; muted in the interim.
+                      `preload="metadata"` keeps a parked clip from buffering (and
+                      decoding) ahead of the playhead. */}
+                  <video
+                    ref={videoRef}
+                    key={`${previewGeneration.current}:${previewPath(path, proxyPath, videoOnlyPath)}`}
+                    src={fileEdit ? undefined : mediaUrl(mediaEndpoint, previewPath(path, proxyPath, videoOnlyPath))}
+                    muted={audioReady || masterMuted || masterVolume === 0}
+                    preload="metadata"
+                    className="video-player"
+                    draggable={false}
+                    style={
+                      {
+                        "--video-max-height": `${videoHeight.size}vh`,
+                        /* Reserve the clip's real shape from the probe, so opening
+                           the popup does not reflow the stage or the panels below it. */
+                        ...(meta ? { aspectRatio: `${meta.width} / ${meta.height}` } : {}),
+                      } as React.CSSProperties
+                    }
+                    onClick={togglePlay}
+                    onLoadedMetadata={onVideoLoadedMetadata}
+                    onTimeUpdate={onVideoTimeUpdate}
+                    onPlay={onVideoPlay}
+                    onPlaying={onVideoPlay}
+                    onWaiting={onVideoWaiting}
+                    onPause={onVideoPause}
+                    onEnded={onVideoPause}
+                    onSeeked={onVideoSeeked}
+                    onVolumeChange={onVideoVolumeChange}
+                    onError={fileEdit ? undefined : handleVideoError}
+                  />
+
+                  <div
+                    className="resize-handle-y"
+                    role="slider"
+                    tabIndex={0}
+                    aria-label="Preview height"
+                    aria-orientation="vertical"
+                    aria-valuemin={MIN_PREVIEW_HEIGHT}
+                    aria-valuemax={MAX_PREVIEW_HEIGHT}
+                    aria-valuenow={videoHeight.size}
+                    aria-valuetext={`${Math.round(videoHeight.size)}% of window height`}
+                    title="Drag to resize the preview"
+                    onKeyDown={videoHeight.onKeyDown}
+                    onPointerDown={videoHeight.onPointerDown}
+                    onPointerMove={videoHeight.onPointerMove}
+                    onPointerUp={videoHeight.onPointerUp}
+                    onPointerCancel={videoHeight.onPointerUp}
+                  />
+
+                  {meta && (
+                    <Timeline
+                      duration={meta.durationSecs}
+                      videoRef={videoRef}
+                      inPoint={inPoint}
+                      outPoint={outPoint}
+                      onChangeIn={changeIn}
+                      onChangeOut={changeOut}
+                      onSeek={seekTo}
+                    />
+                  )}
+
+                  {/* No native controls on the <video>: this bar is the only
+                      transport, so nothing overlays the picture on hover. */}
+                  <PlayerControls
+                    videoRef={videoRef}
+                    duration={meta?.durationSecs ?? 0}
+                    playing={playing}
+                    onTogglePlay={togglePlay}
+                    volume={masterVolume}
+                    muted={masterMuted}
+                    onVolume={setPreviewVolume}
+                    onToggleMute={() => setMasterMuted(m => !m)}
+                    fullscreen={isFullscreen || playerExpanded}
+                    onToggleFullscreen={toggleFullscreen}
+                  />
+                </div>
+
+                {proxyStatus && (
+                  <div className="msg-warn" data-testid="proxy-status">
+                    {proxyStatus}
+                  </div>
+                )}
+
+                {proxyPath && !proxyStatus && (
+                  <div className="msg-ok">
+                    Playing a 720p preview proxy. Export still uses the full-quality original.
+                  </div>
+                )}
+
+                {videoError && (
+                  <div className="msg-warn">
+                    <strong>Video won't play:</strong> {videoError}
+                  </div>
+                )}
+              </div>
+
+              <div className="clip-edit-pane">
+                {error && <div className="msg-error">{error}</div>}
+
+                {indexedPath && meta && (
+                  <div className="trim-controls">
+                    <button
+                      className="btn-cancel"
+                      disabled={exporting || fileEdit !== null || inPoint === null || outPoint === null
+                        || (inPoint === 0 && outPoint === meta.durationSecs)}
+                      onClick={() => {
+                        if (inPoint !== null && outPoint !== null) void changeClipFile([inPoint, outPoint]);
+                      }}
+                    >
+                      Save trim to file
+                    </button>
+                    {originalAvailable && (
+                      <button className="btn-cancel" disabled={exporting || fileEdit !== null}
+                        onClick={() => void changeClipFile(null)}>
+                        Restore original
+                      </button>
+                    )}
+                    {fileEdit && <span role="status">{fileEdit === "trim" ? "Saving trim…" : "Restoring original…"}</span>}
+                  </div>
+                )}
+
+                <ExportControls
+                  tracks={trackConfigs}
+                  inPoint={inPoint}
+                  outPoint={outPoint}
+                  size={sizeSelection}
+                  onSizeChange={setSizeSelection}
+                  customMb={customMb}
+                  onCustomMbChange={setCustomMb}
+                  mode={exportMode}
+                  onModeChange={setExportMode}
+                  exporting={exporting}
+                  editingFile={fileEdit !== null}
+                  onExport={doExport}
+                  onCancel={cancelExportClick}
                 />
+
+                {exporting && progress && (
+                  <div className="export-progress" data-testid="export-progress">
+                    <div className="export-progress-track">
+                      <div
+                        className="export-progress-fill"
+                        style={{ transform: `scaleX(${Math.max(0, Math.min(1, progress.fraction))})` }}
+                      />
+                    </div>
+                    <span className="export-progress-label">
+                      {progress.phase} · {Math.round(progress.fraction * 100)}%
+                    </span>
+                  </div>
+                )}
+
+                {status && (
+                  <div
+                    className={
+                      status.startsWith("Export failed")
+                        ? "msg-error"
+                        : /cancel/i.test(status)
+                          ? "msg-warn"
+                          : "msg-ok"
+                    }
+                    data-testid="export-status"
+                  >
+                    {status}
+                  </div>
+                )}
 
                 {meta && (
-                  <Timeline
-                    duration={meta.durationSecs}
-                    videoRef={videoRef}
-                    inPoint={inPoint}
-                    outPoint={outPoint}
-                    onChangeIn={changeIn}
-                    onChangeOut={changeOut}
-                    onSeek={seekTo}
+                  <AudioPanel
+                    meta={meta}
+                    configs={trackConfigs}
+                    preparingMsg={audioPreparingMsg}
+                    onChange={updateTrackConfig}
                   />
                 )}
 
-                {/* No native controls on the <video>: this bar is the only
-                    transport, so nothing overlays the picture on hover. */}
-                <PlayerControls
-                  videoRef={videoRef}
-                  duration={meta?.durationSecs ?? 0}
-                  playing={playing}
-                  onTogglePlay={togglePlay}
-                  volume={masterVolume}
-                  muted={masterMuted}
-                  onVolume={setPreviewVolume}
-                  onToggleMute={() => setMasterMuted(m => !m)}
-                  fullscreen={isFullscreen || playerExpanded}
-                  onToggleFullscreen={toggleFullscreen}
+                <SequencePanel
+                  segments={segments}
+                  music={music}
+                  musicName={music ? basename(music.path) : ""}
+                  exporting={exporting}
+                  editingFile={fileEdit !== null}
+                  canAddClip={!fileEdit && inPoint !== null && outPoint !== null}
+                  onAddClip={addToSequence}
+                  onPickMusic={pickMusic}
+                  onMoveSegment={(index, direction) =>
+                    setSegments(prev => moveSegment(prev, index, direction))}
+                  onRemoveSegment={id => setSegments(prev => removeSegment(prev, id))}
+                  onMusicVolume={volume => updateMusic({ volume })}
+                  onMusicLoop={loopToLength => updateMusic({ loopToLength })}
+                  onRemoveMusic={() => setMusic(null)}
+                  onExportSequence={exportSequenceClick}
                 />
               </div>
-
-              {proxyStatus && (
-                <div className="msg-warn" data-testid="proxy-status">
-                  {proxyStatus}
-                </div>
-              )}
-
-              {proxyPath && !proxyStatus && (
-                <div className="msg-ok">
-                  Playing a 720p preview proxy. Export still uses the full-quality original.
-                </div>
-              )}
-
-              {videoError && (
-                <div className="msg-warn">
-                  <strong>Video won't play:</strong> {videoError}
-                </div>
-              )}
-
-              {meta && (
-                <AudioPanel
-                  meta={meta}
-                  configs={trackConfigs}
-                  preparingMsg={audioPreparingMsg}
-                  onChange={updateTrackConfig}
-                />
-              )}
-
-              <ExportControls
-                tracks={trackConfigs}
-                inPoint={inPoint}
-                outPoint={outPoint}
-                size={sizeSelection}
-                onSizeChange={setSizeSelection}
-                customMb={customMb}
-                onCustomMbChange={setCustomMb}
-                mode={exportMode}
-                onModeChange={setExportMode}
-                exporting={exporting}
-                editingFile={fileEdit !== null}
-                onExport={doExport}
-                onCancel={cancelExportClick}
-              />
-
-              {indexedPath && meta && (
-                <div className="trim-controls">
-                  <button
-                    className="btn-cancel"
-                    disabled={exporting || fileEdit !== null || inPoint === null || outPoint === null
-                      || (inPoint === 0 && outPoint === meta.durationSecs)}
-                    onClick={() => {
-                      if (inPoint !== null && outPoint !== null) void changeClipFile([inPoint, outPoint]);
-                    }}
-                  >
-                    Save trim to file
-                  </button>
-                  {originalAvailable && (
-                    <button className="btn-cancel" disabled={exporting || fileEdit !== null}
-                      onClick={() => void changeClipFile(null)}>
-                      Restore original
-                    </button>
-                  )}
-                  {fileEdit && <span role="status">{fileEdit === "trim" ? "Saving trim…" : "Restoring original…"}</span>}
-                </div>
-              )}
-
-              <SequencePanel
-                segments={segments}
-                music={music}
-                musicName={music ? basename(music.path) : ""}
-                exporting={exporting}
-                editingFile={fileEdit !== null}
-                canAddClip={!fileEdit && inPoint !== null && outPoint !== null}
-                onAddClip={addToSequence}
-                onPickMusic={pickMusic}
-                onMoveSegment={(index, direction) =>
-                  setSegments(prev => moveSegment(prev, index, direction))}
-                onRemoveSegment={id => setSegments(prev => removeSegment(prev, id))}
-                onMusicVolume={volume => updateMusic({ volume })}
-                onMusicLoop={loopToLength => updateMusic({ loopToLength })}
-                onRemoveMusic={() => setMusic(null)}
-                onExportSequence={exportSequenceClick}
-              />
-
-              {exporting && progress && (
-                <div className="export-progress" data-testid="export-progress">
-                  <div className="export-progress-track">
-                    <div
-                      className="export-progress-fill"
-                      style={{ transform: `scaleX(${Math.max(0, Math.min(1, progress.fraction))})` }}
-                    />
-                  </div>
-                  <span className="export-progress-label">
-                    {progress.phase} · {Math.round(progress.fraction * 100)}%
-                  </span>
-                </div>
-              )}
-
-              {status && (
-                <div
-                  className={
-                    status.startsWith("Export failed")
-                      ? "msg-error"
-                      : /cancel/i.test(status)
-                        ? "msg-warn"
-                        : "msg-ok"
-                  }
-                  data-testid="export-status"
-                >
-                  {status}
-                </div>
-              )}
             </div>
           </div>
         </div>
