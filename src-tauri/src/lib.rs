@@ -7,6 +7,7 @@ mod media_server;
 pub mod probe;
 pub mod relocate;
 pub mod remote;
+mod reversible_trim;
 pub mod setup;
 pub mod sync;
 pub mod watcher;
@@ -233,7 +234,7 @@ async fn prepare_audio_tracks(
     path.hash(&mut hasher);
     // The mtime belongs in the key: a file re-encoded in place at the same path
     // must not reuse the previous extraction, or preview audio goes stale.
-    file_mtime_unix(Path::new(&path)).hash(&mut hasher);
+    preview_file_version(&target).hash(&mut hasher);
     let path_hash = hasher.finish();
 
     let mut results = Vec::new();
@@ -357,7 +358,7 @@ async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<Strin
         None => std::env::temp_dir(),
     };
     let _ = std::fs::create_dir_all(&cache);
-    let mtime = file_mtime_unix(&input);
+    let mtime = preview_file_version(&input);
     let out = media::video_only_path(&cache, &path, mtime);
     let out_str = out.to_string_lossy().to_string();
     if out.exists() {
@@ -1023,6 +1024,9 @@ fn list_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>, String> 
 
 #[tauri::command]
 fn remove_from_library(app: tauri::AppHandle, id: i64) -> Result<(), String> {
+    let _edit = reversible_trim::FILE_EDIT
+        .try_lock()
+        .map_err(|_| "A clip file is being updated.")?;
     let conn = open_library(&app)?;
     library::remove_clip(&conn, id)?;
     emit_status(&app);
@@ -1031,10 +1035,106 @@ fn remove_from_library(app: tauri::AppHandle, id: i64) -> Result<(), String> {
 
 #[tauri::command]
 fn delete_clip_file(app: tauri::AppHandle, id: i64, path: String) -> Result<(), String> {
+    let _edit = reversible_trim::FILE_EDIT
+        .try_lock()
+        .map_err(|_| "A clip file is being updated.")?;
     let conn = open_library(&app)?;
     library::delete_clip_file(&conn, id, &path)?;
     emit_status(&app);
     Ok(())
+}
+
+fn editable_clip_path(app: &tauri::AppHandle, path: &str) -> Result<PathBuf, String> {
+    if library::clip_id_by_path(&open_library(app)?, path)?.is_none()
+        || !setup::is_video_extension(Path::new(path))
+        || !Path::new(path)
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file())
+    {
+        return Err("Only regular video files in the library can be edited.".into());
+    }
+    app.state::<Arc<MediaAccess>>().source(path)
+}
+
+#[tauri::command]
+fn has_original_clip(app: tauri::AppHandle, path: String) -> Result<bool, String> {
+    reversible_trim::original_exists(&editable_clip_path(&app, &path)?).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn edit_clip_file(
+    app: tauri::AppHandle,
+    path: String,
+    range: Option<[f64; 2]>,
+) -> Result<Option<String>, String> {
+    let _edit = reversible_trim::FILE_EDIT.lock().await;
+    let source = editable_clip_path(&app, &path)?;
+    let before = source.symlink_metadata().map_err(|e| e.to_string())?;
+    let input = source.to_string_lossy();
+    let mut meta = if let Some([start, end]) = range {
+        let current = probe_path(&app, &input).await?;
+        if !start.is_finite()
+            || !end.is_finite()
+            || start < 0.0
+            || end <= start
+            || end > current.duration_secs
+        {
+            return Err("Select a valid trim range.".into());
+        }
+        let stage = reversible_trim::StagingDir::new(&source).map_err(|e| e.to_string())?;
+        let output = stage.output(&source);
+        let output_str = output.to_string_lossy();
+        run_ffmpeg_plain(
+            &app,
+            export::build_in_place_trim_args(&input, start, end, &output_str),
+        )
+        .await?;
+        let trimmed = probe_path(&app, &output_str).await?;
+        if !trimmed.duration_secs.is_finite()
+            || trimmed.duration_secs <= 0.0
+            || trimmed.duration_secs >= current.duration_secs
+            || trimmed.audio_tracks != current.audio_tracks
+            || trimmed.video_codec != current.video_codec
+            || (trimmed.width, trimmed.height) != (current.width, current.height)
+        {
+            return Err("This range could not produce a shorter clip with the same tracks. Try a wider trim.".into());
+        }
+        std::fs::set_permissions(&output, before.permissions()).map_err(|e| e.to_string())?;
+        editable_clip_path(&app, &path)?;
+        library::preserve_local_clip(&open_library(&app)?, &path)?;
+        let target = source.clone();
+        tauri::async_runtime::spawn_blocking(move || stage.replace(&target, &before))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        trimmed
+    } else {
+        if !reversible_trim::original_exists(&source).map_err(|e| e.to_string())? {
+            return Err("The original backup is missing.".into());
+        }
+        let original = reversible_trim::original_path(&source);
+        let restored = probe_path(&app, &original.to_string_lossy()).await?;
+        editable_clip_path(&app, &path)?;
+        library::preserve_local_clip(&open_library(&app)?, &path)?;
+        reversible_trim::restore(&source, &before).map_err(|e| e.to_string())?;
+        restored
+    };
+
+    meta.file_mtime = Some(file_mtime_unix(&source));
+    let updated = async {
+        let root = resolve_root(&app)?;
+        let thumb = ensure_thumbnail(&app, &root, &path, meta.duration_secs).await;
+        let conn = open_library(&app)?;
+        library::upsert_clip(&conn, &path, &meta, thumb.as_deref())?;
+        library::sync_state_remove(&conn, &path)?;
+        let _ = app.emit("library-changed", ());
+        Ok::<(), String>(())
+    }
+    .await;
+    enqueue_sync_scan(&app);
+    Ok(updated
+        .err()
+        .map(|e| format!("The file changed on disk, but the library could not refresh. {e}")))
 }
 
 #[tauri::command]
@@ -1110,7 +1210,7 @@ async fn ensure_proxy(app: tauri::AppHandle, path: String) -> Result<String, Str
         .ok_or_else(|| "Library is not set up yet".to_string())?;
     let cache = std::path::Path::new(&root).join("Cache").join("proxies");
     let _ = std::fs::create_dir_all(&cache);
-    let mtime = file_mtime_unix(&input);
+    let mtime = preview_file_version(&input);
     let proxy = media::proxy_path(&cache, &path, mtime);
     let proxy_str = proxy.to_string_lossy().to_string();
     if !proxy.exists() {
@@ -1231,6 +1331,16 @@ fn file_mtime_unix(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+fn preview_file_version(path: &Path) -> i64 {
+    let mut hasher = DefaultHasher::new();
+    std::fs::metadata(path)
+        .ok()
+        .as_ref()
+        .map(reversible_trim::file_version)
+        .hash(&mut hasher);
+    hasher.finish() as i64
+}
+
 /// Probes, thumbnails, and indexes one file. Returns the row, or None if the file
 /// never stabilized or isn't probeable.
 async fn ingest_file_inner(
@@ -1248,6 +1358,7 @@ async fn ingest_file_inner(
         return Ok(None);
     }
     let path_str = path.to_string_lossy().to_string();
+    let version = preview_file_version(path);
     let meta = match probe_path(app, &path_str).await {
         Ok(m) => m,
         Err(_) => return Ok(None),
@@ -1267,7 +1378,10 @@ async fn ingest_file_inner(
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if !path.is_file() || (automatic && library::was_removed(&tx, &path_str)?) {
+    if !path.is_file()
+        || preview_file_version(path) != version
+        || (automatic && library::was_removed(&tx, &path_str)?)
+    {
         return Ok(None);
     }
     let row = library::upsert_clip(&tx, &path_str, &meta, thumb_opt.as_deref())?;
@@ -1556,7 +1670,7 @@ async fn ensure_thumbnail(
 ) -> Option<String> {
     let cache = root.join("Cache").join("thumbnails");
     let _ = std::fs::create_dir_all(&cache);
-    let thumb = media::thumbnail_path(&cache, path_str, file_mtime_unix(Path::new(path_str)));
+    let thumb = media::thumbnail_path(&cache, path_str, preview_file_version(Path::new(path_str)));
     let thumb_str = thumb.to_string_lossy().to_string();
     if thumb.exists() {
         return Some(thumb_str);
@@ -2059,6 +2173,7 @@ async fn upload_one(app: &tauri::AppHandle, path: &Path) -> Result<Option<String
     // Original identity, captured before any local shrink, for sync_state.
     let orig_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let orig_mtime = file_mtime_unix(path);
+    let uploaded_version = preview_file_version(path);
 
     // 3. Thumbnail.
     let thumb_path = ensure_thumbnail(app, &root, &path_str, meta.duration_secs).await;
@@ -2121,6 +2236,13 @@ async fn upload_one(app: &tauri::AppHandle, path: &Path) -> Result<Option<String
 
     // 9. Optional local shrink (keeps the original untouched on any failure).
     if let Some(percent) = settings.local_size_percent {
+        let _edit = reversible_trim::FILE_EDIT.lock().await;
+        if reversible_trim::original_exists(path).unwrap_or(true)
+            || preview_file_version(path) != uploaded_version
+            || library::should_preserve_local(&open_library(app)?, &path_str)?
+        {
+            return Ok(note);
+        }
         if let Err(e) =
             shrink_local(app, &root, path, &path_str, &rel, orig_size, meta.duration_secs, percent, &device)
                 .await
@@ -2590,6 +2712,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             probe_clip,
             export_trim,
+            has_original_clip,
+            edit_clip_file,
             export_compressed,
             export_sequence,
             cancel_export,

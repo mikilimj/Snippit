@@ -82,6 +82,14 @@ export function listLibrary(): Promise<ClipRow[]> {
   return invoke<ClipRow[]>("list_library");
 }
 
+export function hasOriginalClip(path: string): Promise<boolean> {
+  return invoke<boolean>("has_original_clip", { path });
+}
+
+export function editClipFile(path: string, range: [number, number] | null): Promise<string | null> {
+  return invoke<string | null>("edit_clip_file", { path, range });
+}
+
 /** Remove a clip from the library index only (never deletes the source file). */
 export function removeFromLibrary(id: number): Promise<void> {
   return invoke<void>("remove_from_library", { id });

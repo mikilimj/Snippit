@@ -93,7 +93,8 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             missing           INTEGER NOT NULL DEFAULT 0,
             added_at          INTEGER NOT NULL,
             captured_at       INTEGER,
-            file_mtime        INTEGER
+            file_mtime        INTEGER,
+            preserve_local    INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS clips_thumbnail_path ON clips(thumbnail_path);
         CREATE TABLE IF NOT EXISTS removed_clips (path TEXT PRIMARY KEY);
@@ -148,7 +149,8 @@ fn migrate_clip_columns(conn: &Connection) -> Result<(), String> {
 
     let add_captured_at = !existing("captured_at")?;
     let add_file_mtime = !existing("file_mtime")?;
-    if !add_captured_at && !add_file_mtime {
+    let add_preserve_local = !existing("preserve_local")?;
+    if !add_captured_at && !add_file_mtime && !add_preserve_local {
         return ensure_capture_index(conn);
     }
 
@@ -179,6 +181,13 @@ fn migrate_clip_columns(conn: &Connection) -> Result<(), String> {
     };
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if add_preserve_local {
+        tx.execute(
+            "ALTER TABLE clips ADD COLUMN preserve_local INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     if add_captured_at {
         tx.execute("ALTER TABLE clips ADD COLUMN captured_at INTEGER", [])
             .map_err(|e| e.to_string())?;
@@ -477,6 +486,28 @@ pub fn clip_id_by_path(conn: &Connection, path: &str) -> Result<Option<i64>, Str
     conn.query_row("SELECT id FROM clips WHERE path = ?1", params![path], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn preserve_local_clip(conn: &Connection, path: &str) -> Result<(), String> {
+    let updated = conn
+        .execute(
+            "UPDATE clips SET preserve_local = 1 WHERE path = ?1",
+            [path],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated != 1 {
+        return Err("The library entry changed. Select the clip again.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn should_preserve_local(conn: &Connection, path: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM clips WHERE path = ?1 AND preserve_local = 1)",
+        [path],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Finds a folder's id by exact name, if it exists.

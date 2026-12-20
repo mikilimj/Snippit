@@ -7,6 +7,7 @@ interface Props {
   /** Display name of the chosen music file (the overlay stores a path). */
   musicName: string;
   exporting: boolean;
+  editingFile: boolean;
   canAddClip: boolean;
   onAddClip: () => void;
   onPickMusic: () => void;
@@ -28,6 +29,7 @@ export default function SequencePanel({
   music,
   musicName,
   exporting,
+  editingFile,
   canAddClip,
   onAddClip,
   onPickMusic,
@@ -146,7 +148,7 @@ export default function SequencePanel({
         <button
           className="btn-export"
           onClick={onExportSequence}
-          disabled={exporting}
+          disabled={exporting || editingFile}
           title="Uses the Size selector above: Original quality, or compress the whole sequence to the chosen size"
         >
           {exporting ? "Exporting…" : `Export sequence (${segments.length})`}

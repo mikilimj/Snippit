@@ -175,6 +175,26 @@ impl ExportDevice {
     }
 }
 
+pub fn build_in_place_trim_args(input: &str, start: f64, end: f64, output: &str) -> Vec<String> {
+    vec![
+        "-nostdin".into(),
+        "-v".into(),
+        "error".into(),
+        "-ss".into(),
+        format!("{start:.6}"),
+        "-i".into(),
+        input.into(),
+        "-t".into(),
+        format!("{:.6}", end - start),
+        "-map".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+        "-copy_unknown".into(),
+        output.into(),
+    ]
+}
+
 /// Build ffmpeg args for a trim export with per-track audio control.
 ///
 /// Fast path (stream copy): exactly one enabled track, at volume ≈ 1.0.

@@ -1,8 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, getAppRoot, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type Folder, type TrackConfig, type SetupResult } from "./api";
-import { exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay } from "./api";
+import { editClipFile, hasOriginalClip, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay } from "./api";
 import { newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
 import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 import { previewPath, shouldTryProxy } from "./preview";
@@ -70,6 +70,8 @@ function App() {
   const [customMb, setCustomMb] = useState("");
   const [exportMode, setExportMode] = useState<ExportMode>("fast");
   const [exporting, setExporting] = useState(false);
+  const [fileEdit, setFileEdit] = useState<"trim" | "restore" | null>(null);
+  const [originalAvailable, setOriginalAvailable] = useState(false);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   // Light timeline (spec §4.3): an ordered list of trimmed segments + optional music.
   const [segments, setSegments] = useState<SequenceSegment[]>([]);
@@ -135,6 +137,20 @@ function App() {
   useEffect(() => {
     getMediaEndpoint().then(setMediaEndpoint).catch(err => setGridNotice(String(err)));
   }, []);
+
+  const indexedPath = openRow && openRow.id > 0 ? openRow.path : null;
+  useEffect(() => {
+    let active = true;
+    setOriginalAvailable(false);
+    if (indexedPath && !fileEdit) {
+      hasOriginalClip(indexedPath).then(available => {
+        if (active) setOriginalAvailable(available);
+      }).catch(err => {
+        if (active) setError(String(err));
+      });
+    }
+    return () => { active = false; };
+  }, [indexedPath, fileEdit]);
 
   // Live export progress streamed from the Rust engine (spec §4.5).
   useEffect(() => {
@@ -575,7 +591,7 @@ function App() {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (!path || e.defaultPrevented) return;
+      if (!path || fileEdit || e.defaultPrevented) return;
       if (e.target instanceof HTMLInputElement && e.target.type === "text") return;
       if (e.key === "Escape") {
         // The WebView consumes Escape to leave fullscreen — don't close the
@@ -594,7 +610,7 @@ function App() {
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [inPoint, outPoint, meta, path, playerExpanded]);
+  }, [inPoint, outPoint, meta, path, playerExpanded, fileEdit]);
 
   function handleSetupComplete(result: SetupResult) {
     setAppRoot(result.rootPath);
@@ -744,6 +760,7 @@ function App() {
   // by path, and React would otherwise let its GStreamer pipeline linger), then
   // drop the clip so the popup unmounts and the grid is all that's left.
   function closeEditor() {
+    if (fileEdit) return;
     leaveFullscreen();
     const v = videoRef.current;
     if (v) {
@@ -850,6 +867,41 @@ function App() {
       if (generation !== previewGeneration.current) return;
       setError(String(e));
       setMeta(null);
+    }
+  }
+
+  async function changeClipFile(range: [number, number] | null) {
+    if (!path || !indexedPath || fileEdit || exporting) return;
+    const queued = segments.some(segment => segment.path === path);
+    const prompt = range
+      ? "Save this trim to the existing file? Snippit keeps the original beside the clip. All tracks are copied as-is, so the cut can land on nearby keyframes."
+      : "Restore the original file and discard the saved trim?";
+    try {
+      const message = queued ? `${prompt}\n\nThis will remove the clip’s saved selections from the current sequence.` : prompt;
+      const confirmed = await confirmFileEdit(message, {
+        title: range ? "Save trim to file" : "Restore original",
+        okLabel: range ? "Save trim" : "Restore",
+      });
+      if (!confirmed) return;
+
+      setFileEdit(range ? "trim" : "restore");
+      setError(null);
+      setStatus(null);
+      const video = videoRef.current;
+      if (video) {
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      }
+      const warning = await editClipFile(path, range);
+      if (queued) setSegments(prev => prev.filter(segment => segment.path !== path));
+      await openClip(path);
+      if (warning) setError(warning);
+      else setStatus(range ? "Trim saved to file." : "Original restored.");
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setFileEdit(null);
     }
   }
 
@@ -1129,6 +1181,7 @@ function App() {
               <button
                 className="modal-close clip-modal-close"
                 onClick={closeEditor}
+                disabled={fileEdit !== null}
                 aria-label="Close player"
               >
                 ×
@@ -1151,8 +1204,8 @@ function App() {
                     decoding) ahead of the playhead. */}
                 <video
                   ref={videoRef}
-                  key={previewPath(path, proxyPath, videoOnlyPath)}
-                  src={mediaUrl(mediaEndpoint, previewPath(path, proxyPath, videoOnlyPath))}
+                  key={`${previewGeneration.current}:${previewPath(path, proxyPath, videoOnlyPath)}`}
+                  src={fileEdit ? undefined : mediaUrl(mediaEndpoint, previewPath(path, proxyPath, videoOnlyPath))}
                   muted={audioReady || masterMuted || masterVolume === 0}
                   preload="metadata"
                   className="video-player"
@@ -1175,7 +1228,7 @@ function App() {
                   onEnded={onVideoPause}
                   onSeeked={onVideoSeeked}
                   onVolumeChange={onVideoVolumeChange}
-                  onError={handleVideoError}
+                  onError={fileEdit ? undefined : handleVideoError}
                 />
 
                 <div
@@ -1252,16 +1305,40 @@ function App() {
                 mode={exportMode}
                 onModeChange={setExportMode}
                 exporting={exporting}
+                editingFile={fileEdit !== null}
                 onExport={doExport}
                 onCancel={cancelExportClick}
               />
+
+              {indexedPath && meta && (
+                <div className="trim-controls">
+                  <button
+                    className="btn-cancel"
+                    disabled={exporting || fileEdit !== null || inPoint === null || outPoint === null
+                      || (inPoint === 0 && outPoint === meta.durationSecs)}
+                    onClick={() => {
+                      if (inPoint !== null && outPoint !== null) void changeClipFile([inPoint, outPoint]);
+                    }}
+                  >
+                    Save trim to file
+                  </button>
+                  {originalAvailable && (
+                    <button className="btn-cancel" disabled={exporting || fileEdit !== null}
+                      onClick={() => void changeClipFile(null)}>
+                      Restore original
+                    </button>
+                  )}
+                  {fileEdit && <span role="status">{fileEdit === "trim" ? "Saving trim…" : "Restoring original…"}</span>}
+                </div>
+              )}
 
               <SequencePanel
                 segments={segments}
                 music={music}
                 musicName={music ? basename(music.path) : ""}
                 exporting={exporting}
-                canAddClip={inPoint !== null && outPoint !== null}
+                editingFile={fileEdit !== null}
+                canAddClip={!fileEdit && inPoint !== null && outPoint !== null}
                 onAddClip={addToSequence}
                 onPickMusic={pickMusic}
                 onMoveSegment={(index, direction) =>

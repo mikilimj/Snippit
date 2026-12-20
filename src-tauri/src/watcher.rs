@@ -1,6 +1,7 @@
 //! Folder watching + auto-import (spec §4.2). This module owns the native
 //! watches and file discovery; `lib.rs` turns their events into library imports.
 
+use crate::reversible_trim::STAGE_PREFIX;
 use crate::setup::{self, is_video_extension};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,7 @@ impl LiveWatchers {
             let Ok(event) = result else { return };
             if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
                 for path in event.paths {
-                    if is_video_extension(&path) {
+                    if is_video_extension(&path) && !is_trim_stage(&path) {
                         let _ = events.send((source.clone(), path));
                     }
                 }
@@ -86,12 +87,17 @@ fn scan_into(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(kind) = entry.file_type() else {
             continue;
         };
-        if kind.is_dir() {
+        if kind.is_dir() && !is_trim_stage(&path) {
             scan_into(&path, out);
         } else if kind.is_file() && is_video_extension(&path) {
             out.push(path);
         }
     }
+}
+
+fn is_trim_stage(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str().to_string_lossy().starts_with(STAGE_PREFIX))
 }
 
 /// The set of folders to scan and watch, derived from setup settings. `Clips/`
@@ -251,6 +257,10 @@ mod tests {
         fs::create_dir_all(root.join("sub/deep")).unwrap();
         fs::write(root.join("sub/b.mkv"), b"v").unwrap();
         fs::write(root.join("sub/deep/c.MOV"), b"v").unwrap();
+        let stage = root.join(format!("{STAGE_PREFIX}test"));
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("uncommitted.mp4"), b"v").unwrap();
+        fs::write(root.join("a.mp4.snippit-original"), b"v").unwrap();
 
         let mut found: Vec<String> = scan_video_files(&root)
             .into_iter()
