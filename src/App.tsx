@@ -96,7 +96,7 @@ function App() {
   const [playerExpanded, setPlayerExpanded] = useState(false);
   const videoHeight = useResizable({
     axis: "y",
-    defaultSize: 30,
+    defaultSize: 34,
     min: MIN_PREVIEW_HEIGHT,
     max: MAX_PREVIEW_HEIGHT,
     storageKey: "snippit:videoMaxHeightVh",

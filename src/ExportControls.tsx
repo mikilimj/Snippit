@@ -74,7 +74,7 @@ export default function ExportControls({
         />
       )}
       {size === "original" && (
-        <label className="export-size">
+        <label className="export-size export-format">
           <span className="export-size-label">Format</span>
           <select
             value={mode}

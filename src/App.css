@@ -305,8 +305,20 @@ video {
     overflow-y: auto;
   }
 
-  .clip-preview-pane { flex: 1.15; }
-  .clip-edit-pane { flex: 1; }
+  .clip-preview-pane { flex: 1; }
+  .clip-edit-pane { flex: 0 0 max(280px, 41%); }
+
+  .clip-edit-pane .export-format { flex-basis: 100%; }
+  .clip-edit-pane .export-format select,
+  .clip-edit-pane .btn-export {
+    flex: 1;
+    min-width: 0;
+  }
+}
+
+@media (max-width: 759px) and (max-height: 460px) {
+  .clip-modal-backdrop { padding: 8px; }
+  .clip-modal-body { padding: 10px; }
 }
 
 /* ─── Clip info bar ─────────────────────────────────────────────────────────── */
@@ -359,7 +371,7 @@ video {
 /* ─── Video player ──────────────────────────────────────────────────────────── */
 .video-player {
   width: 100%;
-  max-height: var(--video-max-height, 30vh);
+  max-height: var(--video-max-height, 34vh);
   background: var(--stage);
   /* Contain, not cover: if the reserved ratio is ever clamped by max-height the
      picture letterboxes instead of stretching. */
