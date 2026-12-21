@@ -2,121 +2,6 @@
    Consumes the instrument tokens from theme.css. No literal colours live in this
    file: every value here is a token, so the palette is decided in one place. */
 
-/* ─── Custom window chrome ──────────────────────────────────────────────────────
-   The OS titlebar is disabled (`decorations: false`), so this slim bar is the only
-   chrome: brand + drag region on the left, window controls on the right. Its
-   height is the `--titlebar-h` token, which the screens below offset against. */
-
-.titlebar {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: var(--titlebar-h);
-  display: flex;
-  align-items: center;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  z-index: 90;
-  user-select: none;
-  -webkit-user-select: none;
-  cursor: default;
-}
-
-/* Whole subtree drags (`data-tauri-drag-region="deep"`); the buttons below are
-   clickable elements, which Tauri's drag script hit-tests out. */
-.titlebar-drag {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 12px;
-  overflow: hidden;
-}
-
-.titlebar-logo {
-  width: 16px;
-  height: 16px;
-  border-radius: var(--radius-sm);
-  display: block;
-  flex: none;
-}
-
-.titlebar-name {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.titlebar-controls {
-  display: flex;
-  align-items: stretch;
-  height: 100%;
-  flex: none;
-}
-
-/* Minimal geometric glyphs (underscore / square-or-restore / cross) drawn as inline
-   SVG, so no icon font or asset is needed and they stay crisp at 10px. */
-.titlebar-btn {
-  width: 42px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.titlebar-btn:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.titlebar-btn:active {
-  background: var(--surface-hover);
-}
-
-/* The one destructive affordance in the chrome, so the one place --danger appears
-   outside a dialog. */
-.titlebar-btn-close:hover {
-  background: var(--danger);
-  color: var(--on-danger);
-}
-
-.titlebar-btn-close:active {
-  background: var(--danger-dim);
-  color: var(--on-danger);
-}
-
-/* Invisible edge grips: an undecorated window loses the WM's resize borders
-   (notably on Linux), so these hand the drag to the window server directly. */
-.window-resize-layer {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 95;
-}
-
-.window-resize-handle {
-  position: absolute;
-  pointer-events: auto;
-}
-
-.rz-s  { left: 0; right: 0; bottom: 0; height: 4px;  cursor: ns-resize; }
-.rz-e  { top: 0; right: 0; bottom: 0; width: 4px;   cursor: ew-resize; }
-.rz-w  { top: 0; left: 0; bottom: 0;  width: 4px;   cursor: ew-resize; }
-.rz-sw { left: 0; bottom: 0;  width: 12px; height: 12px; cursor: nesw-resize; }
-.rz-se { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
-
 .library-remove {
   flex: none;
   display: inline-flex;
@@ -222,8 +107,7 @@
 /* ─── Clip popup: the editor floats over the grid, never fullscreen ─────────── */
 .clip-modal-backdrop {
   position: fixed;
-  /* Start below the window chrome so the bar (and its controls) stay live. */
-  inset: var(--titlebar-h) 0 0 0;
+  inset: 0;
   background: rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: center;
@@ -406,8 +290,7 @@ video {
 
 .player-shell.player-shell-expanded {
   position: fixed;
-  /* In-window fullscreen fallback: keep the window chrome reachable. */
-  inset: var(--titlebar-h) 0 0 0;
+  inset: 0;
   z-index: 60;
 }
 
@@ -798,8 +681,7 @@ button:disabled { opacity: 0.45; }
 /* ─── Settings modal (spec §4.7 folder relocation) ──────────────────────────── */
 .modal-backdrop {
   position: fixed;
-  /* Below the custom window chrome (--titlebar-h) so it stays clickable. */
-  inset: var(--titlebar-h) 0 0 0;
+  inset: 0;
   background: rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: center;
@@ -1562,9 +1444,7 @@ button:disabled { opacity: 0.45; }
   display: flex;
   flex-direction: column;
   height: 100vh;
-  /* Sit under the custom window chrome instead of behind it, and keep the same
-     16px gutter at the bottom of the window that the cards get on the sides. */
-  padding: var(--titlebar-h) 0 16px;
+  padding-bottom: 16px;
   background: var(--bg);
   color: var(--text);
   /* Click-dragging across cards must not paint text with the system selection

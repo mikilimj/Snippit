@@ -3115,6 +3115,7 @@ version = "1.4.1"
 dependencies = [
  "axum",
  "dunce",
+ "gtk",
  "libc",
  "notify",
  "rusqlite",

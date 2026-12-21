@@ -3997,10 +3997,36 @@ pub fn run() {
         }
     }
 
+    let context = tauri::generate_context!();
+    #[cfg(target_os = "linux")]
+    let context = {
+        let mut context = context;
+        if let Some(window) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|window| window.label == "main")
+        {
+            window.visible = false;
+        }
+        context
+    };
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            if let Some(window) = app.get_webview_window("main") {
+                use gtk::prelude::GtkWindowExt;
+
+                // Tao installs a GTK header bar on Wayland. Remove it before the
+                // first show so GTK can negotiate the desktop's default frame.
+                window.gtk_window()?.set_titlebar(None::<&gtk::Widget>);
+                window.show()?;
+            }
+
             let (endpoint, access) = media_server::start(app.path().app_config_dir()?);
             app.manage(MediaEndpoint(endpoint));
             app.manage(access);
@@ -4144,7 +4170,7 @@ pub fn run() {
             get_sync_settings,
             set_sync_settings
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building tauri application")
         .run(|handle, event| {
             // Clean quit: drop the preview-audio tracks this session extracted so

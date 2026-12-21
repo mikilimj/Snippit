@@ -89,12 +89,10 @@ into one output stream (video stream-copied, audio re-encoded to AAC).
   pipeline, export orchestration and the popup chrome; the mixer, the export
   controls and the sequence panel are their own components (below). The popup
   closes on the header `×`, a mousedown on the backdrop, or `Escape`.
-- `TitleBar.tsx` — the custom window chrome. The OS titlebar is disabled
-  (`decorations: false` in `tauri.conf.json`), so this slim bar is rendered by the
-  app on every screen: brand + Tauri drag region (`data-tauri-drag-region`) on the
-  left, hand-drawn underscore / square / cross controls on the right, and invisible edge
-  grips (`startResizeDragging`) that restore window resizing on Linux. Its height
-  is the `--titlebar-h` token from `theme.css`, which the screens offset against.
+- The native window frame is enabled in `tauri.conf.json`. The desktop provides
+  the title bar, window buttons and resize borders. App layouts fill the webview.
+  On Linux, setup clears Tao's GTK header bar before showing the window so GTK
+  can use the compositor's frame when available.
 - `LibraryGrid.tsx` / `FolderRail.tsx` / `ClipContextMenu.tsx` — the clip grid
   (cards, folder chips). Per-clip actions live in the right-click menu — favourites
   first, then the folder list, then delete — and card names rename in place on a
