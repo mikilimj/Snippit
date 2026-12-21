@@ -14,6 +14,7 @@ interface Props {
   onModeChange: (mode: ExportMode) => void;
   exporting: boolean;
   editingFile: boolean;
+  mixNeedsReview?: boolean;
   onExport: () => void;
   onCancel: () => void;
 }
@@ -36,6 +37,7 @@ export default function ExportControls({
   onModeChange,
   exporting,
   editingFile,
+  mixNeedsReview,
   onExport,
   onCancel,
 }: Props) {
@@ -87,7 +89,7 @@ export default function ExportControls({
           </select>
         </label>
       )}
-      <button className="btn-export" onClick={onExport} disabled={exporting || editingFile || inPoint === null || outPoint === null}>
+      <button className="btn-export" onClick={onExport} disabled={exporting || editingFile || mixNeedsReview || inPoint === null || outPoint === null}>
         {exporting ? "Exporting…" : "Export trim"}
       </button>
       {exporting && (

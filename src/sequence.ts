@@ -52,3 +52,10 @@ export function toBackendSegments(list: SequenceSegment[]): Segment[] {
     tracks: s.tracks.map(t => ({ ...t })),
   }));
 }
+
+export function remapSegments(list: SequenceSegment[], moved: ReadonlyMap<string, string>): SequenceSegment[] {
+  return list.map(segment => {
+    const path = moved.get(segment.path);
+    return path === undefined ? segment : { ...segment, path };
+  });
+}

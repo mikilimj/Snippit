@@ -1137,7 +1137,7 @@ button:disabled { opacity: 0.45; }
 }
 .storage-dot-idle { background: var(--text-secondary); }
 .storage-dot-syncing { background: var(--accent); }
-.storage-dot-error { background: var(--danger); }
+.storage-dot-error, .storage-dot-paused { background: var(--danger); }
 
 .storage-size-row {
   display: flex;

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -12,7 +12,7 @@ import {
   type StorageStatus,
   type SyncSettings,
 } from "./api";
-import { percentIsValid } from "./syncDiff";
+import { customSizeCommit } from "./syncDiff";
 
 type OauthProvider = "dropbox" | "drive";
 type Provider = "sftp" | OauthProvider;
@@ -217,25 +217,48 @@ function percentToMode(p: number | null): SizeMode {
 
 function SizeSelect({
   label,
-  mode,
-  custom,
-  onModeChange,
-  onCustomChange,
+  value,
+  disabled,
+  onSave,
   warning,
 }: {
   label: string;
-  mode: SizeMode;
-  custom: string;
-  onModeChange: (m: SizeMode) => void;
-  onCustomChange: (v: string) => void;
+  value: number | null;
+  disabled: boolean;
+  onSave: (value: number | null) => Promise<boolean>;
   warning?: string;
 }) {
-  const customNum = Number(custom);
-  const customInvalid = mode === "custom" && custom.trim() !== "" && !percentIsValid(customNum);
+  const [draft, setDraft] = useState<string | null>(null);
+  const mode = draft === null ? percentToMode(value) : "custom";
+  const text = draft ?? (value === null ? "" : String(value));
+  const customValue = customSizeCommit(text, "apply");
+
+  async function changeMode(mode: SizeMode) {
+    if (mode === "custom") {
+      setDraft(value === null ? "" : String(value));
+      return;
+    }
+    if (await onSave(mode === "full" ? null : Number(mode))) setDraft(null);
+  }
+
+  function updateCustom(text: string, action: "edit" | "apply") {
+    const next = customSizeCommit(text, action);
+    if (action === "edit") setDraft(text);
+    if (next !== undefined) {
+      void onSave(next).then(saved => { if (saved) setDraft(null); });
+    }
+  }
+
   return (
     <div className="storage-size-row">
       <span className="export-size-label">{label}</span>
-      <select className="export-size-select" value={mode} onChange={e => onModeChange(e.target.value as SizeMode)}>
+      <select
+        aria-label={label}
+        className="export-size-select"
+        value={mode}
+        disabled={disabled}
+        onChange={e => void changeMode(e.target.value as SizeMode)}
+      >
         <option value="full">Full size</option>
         <option value="75">75%</option>
         <option value="50">50%</option>
@@ -243,20 +266,36 @@ function SizeSelect({
         <option value="custom">Custom…</option>
       </select>
       {mode === "custom" && (
-        <input
-          className="export-size-custom"
-          type="number"
-          min={1}
-          max={99}
-          value={custom}
-          onChange={e => onCustomChange(e.target.value)}
-        />
+        <>
+          <input
+            aria-label={`${label} percent`}
+            aria-invalid={text !== "" && customValue === undefined}
+            className="export-size-custom"
+            inputMode="numeric"
+            value={text}
+            disabled={disabled}
+            onChange={e => updateCustom(e.target.value, "edit")}
+            onKeyDown={e => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                updateCustom(text, "apply");
+              }
+            }}
+          />
+          <button type="button" className="btn-sm" disabled={disabled || draft === null || customValue === undefined} onClick={() => updateCustom(text, "apply")}>Apply</button>
+          <button type="button" className="btn-cancel" disabled={disabled || draft === null} onClick={() => setDraft(null)}>Cancel</button>
+        </>
       )}
-      {customInvalid && <span className="storage-size-invalid">1-99 only</span>}
+      {mode === "custom" && text !== "" && customValue === undefined && (
+        <span className="storage-size-invalid">Enter a whole number from 1 to 99.</span>
+      )}
       {warning && <p className="settings-hint storage-size-warning">{warning}</p>}
     </div>
   );
 }
+
+// Serialize writes across visits to Settings, using the last saved values.
+let settingsWrites: Promise<void> = Promise.resolve();
 
 /**
  * Full "Storage" settings tab: connect/connected state, size settings, tray
@@ -267,14 +306,13 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
   const [status, setStatus] = useState<StorageStatus | null | undefined>(undefined);
   const [settings, setSettingsState] = useState<SyncSettings | null>(null);
 
-  const [uploadMode, setUploadMode] = useState<SizeMode>("full");
-  const [localMode, setLocalMode] = useState<SizeMode>("full");
-  const [uploadCustom, setUploadCustom] = useState("");
-  const [localCustom, setLocalCustom] = useState("");
   const [settingsMsg, setSettingsMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const saveInProgress = useRef(false);
 
   const [syncingNow, setSyncingNow] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
 
   function refreshStatus() {
     storageStatus()
@@ -284,19 +322,11 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
 
   useEffect(() => {
     refreshStatus();
-    getSyncSettings()
-      .then(s => {
-        setSettingsState(s);
-        setUploadMode(percentToMode(s.uploadSizePercent));
-        setLocalMode(percentToMode(s.localSizePercent));
-        if (s.uploadSizePercent != null && percentToMode(s.uploadSizePercent) === "custom") {
-          setUploadCustom(String(s.uploadSizePercent));
-        }
-        if (s.localSizePercent != null && percentToMode(s.localSizePercent) === "custom") {
-          setLocalCustom(String(s.localSizePercent));
-        }
-      })
-      .catch(() => {});
+    let active = true;
+    settingsWrites.then(getSyncSettings)
+      .then(s => { if (active) setSettingsState(s); })
+      .catch(e => { if (active) setSettingsMsg(`Couldn't load storage settings: ${e}`); });
+    return () => { active = false; };
   }, []);
 
   useEffect(() => {
@@ -306,49 +336,27 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
     };
   }, []);
 
-  async function saveSettings(partial: Partial<SyncSettings>) {
+  async function saveSettings(partial: Partial<SyncSettings>): Promise<boolean> {
+    if (!settings || saveInProgress.current) return false;
+    saveInProgress.current = true;
+    setSaving(true);
     setSettingsMsg(null);
-    if (!settings) return;
-    const next = { ...settings, ...partial };
-    setSettingsState(next);
-    try {
+    const write = settingsWrites.then(async () => {
+      const current = await getSyncSettings();
+      const next = { ...current, ...partial };
       await setSyncSettings(next);
+      return next;
+    });
+    settingsWrites = write.then(() => {}, () => {});
+    try {
+      setSettingsState(await write);
+      return true;
     } catch (e) {
-      setSettingsMsg(`Couldn't save size settings: ${e}`);
-    }
-  }
-
-  function handleUploadModeChange(m: SizeMode) {
-    setUploadMode(m);
-    if (m === "custom") {
-      setUploadCustom(settings?.uploadSizePercent != null ? String(settings.uploadSizePercent) : "");
-      return;
-    }
-    saveSettings({ uploadSizePercent: m === "full" ? null : Number(m) });
-  }
-
-  function handleUploadCustomChange(v: string) {
-    setUploadCustom(v);
-    const n = Number(v);
-    if (v.trim() !== "" && percentIsValid(n)) {
-      saveSettings({ uploadSizePercent: n });
-    }
-  }
-
-  function handleLocalModeChange(m: SizeMode) {
-    setLocalMode(m);
-    if (m === "custom") {
-      setLocalCustom(settings?.localSizePercent != null ? String(settings.localSizePercent) : "");
-      return;
-    }
-    saveSettings({ localSizePercent: m === "full" ? null : Number(m) });
-  }
-
-  function handleLocalCustomChange(v: string) {
-    setLocalCustom(v);
-    const n = Number(v);
-    if (v.trim() !== "" && percentIsValid(n)) {
-      saveSettings({ localSizePercent: n });
+      setSettingsMsg(`Couldn't save storage settings: ${e}`);
+      return false;
+    } finally {
+      saveInProgress.current = false;
+      setSaving(false);
     }
   }
 
@@ -380,7 +388,15 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
     <>
       <div className="settings-section">
         <span className="settings-label">Cloud sync</span>
-        {status === undefined ? (
+        {reconnecting ? (
+          <>
+            <StorageConnectForm onConnected={() => {
+              setReconnecting(false);
+              refreshStatus();
+            }} />
+            <button className="btn-cancel" onClick={() => setReconnecting(false)}>Back</button>
+          </>
+        ) : status === undefined ? (
           <p className="settings-hint">Loading…</p>
         ) : status?.provider ? (
           <div className="storage-connected">
@@ -389,13 +405,18 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
               <span className="storage-provider-label">{providerLabel(status.provider)}</span>
             </div>
             {status.message && <p className="settings-hint">{status.message}</p>}
-            <p className="settings-hint">
-              {status.syncedCount} clip{status.syncedCount === 1 ? "" : "s"} synced, {status.pendingCount} pending
-            </p>
+            {status.ready && (
+              <p className="settings-hint">
+                {status.syncedCount} clip{status.syncedCount === 1 ? "" : "s"} synced, {status.pendingCount} pending
+              </p>
+            )}
             <div className="settings-actions">
               <button className="btn-sm" onClick={doSyncNow} disabled={syncingNow}>
-                {syncingNow ? "Syncing…" : "Sync now"}
+                {syncingNow ? "Syncing…" : status.ready ? "Sync now" : "Retry"}
               </button>
+              {!status.ready && (
+                <button className="btn-sm" onClick={() => setReconnecting(true)}>Reconnect</button>
+              )}
               <button className="btn-cancel" onClick={doDisconnect} disabled={disconnecting}>
                 {disconnecting ? "Disconnecting…" : "Disconnect"}
               </button>
@@ -410,17 +431,15 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
         <span className="settings-label">Storage size</span>
         <SizeSelect
           label="Upload size"
-          mode={uploadMode}
-          custom={uploadCustom}
-          onModeChange={handleUploadModeChange}
-          onCustomChange={handleUploadCustomChange}
+          value={settings?.uploadSizePercent ?? null}
+          disabled={!settings || saving}
+          onSave={value => saveSettings({ uploadSizePercent: value })}
         />
         <SizeSelect
           label="New local recording size"
-          mode={localMode}
-          custom={localCustom}
-          onModeChange={handleLocalModeChange}
-          onCustomChange={handleLocalCustomChange}
+          value={settings?.localSizePercent ?? null}
+          disabled={!settings || saving}
+          onSave={value => saveSettings({ localSizePercent: value })}
           warning="Shrinking permanently re-encodes new recordings on this PC."
         />
         {settingsMsg && <div className="msg-error">{settingsMsg}</div>}
@@ -431,12 +450,13 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
           <input
             type="checkbox"
             checked={settings?.trayEnabled ?? false}
+            disabled={!settings || saving}
             onChange={e => saveSettings({ trayEnabled: e.target.checked })}
           />
           Keep syncing in the background when the window is closed
         </label>
         <div className="settings-actions">
-          <button className="btn-sm" onClick={() => onOpenDiff?.()} disabled={!status?.provider}>
+          <button className="btn-sm" onClick={() => onOpenDiff?.()} disabled={!status?.ready}>
             Scan for differences
           </button>
         </div>

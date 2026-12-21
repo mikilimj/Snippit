@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "mov", "avi", "webm", "flv"];
@@ -111,6 +111,7 @@ pub fn copy_video_files(source: &Path, clips_dir: &Path) -> Result<(usize, Vec<S
         fs::read_dir(source).map_err(|e| format!("Cannot read {}: {e}", source.display()))?;
     let mut copied = 0usize;
     let mut warnings = Vec::new();
+    let mut videos = Vec::new();
 
     for entry in entries {
         let entry = match entry {
@@ -121,35 +122,122 @@ pub fn copy_video_files(source: &Path, clips_dir: &Path) -> Result<(usize, Vec<S
             }
         };
         let path = entry.path();
-        if !path.is_file() || !is_video_extension(&path) {
+        if !is_video_extension(&path) {
             continue;
         }
-        let dest = clips_dir.join(entry.file_name());
-        match fs::copy(&path, &dest) {
-            Ok(_) => copied += 1,
-            Err(e) => warnings.push(format!(
-                "Failed to copy {}: {e}",
-                entry.file_name().to_string_lossy()
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => videos.push(path),
+            Ok(kind) if kind.is_dir() => {}
+            Ok(_) => warnings.push(format!(
+                "Skipped {} because it is not a regular file.",
+                path.display()
             )),
+            Err(err) => warnings.push(format!("Cannot inspect {}: {err}", path.display())),
+        }
+    }
+
+    videos.sort();
+    let reserved: std::collections::HashSet<_> =
+        videos.iter().map(|p| p.file_name().unwrap()).collect();
+    for path in &videos {
+        let name = path.file_name().unwrap();
+        let dest = clips_dir.join(name);
+        if same_file::is_same_file(path, &dest).unwrap_or(false) {
+            warnings.push(format!(
+                "Skipped {} because it is already in Clips.",
+                path.display()
+            ));
+            continue;
+        }
+        match copy_into_free_name(path, clips_dir, &reserved) {
+            Ok(saved) => {
+                copied += 1;
+                if saved.file_name() != Some(name) {
+                    warnings.push(format!(
+                        "Copied {} as {}.",
+                        name.to_string_lossy(),
+                        saved.file_name().unwrap().to_string_lossy()
+                    ));
+                }
+            }
+            Err(err) => warnings.push(format!("Failed to copy {}: {err}", name.to_string_lossy())),
         }
     }
 
     Ok((copied, warnings))
 }
 
-/// Best-effort writability probe: attempts to create `path` (if missing) and write
-/// then remove a marker file inside it. Used to block the wizard's Continue button
-/// on an unwritable root before the user finishes the rest of the flow — real
-/// failures during `complete_setup_at` are still handled defensively on top of this.
+fn copy_into_free_name(
+    source: &Path,
+    clips_dir: &Path,
+    reserved: &std::collections::HashSet<&std::ffi::OsStr>,
+) -> std::io::Result<PathBuf> {
+    use crate::reversible_trim::{self, StagingDir};
+    let filename = source.file_name().unwrap();
+    let dest = clips_dir.join(filename);
+    let stage = StagingDir::new(&dest)?;
+    let output = stage.output(&dest);
+    let before = source.symlink_metadata()?;
+    if !before.is_file() {
+        return Err(std::io::Error::other("Source must be a regular file."));
+    }
+    fs::copy(source, &output)?;
+    fs::File::open(&output)?.sync_all()?;
+    reversible_trim::check_unchanged(source, &before)?;
+    for suffix in 1.. {
+        let name = if suffix == 1 {
+            filename.to_owned()
+        } else {
+            suffixed_name(source, suffix)
+        };
+        let candidate = clips_dir.join(&name);
+        if (suffix > 1 && reserved.contains(name.as_os_str()))
+            || path_occupied(&reversible_trim::original_path(&candidate))?
+            || path_occupied(&candidate)?
+        {
+            continue;
+        }
+        match fs::hard_link(&output, &candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                fs::File::open(clips_dir)?.sync_all()?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+pub(crate) fn suffixed_name(path: &Path, suffix: u64) -> std::ffi::OsString {
+    let mut name = path.file_stem().unwrap_or_default().to_owned();
+    name.push(format!(" ({suffix})"));
+    if let Some(ext) = path.extension() {
+        name.push(".");
+        name.push(ext);
+    }
+    name
+}
+
+fn path_occupied(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Best-effort writability probe using an exclusively created marker.
 pub fn is_writable(path: &Path) -> bool {
     if fs::create_dir_all(path).is_err() {
         return false;
     }
-    let probe = path.join(".snippit_write_test");
-    match fs::write(&probe, b"") {
-        Ok(_) => {
-            let _ = fs::remove_file(&probe);
-            true
+    let probe = path.join(format!(".snippit-write-test-{}", uuid::Uuid::new_v4()));
+    match fs::File::create_new(&probe) {
+        Ok(file) => {
+            drop(file);
+            fs::remove_file(probe).is_ok()
         }
         Err(_) => false,
     }
@@ -423,19 +511,19 @@ mod tests {
     }
 
     #[test]
-    fn copy_video_files_collects_per_file_failures_without_aborting() {
+    fn copy_video_files_renames_around_a_directory_collision() {
         let source = temp_subdir("copy_fail_source");
         let dest = temp_subdir("copy_fail_dest");
         fs::write(source.join("good.mp4"), b"video").unwrap();
         fs::write(source.join("bad.mkv"), b"video").unwrap();
-        // Make the destination for "bad.mkv" a directory so fs::copy onto it fails,
-        // deterministically simulating a per-file copy failure without OS permission
-        // hacks.
+        // A directory occupying the requested filename is also a collision.
         fs::create_dir(dest.join("bad.mkv")).unwrap();
         let (copied, warnings) = copy_video_files(&source, &dest).unwrap();
-        assert_eq!(copied, 1);
+        assert_eq!(copied, 2);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("bad.mkv"));
+        assert!(warnings[0].contains("bad (2).mkv"));
+        assert!(dest.join("bad.mkv").is_dir());
+        assert_eq!(fs::read(dest.join("bad (2).mkv")).unwrap(), b"video");
     }
 
     #[test]

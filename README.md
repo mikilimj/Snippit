@@ -72,14 +72,19 @@ Arch Linux users can install from the **AUR** instead — see
 
 ### Building from source
 
-**Requirements:** [Node.js](https://nodejs.org/) and the [Rust toolchain](https://rustup.rs/)
-(`cargo`).
+**Requirements:** [Node.js](https://nodejs.org/), the [Rust toolchain](https://rustup.rs/)
+(`cargo`), and [Go](https://go.dev/dl/) for the private sync binary.
 
 ```bash
 git clone https://github.com/mikilimj/Snippit.git
 cd Snippit
 npm install
+bash scripts/rclone/build.sh
 ```
+
+On Windows, run the sidecar script from Git Bash with the
+`x86_64-pc-windows-msvc` argument. The script verifies the pinned rclone source
+and runs both account API fixture tests before staging the binary for Tauri.
 
 Run in development mode (hot reload for both the React frontend and Rust backend):
 
@@ -113,8 +118,8 @@ Install the prebuilt package with an AUR helper such as `paru`:
 paru -S snippit-bin
 ```
 
-Both packages use Arch's system `ffmpeg`, `ffprobe`, and `rclone` instead of
-bundled sidecars. Package definitions are maintained under
+Both packages use Arch's system `ffmpeg` and `ffprobe` and ship Snippit's private
+`snippit-rclone` sidecar. Package definitions are maintained under
 [`packaging/aur/`](packaging/aur/).
 
 ### Running the tests

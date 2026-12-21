@@ -38,6 +38,7 @@ struct GeneratedFile {
     target: PathBuf,
     source: Option<String>,
     kind: GeneratedKind,
+    version: i64,
 }
 
 pub struct MediaAccess {
@@ -110,11 +111,31 @@ impl MediaAccess {
         self.generated.lock().unwrap().insert(
             path.to_owned(),
             GeneratedFile {
+                version: crate::preview_file_version(&target),
                 target,
                 source: source.map(str::to_owned),
                 kind,
             },
         );
+        Ok(())
+    }
+
+    pub fn evict_preview(&self, path: &str) -> Result<(), String> {
+        let mut files = self.generated.lock().unwrap();
+        let Some(file) = files.get(path) else {
+            return Ok(());
+        };
+        if file.kind == GeneratedKind::Thumbnail {
+            return Err("Only generated audio and video previews can be discarded.".into());
+        }
+        let source = file.source.as_deref().ok_or("Preview has no source.")?;
+        self.source(source)?;
+        if regular_non_link(path).as_ref() == Some(&file.target)
+            && crate::preview_file_version(&file.target) == file.version
+        {
+            std::fs::remove_file(&file.target).map_err(|e| e.to_string())?;
+        }
+        files.remove(path);
         Ok(())
     }
 

@@ -6,7 +6,7 @@ import {
   storageImportClips,
   storageDeleteRemote,
   storageDownloadThumb,
-  syncNow,
+  storageUploadSelected,
   type ClipRow,
   type SyncDiffResult,
 } from "./api";
@@ -212,20 +212,25 @@ export function SyncDiffModal({
     setImporting(true);
     setImportMsg(`Importing 0 of ${rels.length}…`);
     let done = 0;
+    let imported = 0;
+    const problems = new Set<string>();
     for (const rel of rels) {
       if (cancelRef.current || !mountedRef.current) break;
       try {
-        await storageImportClips([rel]);
+        const result = await storageImportClips([rel]);
+        imported += result.imported;
+        for (const [name, reason] of result.failed) problems.add(`${name}: ${reason}`);
+        if (result.metadataWarning) problems.add(result.metadataWarning);
       } catch (err) {
-        console.error("Import failed for", rel, err);
+        problems.add(`${rel}: ${err}`);
       }
       done++;
       if (!mountedRef.current) return;
-      setImportMsg(`Importing ${done} of ${rels.length}…`);
+      setImportMsg(`Checked ${done} of ${rels.length} · ${imported} imported…`);
     }
     if (!mountedRef.current) return;
     setImporting(false);
-    setImportMsg(null);
+    setImportMsg([`Imported ${imported} of ${rels.length}.`, ...problems].join(" "));
     onImported();
     scan(); // refresh so imported rows drop out of "remote only"
   }
@@ -235,13 +240,14 @@ export function SyncDiffModal({
   }
 
   async function uploadSelected() {
+    const relNames = Array.from(selectedLocal);
+    if (!relNames.length) return;
     setUploading(true);
     try {
-      // plan_uploads picks up every local file missing from sync_state on its
-      // own; there's no selective-upload command, so this simply kicks off
-      // the same full re-plan "Sync now" uses. The selection count on the
-      // button is informational (what's about to go up), not a filter.
-      await syncNow();
+      const result = await storageUploadSelected(relNames);
+      if (mountedRef.current) setImportMsg(`${result.queued} queued, ${result.alreadyActive} already queued or uploading.`);
+    } catch (error) {
+      if (mountedRef.current) setImportMsg(String(error));
     } finally {
       if (mountedRef.current) setUploading(false);
     }
@@ -294,7 +300,7 @@ export function SyncDiffModal({
 
           {state.kind === "ready" && (
             <>
-              <DiffSection title="On server, not on this PC">
+              <DiffSection title="Available to restore from server">
                 {state.diff.remoteOnly.length === 0 ? (
                   <p className="diff-empty">Nothing: the server matches this PC.</p>
                 ) : (
@@ -313,6 +319,7 @@ export function SyncDiffModal({
                           </span>
                           <span className="diff-row-meta">
                             {formatDate(f.modTime)} · {formatSize(f.size)}
+                            {state.diff.conflicts.includes(f.path) && " · A local file occupies this path"}
                           </span>
                         </div>
                         <button

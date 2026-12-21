@@ -77,6 +77,28 @@ pub fn proxy_path(cache_dir: &Path, source: &str, mtime: i64) -> PathBuf {
 /// trimming on the output side decodes past the warm-up and cuts sample-exact.
 pub const AUDIO_CHUNK_PREROLL: f64 = 1.0;
 
+/// Extract one audio stream into a seekable M4A preview.
+pub fn build_audio_track_args(source: &str, index: u32, output: &str) -> Vec<String> {
+    [
+        "-y",
+        "-i",
+        source,
+        "-map",
+        &format!("0:{index}"),
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+        output,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
 /// FFmpeg arguments to decode one time window of an extracted preview audio
 /// track to a 16-bit PCM WAV file. The frontend schedules these chunks on a
 /// single shared AudioContext instead of per-track <audio> elements, so the app
@@ -180,6 +202,70 @@ pub fn percent_target_mb(size_bytes: u64, percent: u8) -> f64 {
     (size_bytes as f64 / (1024.0 * 1024.0)) * (percent as f64 / 100.0)
 }
 
+#[derive(Clone, Copy)]
+pub enum PreviewKind {
+    Audio,
+    VideoOnly,
+    Proxy,
+}
+
+/// Read the shape and duration ffprobe reported for the generated item.
+pub fn preview_duration(json: &[u8], kind: PreviewKind) -> Result<f64, String> {
+    let doc: serde_json::Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    let streams = doc["streams"]
+        .as_array()
+        .ok_or("Preview contains no streams.")?;
+    let videos = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "video")
+        .count();
+    let audios = streams
+        .iter()
+        .filter(|s| s["codec_type"] == "audio")
+        .count();
+    let duration = match kind {
+        PreviewKind::Audio if audios == 1 && streams.len() == 1 => &streams[0]["duration"],
+        PreviewKind::VideoOnly if videos == 1 && streams.len() == 1 => &doc["format"]["duration"],
+        PreviewKind::Proxy
+            if videos == 1
+                && audios <= 1
+                && streams.len() == videos + audios
+                && streams
+                    .iter()
+                    .any(|s| s["codec_type"] == "video" && s["codec_name"] == "h264") =>
+        {
+            &doc["format"]["duration"]
+        }
+        _ => return Err("Preview contains unexpected streams.".into()),
+    };
+    duration
+        .as_str()
+        .and_then(|seconds| seconds.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .ok_or("Preview has no playable duration.".into())
+}
+
+pub fn preview_tail_args(file: &str, duration: f64, kind: PreviewKind) -> Vec<String> {
+    let stream = match kind {
+        PreviewKind::Audio => "0:a:0",
+        PreviewKind::VideoOnly => "0:v:0",
+        PreviewKind::Proxy => "0:v:0",
+    };
+    let start = format!("{:.6}", (duration - 0.35).max(0.0));
+    [
+        "-v", "error", "-xerror", "-ss", &start, "-i", file, "-map", stream,
+        "-t", "0.35", "-f", "null", "-",
+    ].into_iter().map(str::to_owned).collect()
+}
+
+pub fn reencode_container(path: &std::path::Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp4" => Some("mp4"),
+        "mkv" => Some("matroska"),
+        _ => None,
+    }
+}
+
 /// Whole-file single-pass re-encode to a bitrate budget: video per device
 /// (VBV-capped), all audio streams kept and re-encoded to AAC. Used for the
 /// upload-size and local-shrink paths; unlike exports there is no trim window
@@ -201,10 +287,12 @@ pub fn build_size_reencode_args(
     }
     args.extend(device.video_bitrate_args(video_kbps));
     args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{audio_kbps}k")]);
-    args.extend([
-        "-movflags".to_string(),
-        "+faststart".to_string(),
-    ]);
+    if let Some(format) = reencode_container(std::path::Path::new(output)) {
+        args.extend(["-f".into(), format.into()]);
+        if format == "mp4" {
+            args.extend(["-movflags".into(), "+faststart".into()]);
+        }
+    }
     args.push(output.into());
     args
 }

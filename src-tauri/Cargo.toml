@@ -32,3 +32,8 @@ uuid = { version = "1", features = ["v4"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 notify = "6"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+same-file = "1"
+sha2 = "0.10"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"

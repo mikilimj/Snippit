@@ -23,18 +23,6 @@ pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 const SCRATCH_MARKER: &str = ".snippit-scratch";
 
-/// Claim a fresh directory, never reuse or clear an existing directory in shared temp.
-pub fn scratch_dir(kind: &str) -> Result<PathBuf, String> {
-    let nonce = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("snippit_{kind}_{}_{nonce}", std::process::id()));
-    std::fs::create_dir(&path).map_err(|e| e.to_string())?;
-    std::fs::write(path.join(SCRATCH_MARKER), []).map_err(|e| e.to_string())?;
-    Ok(path)
-}
-
 fn decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }

@@ -109,7 +109,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
       .then(d => {
         setRemoteDiff(d);
         // Everything pre-checked: restoring wants the whole library by default.
-        setRestoreSelected(new Set(d.remoteOnly.map(f => f.path)));
+        setRestoreSelected(new Set(d.remoteOnly.filter(file => !d.conflicts.includes(file.path)).map(f => f.path)));
       })
       .catch(e => setDiffError(String(e)));
   }
@@ -129,7 +129,17 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
     setError(null);
     try {
       if (restoreSelected.size > 0) {
-        await storageImportClips(Array.from(restoreSelected));
+        const result = await storageImportClips(Array.from(restoreSelected));
+        if (result.failed.length || result.metadataWarning) {
+          setRestoreSelected(new Set(result.failed.map(([name]) => name)));
+          setError([
+            `Restored ${result.imported} recordings.`,
+            ...result.failed.map(([name, error]) => `${name}: ${error}`),
+            result.metadataWarning,
+          ].filter(Boolean).join(" "));
+          setImporting(false);
+          return;
+        }
       }
       onComplete(setupResult);
     } catch (e) {

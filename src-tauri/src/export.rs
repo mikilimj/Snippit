@@ -273,7 +273,7 @@ fn amix_filter(enabled: &[&TrackConfig]) -> String {
         .collect();
     let labels: String = (0..enabled.len()).map(|i| format!("[a{i}]")).collect();
     parts.push(format!(
-        "{}amix=inputs={}:duration=first:normalize=0[aout]",
+        "{}amix=inputs={}:duration=longest:normalize=0[aout]",
         labels,
         enabled.len()
     ));

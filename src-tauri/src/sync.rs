@@ -12,6 +12,7 @@ use std::path::Path;
 pub struct SyncDiff {
     pub remote_only: Vec<RemoteFile>,
     pub local_only: Vec<String>,
+    pub conflicts: Vec<String>,
 }
 
 /// Path of `file` relative to `clips_dir`, `/`-separated (remote naming is
@@ -23,6 +24,46 @@ pub fn rel_name(clips_dir: &Path, file: &Path) -> Option<String> {
         .map(|c| c.as_os_str().to_string_lossy().to_string())
         .collect();
     Some(parts.join("/"))
+}
+
+pub(crate) fn selected_files(
+    clips_dir: &Path,
+    names: &[String],
+) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    for name in names {
+        let rel = crate::bundle::safe_relative(name)?;
+        if rel != *name {
+            return Err(format!("Use a normalized relative clip name: {name}."));
+        }
+        let path = clips_dir.join(&rel);
+        if !crate::setup::is_video_extension(&path) || !regular_clip_path(clips_dir, &path) {
+            return Err(format!("Selected recording is unavailable: {rel}."));
+        }
+        if seen.insert(rel.clone()) {
+            selected.push((rel, path));
+        }
+    }
+    Ok(selected)
+}
+
+pub(crate) fn regular_clip_path(root: &Path, path: &Path) -> bool {
+    path.starts_with(root)
+        && path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        && path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(root))
+            .all(|p| p.symlink_metadata().is_ok_and(|meta| meta.is_dir()))
+        && !crate::reversible_trim::is_staged(path)
+}
+
+pub(crate) fn may_upload(exclusion: Option<bool>, explicit: bool) -> bool {
+    match exclusion {
+        None => true,
+        Some(pending) => !pending && explicit,
+    }
 }
 
 /// Local files needing upload: not in sync_state, or size/mtime changed since
@@ -46,6 +87,7 @@ pub fn diff(local_rels: &[(String, u64, i64)], remote: &[RemoteFile]) -> SyncDif
     let local_set: HashSet<&str> = local_rels.iter().map(|(p, _, _)| p.as_str()).collect();
     let remote_set: HashSet<&str> = remote.iter().map(|r| r.path.as_str()).collect();
     SyncDiff {
+        conflicts: Vec::new(),
         remote_only: remote
             .iter()
             .filter(|r| !local_set.contains(r.path.as_str()))
@@ -89,6 +131,20 @@ mod tests {
         let state = vec![row("/r/Clips/same.mp4", 100, 10), row("/r/Clips/grown.mp4", 100, 10)];
         let planned = plan_uploads(&local, &state);
         assert_eq!(planned, vec!["/r/Clips/grown.mp4".to_string(), "/r/Clips/new.mp4".to_string()]);
+    }
+
+    #[test]
+    fn selected_upload_has_no_implicit_directory_scan() {
+        let root = std::env::temp_dir().join(format!("selected-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("selected.mp4"), b"one").unwrap();
+        std::fs::write(root.join("unselected.mp4"), b"two").unwrap();
+        let chosen =
+            selected_files(&root, &["selected.mp4".into(), "selected.mp4".into()]).unwrap();
+        assert_eq!(chosen, [("selected.mp4".into(), root.join("selected.mp4"))]);
+        assert!(selected_files(&root, &[]).unwrap().is_empty());
+        assert!(selected_files(&root, &["selected.mp4".into(), "missing.mp4".into()]).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

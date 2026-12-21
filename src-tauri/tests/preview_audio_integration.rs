@@ -164,3 +164,19 @@ fn video_only_remux_strips_all_audio_streams() {
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&out);
 }
+
+#[test]
+fn preview_validation_accepts_short_audio_and_rejects_wrong_stream_shapes() {
+    use snippit_lib::media::{preview_duration, PreviewKind};
+    let short_audio = br#"{"streams":[{"codec_type":"audio","codec_name":"aac","duration":"0.085"}],"format":{"duration":"0.085"}}"#;
+    assert_eq!(
+        preview_duration(short_audio, PreviewKind::Audio).unwrap(),
+        0.085
+    );
+    assert!(preview_duration(short_audio, PreviewKind::VideoOnly).is_err());
+    assert!(preview_duration(short_audio, PreviewKind::Proxy).is_err());
+    let wrong =
+        br#"{"streams":[{"codec_type":"video","codec_name":"vp8"}],"format":{"duration":"2.2"}}"#;
+    assert!(preview_duration(wrong, PreviewKind::Proxy).is_err());
+    assert!(preview_duration(b"", PreviewKind::Audio).is_err());
+}

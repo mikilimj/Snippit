@@ -1,7 +1,8 @@
 use std::process::Command;
 
 use snippit_lib::export::{
-    build_in_place_trim_args, build_trim_args, build_trim_copy_args, TrackConfig,
+    build_compress_pass_args, build_in_place_trim_args, build_trim_args,
+    build_trim_compatible_args, build_trim_copy_args, ExportDevice, TrackConfig,
 };
 
 fn probe_duration(path: &str) -> f64 {
@@ -185,4 +186,104 @@ fn in_place_trim_copies_video_and_both_audio_streams() {
 
     std::fs::remove_file(src).unwrap();
     std::fs::remove_file(dst).unwrap();
+}
+
+#[test]
+fn mixed_trim_keeps_audio_after_the_first_track_ends() {
+    let dir = std::env::temp_dir().join(format!("snippit-unequal-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let source = dir.join("source.mkv");
+    let output = dir.join("mix.mp4");
+    let source = source.to_str().unwrap();
+    let output = output.to_str().unwrap();
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=4:size=128x96:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=4",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            source,
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    for streams in [[1, 2], [2, 1]] {
+        let tracks = streams.map(|stream_index| TrackConfig {
+            stream_index,
+            enabled: true,
+            volume: 1.0,
+        });
+        let passlog = dir.join("compress");
+        let passlog = passlog.to_str().unwrap();
+        for args in [
+            vec![build_trim_args(source, 0.0, 3.0, output, &tracks)],
+            vec![build_trim_compatible_args(
+                source,
+                0.0,
+                3.0,
+                output,
+                &tracks,
+                &ExportDevice::Cpu,
+            )],
+            vec![1, 2]
+                .into_iter()
+                .map(|pass| {
+                    build_compress_pass_args(
+                        source,
+                        0.0,
+                        3.0,
+                        output,
+                        &tracks,
+                        350,
+                        96,
+                        pass,
+                        passlog,
+                        &ExportDevice::Cpu,
+                    )
+                })
+                .collect(),
+        ] {
+            for pass in args {
+                let encode = Command::new("ffmpeg").args(pass).output().unwrap();
+                assert!(
+                    encode.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&encode.stderr)
+                );
+            }
+            let decoded = Command::new("ffmpeg")
+                .args([
+                    "-v", "error", "-ss", "2", "-i", output, "-map", "0:a:0", "-f", "s16le", "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(decoded.status.success());
+            assert!(decoded
+                .stdout
+                .chunks_exact(2)
+                .any(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs() > 100));
+            assert!((probe_duration(output) - 3.0).abs() < 0.25);
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

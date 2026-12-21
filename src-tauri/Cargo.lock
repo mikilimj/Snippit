@@ -3115,10 +3115,13 @@ version = "1.4.1"
 dependencies = [
  "axum",
  "dunce",
+ "libc",
  "notify",
  "rusqlite",
+ "same-file",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

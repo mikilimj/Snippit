@@ -1,10 +1,9 @@
 name: Check
 
-# Answers one question on every push: does the app still compile?
-# Compile-only on purpose — no bundling, no installers, no release artifacts,
-# no uploads. Release packaging lives in build.yml (release / manual dispatch).
+# Fast type checks and Linux integration tests. Release packaging lives in build.yml.
 on:
   push:
+  pull_request:
   workflow_dispatch:
 
 # A newer push to the same branch makes an in-flight check obsolete. Cancelling
@@ -22,8 +21,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
-      # Depth 1: the changed-file list comes from the event payload, not from
-      # history (a full clone costs ~10s here, which is a third of a fast run).
+      # Pushes use the comparison API. Other events run both type checks.
       - name: Checkout repository
         uses: actions/checkout@v5
 
@@ -136,7 +134,7 @@ jobs:
           mkdir -p src-tauri/binaries
           touch src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu \
                 src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu \
-                src-tauri/binaries/rclone-x86_64-unknown-linux-gnu
+                src-tauri/binaries/snippit-rclone-x86_64-unknown-linux-gnu
 
       - name: Install Rust
         if: steps.changes.outputs.rust == 'true'
@@ -156,3 +154,79 @@ jobs:
       - name: Typecheck Rust
         if: steps.changes.outputs.rust == 'true'
         run: cargo check --locked --all-targets --manifest-path src-tauri/Cargo.toml
+
+  tests:
+    name: Linux tests
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Restore test build cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: linux-integration-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.3'
+          cache: false
+
+      - name: Provision executable sidecars
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/snippit-sidecars"
+          mkdir -p "$work/media" "$work/bin" src-tauri/binaries
+          curl --fail --location --retry 3 -o "$work/ffmpeg.tar.xz"             https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          tar -xf "$work/ffmpeg.tar.xz" -C "$work/media" --strip-components=1
+          for tool in ffmpeg ffprobe; do
+            install -m 755 "$work/media/bin/$tool" "$work/bin/$tool"
+            "$work/bin/$tool" -version
+          done
+          bash scripts/rclone/build.sh
+          install -m 755 src-tauri/binaries/snippit-rclone-x86_64-unknown-linux-gnu "$work/bin/snippit-rclone"
+          "$work/bin/snippit-rclone" version
+          for tool in ffmpeg ffprobe; do
+            install -m 755 "$work/bin/$tool" "src-tauri/binaries/$tool-x86_64-unknown-linux-gnu"
+          done
+          echo "$work/bin" >> "$GITHUB_PATH"
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run frontend tests
+        run: npx vitest run
+
+      - name: Run Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      - name: Run ZIP64 round trip
+        working-directory: src-tauri
+        run: cargo test --locked bundle_zip64_round_trip -- --ignored

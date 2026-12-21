@@ -114,6 +114,147 @@ pub fn lsjson_args(config_path: &Path, dir: &str) -> Vec<String> {
     args
 }
 
+fn reconciliation_hash_types(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "drive" => &["md5"],
+        "dropbox" => &["dropbox"],
+        "sftp" => &["sha1", "md5"],
+        _ => &[],
+    }
+}
+
+pub(crate) fn reconciliation_listing_args(
+    config_path: &Path,
+    dir: &str,
+    provider: &str,
+) -> Vec<String> {
+    let mut args = lsjson_args(config_path, dir);
+    for &kind in reconciliation_hash_types(provider) {
+        args.extend(["--hash-type".into(), kind.into()]);
+    }
+    args
+}
+
+fn probe_args(config_path: &Path) -> Vec<String> {
+    let mut args = base_args(config_path);
+    args.extend([
+        "--contimeout=8s".into(),
+        "--timeout=8s".into(),
+        "--retries=1".into(),
+        "--low-level-retries=1".into(),
+    ]);
+    args
+}
+
+pub(crate) fn account_args(config_path: &Path) -> Vec<String> {
+    let mut args = probe_args(config_path);
+    args.extend(["config".into(), "userinfo".into(), format!("{REMOTE_NAME}:"), "--json".into()]);
+    args
+}
+
+pub(crate) fn folder_identity_args(config_path: &Path, dir: &str) -> Vec<String> {
+    let mut args = probe_args(config_path);
+    args.extend(["lsjson".into(), "--drive-skip-shortcuts=false".into(), dir.into()]);
+    args
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountInfo {
+    provider: String,
+    account_id: String,
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+pub(crate) fn account_id(provider: &str, json: &str) -> Result<String, String> {
+    let info: AccountInfo = serde_json::from_str(json)
+        .map_err(|_| "The connected account could not be verified.".to_owned())?;
+    if info.provider != provider || !valid_id(&info.account_id) {
+        return Err("The connected account could not be verified.".into());
+    }
+    Ok(info.account_id)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct FolderListingItem {
+    path: String,
+    is_dir: bool,
+    #[serde(rename = "ID", default)]
+    id: String,
+    #[serde(default)]
+    mime_type: String,
+}
+
+pub(crate) fn folder_id(json: &str, name: &str) -> Result<Option<String>, String> {
+    let items: Vec<FolderListingItem> = serde_json::from_str(json)
+        .map_err(|_| "The remote folder listing could not be verified.".to_owned())?;
+    let mut matches = items.into_iter().filter(|item| item.path == name);
+    let Some(item) = matches.next() else {
+        return Ok(None);
+    };
+    // Drive represents resolved shortcuts as a composite ID separated by a tab.
+    if matches.next().is_some() || !item.is_dir || !valid_id(&item.id)
+        || item.mime_type == "application/vnd.google-apps.shortcut"
+    {
+        return Err(format!("The remote {name} must be a unique folder with a verifiable ID."));
+    }
+    Ok(Some(item.id))
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OAuthIdentity {
+    provider: String,
+    base: String,
+    principal: String,
+    snippit: String,
+    clips: String,
+}
+
+impl OAuthIdentity {
+    const PREFIX: &'static str = "oauth:v1:";
+
+    pub(crate) fn new(provider: &str, base: Option<&str>, principal: String, snippit: String, clips: String) -> Self {
+        let base = base.unwrap_or("").trim_matches('/');
+        Self {
+            provider: provider.to_owned(),
+            base: if provider == "dropbox" { base.to_lowercase() } else { base.to_owned() },
+            principal,
+            snippit,
+            clips,
+        }
+    }
+
+    pub(crate) fn key(&self) -> Result<String, String> {
+        serde_json::to_string(self)
+            .map(|json| format!("{}{json}", Self::PREFIX))
+            .map_err(|_| "Could not encode the verified storage identity.".into())
+    }
+
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        serde_json::from_str(key.strip_prefix(Self::PREFIX)?).ok()
+    }
+
+    pub(crate) fn confirm_saved_key(&self, saved: Option<&str>) -> Result<String, String> {
+        let current = self.key()?;
+        if saved.and_then(Self::from_key).is_some() && saved != Some(&current) {
+            return Err(
+                "The storage account or backup folder changed. Reconnect to confirm the new target."
+                    .into(),
+            );
+        }
+        Ok(current)
+    }
+
+    pub(crate) fn same_target_other_principal(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.snippit == other.snippit
+            && self.principal != other.principal
+    }
+}
+
 pub fn copyto_args(config_path: &Path, local: &str, remote: &str) -> Vec<String> {
     let mut args = base_args(config_path);
     args.extend(["copyto".into(), local.into(), remote.into()]);
@@ -133,32 +274,76 @@ pub fn deletefile_args(config_path: &Path, remote: &str) -> Vec<String> {
 }
 
 #[derive(Debug, Deserialize)]
-struct LsJsonEntry {
+pub(crate) struct LsJsonEntry {
     #[serde(rename = "Path")]
-    path: String,
+    pub(crate) path: String,
     #[serde(rename = "Size")]
-    size: i64,
+    pub(crate) size: i64,
     #[serde(rename = "ModTime")]
     mod_time: String,
     #[serde(rename = "IsDir", default)]
     is_dir: bool,
+    #[serde(rename = "Hashes", default)]
+    pub(crate) hashes: std::collections::HashMap<String, String>,
+}
+
+pub(crate) fn reconciliation_checksum<'a>(
+    provider: &str,
+    rel: &str,
+    size: u64,
+    entries: &'a [LsJsonEntry],
+) -> Option<(&'static str, &'a str)> {
+    let [entry] = entries else {
+        return None;
+    };
+    if entry.path != rel || u64::try_from(entry.size).ok() != Some(size) {
+        return None;
+    }
+    for &hash_type in reconciliation_hash_types(provider) {
+        let (name, len) = match hash_type {
+            "sha1" => ("SHA-1", 40),
+            "md5" => ("MD5", 32),
+            "dropbox" => ("DropboxHash", 64),
+            _ => continue,
+        };
+        if let Some((_, value)) = entry.hashes.iter().find(|(kind, value)| {
+            (kind.eq_ignore_ascii_case(hash_type) || kind.eq_ignore_ascii_case(name))
+                && value.len() == len
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return Some((hash_type, value));
+        }
+    }
+    None
+}
+
+pub(crate) fn file_listing(json: &str) -> Result<Vec<LsJsonEntry>, String> {
+    let entries: Vec<LsJsonEntry> =
+        serde_json::from_str(json).map_err(|e| format!("bad lsjson output: {e}"))?;
+    Ok(entries.into_iter().filter(|entry| !entry.is_dir).collect())
 }
 
 /// Parses `rclone lsjson -R --files-only` output. ModTime is RFC3339; parse
 /// the "YYYY-MM-DDTHH:MM:SS" prefix manually (UTC assumed, fractional seconds
 /// and offsets after the seconds field are ignored) to avoid a chrono dep.
 pub fn parse_lsjson(json: &str) -> Result<Vec<RemoteFile>, String> {
-    let entries: Vec<LsJsonEntry> =
-        serde_json::from_str(json).map_err(|e| format!("bad lsjson output: {e}"))?;
-    Ok(entries
+    Ok(file_listing(json)?
         .into_iter()
-        .filter(|e| !e.is_dir)
         .map(|e| RemoteFile {
             path: e.path,
             size: e.size.max(0) as u64,
             mod_time: rfc3339_to_unix(&e.mod_time),
         })
         .collect())
+}
+
+pub fn contains_recording(json: &str, provider: &str, relative: &str) -> Result<bool, String> {
+    let files = file_listing(json)?;
+    if provider == "dropbox" {
+        let relative = relative.to_lowercase();
+        return Ok(files.into_iter().any(|entry| entry.path.to_lowercase() == relative));
+    }
+    Ok(files.into_iter().any(|entry| entry.path == relative))
 }
 
 /// Minimal RFC3339 → unix seconds (UTC). Parses the date/time prefix
@@ -267,6 +452,48 @@ mod tests {
     use std::path::Path;
 
     fn cfg() -> &'static Path { Path::new("/cfg/rclone.conf") }
+
+    #[test]
+    fn account_and_both_folders_bind_the_storage_identity() {
+        let account = account_id("drive", r#"{"provider":"drive","account_id":"user-a"}"#).unwrap();
+        let parent = folder_id(r#"[{"Path":"Snippit","IsDir":true,"ID":"parent"}]"#, "Snippit")
+            .unwrap().unwrap();
+        let clips = folder_id(r#"[{"Path":"Clips","IsDir":true,"ID":"clips"}]"#, "Clips")
+            .unwrap().unwrap();
+        let identity = OAuthIdentity::new("drive", Some("/archive/"), account, parent, clips);
+        let same = OAuthIdentity::new("drive", Some("archive"), "user-a".into(), "parent".into(), "clips".into());
+        let replaced = OAuthIdentity::new("drive", Some("archive"), "user-a".into(), "parent".into(), "new-clips".into());
+        let shared = OAuthIdentity::new("drive", None, "user-b".into(), "parent".into(), "clips".into());
+        let key = identity.key().unwrap();
+        assert_eq!(key, same.key().unwrap());
+        assert_ne!(key, replaced.key().unwrap());
+        assert_eq!(same.confirm_saved_key(Some(&key)).unwrap(), key);
+        assert!(replaced.confirm_saved_key(Some(&key)).is_err());
+        assert!(shared.confirm_saved_key(Some(&key)).is_err());
+        assert!(identity.same_target_other_principal(&shared));
+        assert!(OAuthIdentity::from_key(&key).is_some());
+        assert!(OAuthIdentity::from_key("drive:690b4df5-f1c7-4f4f-91af-3699988289fc").is_none());
+    }
+
+    #[test]
+    fn incomplete_identity_probes_fail_closed() {
+        for json in [
+            r#"{"provider":"drive","account_id":""}"#,
+            r#"{"provider":"dropbox","account_id":"other-provider"}"#,
+            r#"{"provider":"drive","account_id":"user","email":"unused"}"#,
+        ] {
+            assert!(account_id("drive", json).is_err());
+        }
+        for json in [
+            r#"[{"Path":"Clips","IsDir":true}]"#,
+            r#"[{"Path":"Clips","IsDir":false,"ID":"file"}]"#,
+            r#"[{"Path":"Clips","IsDir":true,"ID":"real\tshortcut"}]"#,
+            r#"[{"Path":"Clips","IsDir":true,"ID":"one"},{"Path":"Clips","IsDir":true,"ID":"two"}]"#,
+        ] {
+            assert!(folder_id(json, "Clips").is_err(), "{json}");
+        }
+        assert_eq!(folder_id("[]", "Clips").unwrap(), None);
+    }
 
     #[test]
     fn base_args_pin_config_and_noninteractive_flags() {

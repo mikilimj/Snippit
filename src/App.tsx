@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
-import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, getAppRoot, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type Folder, type TrackConfig, type SetupResult } from "./api";
-import { editClipFile, hasOriginalClip, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay } from "./api";
-import { newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
+import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictPreview, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
+import { editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove } from "./api";
+import { createLibraryRequestGate, newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
 import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
-import { previewPath, shouldTryProxy } from "./preview";
+import { claimPreviewRetry, previewPath, shouldTryProxy } from "./preview";
 import { ChunkedAudioEngine } from "./audioEngine";
-import { moveSegment, removeSegment, toBackendSegments, type SequenceSegment } from "./sequence";
+import { moveSegment, remapSegments, removeSegment, toBackendSegments, type SequenceSegment } from "./sequence";
 import { isCustomSelectionValid, resolveTargetMb } from "./exportOptions";
 import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
@@ -20,6 +20,7 @@ import { SyncDiffModal } from "./SyncDiffModal";
 import AddClipsDialog from "./AddClipsDialog";
 import LibraryGrid from "./LibraryGrid";
 import AudioPanel from "./AudioPanel";
+import { reconcileMix, type MixSnapshot } from "./mixer";
 import ExportControls from "./ExportControls";
 import SequencePanel from "./SequencePanel";
 import { useDialogFocus } from "./useDialogFocus";
@@ -74,7 +75,7 @@ function App() {
   const [exportMode, setExportMode] = useState<ExportMode>("fast");
   const [exporting, setExporting] = useState(false);
   const [fileEdit, setFileEdit] = useState<"trim" | "restore" | null>(null);
-  const [originalAvailable, setOriginalAvailable] = useState(false);
+  const [originalStatus, setOriginalStatus] = useState<"restore" | "recover" | null>(null);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   // Light timeline (spec §4.3): an ordered list of trimmed segments + optional music.
   const [segments, setSegments] = useState<SequenceSegment[]>([]);
@@ -105,8 +106,14 @@ function App() {
   const [appRoot, setAppRoot] = useState<string | null | undefined>(undefined);
 
   // ── Multi-track audio state ──────────────────────────────────────────────────
+  const [strictPreviewMix, setStrictPreviewMix] = useState(false);
+  const [changedStreams, setChangedStreams] = useState<number[]>([]);
   const [trackConfigs, setTrackConfigs] = useState<TrackConfig[]>([]);
-  const [audioTrackPaths, setAudioTrackPaths] = useState<string[]>([]);
+  const [audioTrackPaths, setAudioTrackPaths] = useState<PreviewAudioTrack[]>([]);
+  const [audioFailures, setAudioFailures] = useState<Record<number, string>>({});
+  const [rebuildingAudio, setRebuildingAudio] = useState<number[]>([]);
+  const previewRetries = useRef(new Set<string>());
+  const [videoRebuild, setVideoRebuild] = useState(0);
   const [audioReady, setAudioReady] = useState(false);
   const [audioPreparingMsg, setAudioPreparingMsg] = useState<string | null>(null);
   // Video-only remux of the active preview source; loaded once the audio engine
@@ -144,10 +151,10 @@ function App() {
   const indexedPath = openRow && openRow.id > 0 ? openRow.path : null;
   useEffect(() => {
     let active = true;
-    setOriginalAvailable(false);
+    setOriginalStatus(null);
     if (indexedPath && !fileEdit) {
-      hasOriginalClip(indexedPath).then(available => {
-        if (active) setOriginalAvailable(available);
+      clipOriginalStatus(indexedPath).then(available => {
+        if (active) setOriginalStatus(available);
       }).catch(err => {
         if (active) setError(String(err));
       });
@@ -167,13 +174,32 @@ function App() {
     getAppRoot()
       .then(setAppRoot)
       .catch(() => setAppRoot(null));
+    void libraryRecoveryWarnings().then(warnings => {
+      if (warnings.length) setGridNotice(warnings.join(" "));
+    }).catch(err => setGridNotice(String(err)));
   }, []);
+
+  const [viewRequests] = useState(createLibraryRequestGate);
+  const [folderRequests] = useState(createLibraryRequestGate);
+  const currentLibrary = useRef({ root: appRoot, view: activeView });
+
+  useLayoutEffect(() => {
+    currentLibrary.current = { root: appRoot, view: activeView };
+    return () => viewRequests.invalidate();
+  }, [appRoot, activeView, viewRequests]);
+
+  useLayoutEffect(() => () => folderRequests.invalidate(), [appRoot, folderRequests]);
 
   // Fetch the clips for the given filter view from the backend. Each view maps
   // to a dedicated query so folder/unsorted membership stays server-authoritative.
-  async function loadView(view: LibraryView) {
-    setLibraryState("loading");
-    setLibraryError(null);
+  async function loadView(showLoading = true) {
+    const { root, view } = currentLibrary.current;
+    if (typeof root !== "string") return;
+    const isCurrent = viewRequests.begin();
+    if (showLoading) {
+      setLibraryState("loading");
+      setLibraryError(null);
+    }
     try {
       let rows: ClipRow[];
       switch (view.kind) {
@@ -190,9 +216,12 @@ function App() {
           rows = await listClipsInFolder(view.id);
           break;
       }
+      if (!isCurrent()) return;
       setLibrary(rows);
+      setLibraryError(null);
       setLibraryState("ready");
     } catch (err) {
+      if (!isCurrent()) return;
       console.error("Failed to load library view:", err);
       setLibraryError(String(err));
       setLibraryState("error");
@@ -203,14 +232,16 @@ function App() {
   // the user switches views.
   useEffect(() => {
     if (typeof appRoot !== "string") return;
-    loadView(activeView);
+    loadView();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appRoot, activeView]);
 
   function refreshFolders() {
+    if (typeof currentLibrary.current.root !== "string") return;
+    const isCurrent = folderRequests.begin();
     listFolders()
-      .then(setFolders)
-      .catch(err => console.error("Failed to load folders:", err));
+      .then(rows => { if (isCurrent()) setFolders(rows); })
+      .catch(err => { if (isCurrent()) console.error("Failed to load folders:", err); });
   }
 
   // Load the virtual folders once setup is configured.
@@ -219,43 +250,53 @@ function App() {
     refreshFolders();
   }, [appRoot]);
 
-  // Auto-import: the Rust watcher emits `clip-added` for each new/updated clip
-  // it ingests. A fresh clip is unsorted and not a favorite, so only merge it
-  // into views where it belongs (All / Unsorted); other views ignore it.
+  // Treat watcher events as invalidations. Only the current backend query can
+  // tell whether the changed row belongs in this view.
   useEffect(() => {
     if (typeof appRoot !== "string") return;
-    const unlisten = listen<ClipRow>("clip-added", e => {
-      if (!newClipBelongsInView(activeView)) return;
-      const row = e.payload;
-      setLibrary(prev => upsertByCapture(prev, row));
-    });
+    let active = true;
+    const unlisten = listen("clip-added", () => { if (active) void loadView(false); });
     return () => {
+      active = false;
       unlisten.then(f => f());
     };
-  }, [appRoot, activeView]);
+  }, [appRoot]);
 
   // "Delete from server" enablement: which provider is connected, and which
   // clips sync_state records as uploaded. Refreshed on every sync-status
   // transition, since finished uploads grow the synced set.
   useEffect(() => {
     if (typeof appRoot !== "string") return;
-    let stale = false;
-    const refresh = () => {
-      storageStatus()
-        .then(s => {
-          if (!stale) setStorageProvider(s.provider);
-        })
-        .catch(() => {});
-      storageSyncedRelNames()
-        .then(rels => {
-          if (!stale) setSyncedRels(new Set(rels));
-        })
-        .catch(() => {});
-    };
-    refresh();
-    const unlisten = listen("sync-status", refresh);
+    let request = 0;
+    async function refresh() {
+      const current = ++request;
+      try {
+        const status = await storageStatus();
+        if (current !== request) return;
+        setStorageProvider(status.ready ? status.provider : null);
+        if (!status.ready) setDiffOpen(false);
+        const rels = status.ready ? await storageSyncedRelNames() : [];
+        if (current === request) setSyncedRels(new Set(rels));
+      } catch {
+        if (current !== request) return;
+        setStorageProvider(null);
+        setDiffOpen(false);
+        setSyncedRels(new Set());
+      }
+    }
+    void refresh();
+    const unlisten = listen<StorageStatus>("sync-status", ({ payload }) => {
+      if (!payload.ready) {
+        request++;
+        setStorageProvider(null);
+        setSyncedRels(new Set());
+        setDiffOpen(false);
+        return;
+      }
+      void refresh();
+    });
     return () => {
-      stale = true;
+      request++;
       unlisten.then(f => f());
     };
   }, [appRoot]);
@@ -264,15 +305,18 @@ function App() {
   // view and the folder list when the backend signals it changed.
   useEffect(() => {
     if (typeof appRoot !== "string") return;
+    let active = true;
     const unlisten = listen("library-changed", () => {
-      loadView(activeView);
+      if (!active) return;
+      void loadView(false);
       refreshFolders();
     });
     return () => {
+      active = false;
       unlisten.then(f => f());
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appRoot, activeView]);
+  }, [appRoot]);
 
   // Until Web Audio takes over, apply the transport to the element itself.
   // Source swaps remount it even if neither volume nor mute changed.
@@ -280,8 +324,8 @@ function App() {
     const video = videoRef.current;
     if (!video) return;
     video.volume = masterVolume;
-    video.muted = audioReady || masterMuted || masterVolume === 0;
-  }, [audioReady, masterMuted, masterVolume, path, proxyPath, videoOnlyPath]);
+    video.muted = strictPreviewMix || audioReady || masterMuted || masterVolume === 0;
+  }, [strictPreviewMix, audioReady, masterMuted, masterVolume, path, proxyPath, videoOnlyPath]);
 
   // Apply the transport bar's master volume to the live engine (and remember it
   // for engines built later, i.e. the next clip).
@@ -322,11 +366,21 @@ function App() {
       const cfg = trackConfigsRef.current[i];
       return (cfg?.enabled ?? true) ? (cfg?.volume ?? 1) : 0;
     });
+    const generation = previewGeneration.current;
     const engine = new ChunkedAudioEngine(
       ctx,
       audioTrackPaths,
       meta?.durationSecs ?? 0,
-      initialGains
+      initialGains,
+      (track, chunk, error) => {
+        if (generation !== previewGeneration.current) return;
+        const stream = meta?.audioTracks[track]?.index;
+        setAudioFailures(prev => ({ ...prev, [track]: `Stream ${stream ?? track + 1}, audio chunk ${chunk + 1}: ${error}` }));
+      },
+      track => {
+        if (generation !== previewGeneration.current) return;
+        setAudioFailures(prev => Object.fromEntries(Object.entries(prev).filter(([index]) => Number(index) !== track)));
+      },
     );
     engineRef.current = engine;
     engine.setMasterGain(masterGainRef.current);
@@ -384,7 +438,7 @@ function App() {
   // where no slider can reach it — so once Web Audio owns playback, force it back.
   function onVideoVolumeChange() {
     const v = videoRef.current;
-    if (v && audioReady && !v.muted) {
+    if (v && (audioReady || strictPreviewMix) && !v.muted) {
       v.muted = true;
     }
   }
@@ -420,18 +474,38 @@ function App() {
   function handleVideoError(e: React.SyntheticEvent<HTMLVideoElement>) {
     if (e.currentTarget !== videoRef.current) return;
     const err = e.currentTarget.error;
-    // A failing video-only remux is not a codec problem — the same streams just
-    // played from the previous source. Drop back to it and don't retry.
     if (videoOnlyPath) {
-      videoOnlyFailedRef.current = true;
       swappingRef.current = false;
-      // If the remux died before loadedmetadata, the pre-swap snapshot is still
-      // pending — keep it rather than the dead element's zeroed clock.
       if (!restoreAfterSwapRef.current) {
         const v = videoRef.current;
         restoreAfterSwapRef.current = v ? { time: v.currentTime, paused: v.paused } : null;
       }
+      setPreparedVideoOnly(null);
       setVideoOnlyPath(null);
+      videoOnlyFailedRef.current = true;
+      if (claimPreviewRetry(previewRetries.current, videoOnlyPath)) {
+        const generation = previewGeneration.current;
+        void evictPreview(videoOnlyPath).then(() => {
+          if (generation !== previewGeneration.current) return;
+          videoOnlyFailedRef.current = false;
+          setVideoRebuild(value => value + 1);
+        }).catch(() => { /* Keep playing the previous source. */ });
+      }
+      return;
+    }
+    if (path && proxyPath && claimPreviewRetry(previewRetries.current, proxyPath)) {
+      const generation = previewGeneration.current;
+      setProxyStatus("Rebuilding the compatible preview…");
+      void evictPreview(proxyPath).then(() => ensureProxy(path)).then(rebuilt => {
+        if (generation !== previewGeneration.current) return;
+        setProxyPath(rebuilt);
+        setProxyStatus(null);
+        videoRef.current?.load();
+      }).catch(error => {
+        if (generation !== previewGeneration.current) return;
+        setProxyStatus(null);
+        setVideoError(`Couldn't rebuild the preview: ${error}`);
+      });
       return;
     }
     if (path && shouldTryProxy(proxyPath)) {
@@ -457,11 +531,35 @@ function App() {
     );
   }
 
+  async function retryPreviewTrack(track: number) {
+    if (!path || !meta) return;
+    const source = audioTrackPaths[track];
+    const stream = meta.audioTracks[track];
+    if (!source || !stream || !claimPreviewRetry(previewRetries.current, source.path)) return;
+    const generation = previewGeneration.current;
+    const engine = engineRef.current;
+    setRebuildingAudio(prev => [...prev, track]);
+    try {
+      await evictPreview(source.path);
+      const [replacement] = await prepareAudioTracks(path, [stream.index]);
+      if (generation === previewGeneration.current && engine === engineRef.current) {
+        engine?.retryTrack(track, replacement);
+      }
+    } catch (error) {
+      if (generation === previewGeneration.current) {
+        setAudioFailures(prev => ({ ...prev, [track]: `Stream ${stream.index} could not be rebuilt: ${error}` }));
+      }
+    } finally {
+      if (generation === previewGeneration.current) setRebuildingAudio(prev => prev.filter(index => index !== track));
+    }
+  }
+
   // ── Per-track config update: applies immediately to the engine's gain node ────
   function updateTrackConfig(i: number, patch: Partial<TrackConfig>) {
     setTrackConfigs(prev => {
       const next = prev.map((c, idx) => idx === i ? { ...c, ...patch } : c);
       const cfg = next[i];
+      trackConfigsRef.current = next;
       engineRef.current?.setTrackGain(i, cfg.enabled ? cfg.volume : 0);
       return next;
     });
@@ -490,7 +588,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [meta, path, proxyPath]);
+  }, [meta, path, proxyPath, videoRebuild]);
 
   // Apply the prepared remux only once the engine owns audio — swapping earlier
   // would silence the clip (the remux has no audio to fall back on).
@@ -624,6 +722,7 @@ function App() {
 
   // ── Export ────────────────────────────────────────────────────────────────────
   async function doExport() {
+    if (changedStreams.length) return;
     if (!path || inPoint === null || outPoint === null) {
       setStatus("Set In and Out first.");
       return;
@@ -668,6 +767,7 @@ function App() {
 
   // ── Sequence (light timeline) + music ─────────────────────────────────────────
   function addToSequence() {
+    if (changedStreams.length) return;
     if (!path || inPoint === null || outPoint === null) {
       setStatus("Set In and Out before adding to the sequence.");
       return;
@@ -749,7 +849,14 @@ function App() {
     // Reset audio state for the new clip
     setAudioReady(false);
     setAudioTrackPaths([]);
+    setAudioFailures({});
+    setRebuildingAudio([]);
+    previewRetries.current.clear();
+    setVideoRebuild(0);
     setTrackConfigs([]);
+    trackConfigsRef.current = [];
+    setChangedStreams([]);
+    setStrictPreviewMix(false);
     setAudioPreparingMsg(null);
     setVideoOnlyPath(null);
     setPreparedVideoOnly(null);
@@ -776,7 +883,7 @@ function App() {
     setMeta(null);
   }
 
-  async function openClip(p: string) {
+  async function openClip(p: string, indexed?: ClipRow, mix?: MixSnapshot) {
     // The <video> is keyed by path, so React replaces the element — but the old
     // element's GStreamer pipeline (and its HTTP connection) would linger until
     // GC. Kill it now, same reasoning as teardownAudio. Skipped when re-opening
@@ -789,8 +896,13 @@ function App() {
     }
 
     resetPreview();
+    if (mix) {
+      if (v) v.muted = true;
+      setStrictPreviewMix(true);
+    }
     const generation = previewGeneration.current;
     setPath(p);
+    setOpenRow(indexed ?? null);
     setMeta(null);
 
     try {
@@ -809,12 +921,12 @@ function App() {
           if (generation !== previewGeneration.current) return;
           // The popup header reads (and renames) this row's display name.
           setOpenRow(row);
-          if (!newClipBelongsInView(activeView)) return;
-          setLibrary(prev => upsertByCapture(prev, row));
+          void loadView(false);
         })
         .catch(err => {
           if (generation !== previewGeneration.current) return;
           console.error("Failed to add clip to library:", err);
+          if (indexed) return;
           // In-session stand-in for the row the backend would have returned. Its
           // sort key must match the backend's `COALESCE(captured_at, file_mtime)`
           // so the clip lands where a reload would put it.
@@ -838,21 +950,17 @@ function App() {
           };
           // Still nameable in the popup, it just won't survive a restart.
           setOpenRow(fallback);
-          if (!newClipBelongsInView(activeView)) return;
+          if (!newClipBelongsInView(currentLibrary.current.view)) return;
           setLibrary(prev =>
             prev.some(e => e.path === p) ? prev : upsertByCapture(prev, fallback),
           );
         });
 
+      const { configs, changed } = reconcileMix(m.audioTracks, mix);
+      trackConfigsRef.current = configs;
+      setTrackConfigs(configs);
+      setChangedStreams(changed);
       if (m.audioTracks.length > 0) {
-        const configs: TrackConfig[] = m.audioTracks.map(t => ({
-          streamIndex: t.index,
-          enabled: true,
-          volume: 1.0,
-        }));
-        setTrackConfigs(configs);
-        trackConfigsRef.current = configs;
-
         setAudioPreparingMsg("Extracting audio tracks…");
         const indices = m.audioTracks.map(t => t.index);
         prepareAudioTracks(p, indices)
@@ -876,6 +984,8 @@ function App() {
   async function changeClipFile(range: [number, number] | null) {
     if (!path || !indexedPath || fileEdit || exporting) return;
     const queued = segments.some(segment => segment.path === path);
+    const generation = previewGeneration.current;
+    const mix = meta ? { tracks: meta.audioTracks, configs: trackConfigsRef.current.map(config => ({ ...config })) } : undefined;
     const prompt = range
       ? "Save this trim to the existing file? Snippit keeps the original beside the clip. All tracks are copied as-is, so the cut can land on nearby keyframes."
       : "Restore the original file and discard the saved trim?";
@@ -885,7 +995,7 @@ function App() {
         title: range ? "Save trim to file" : "Restore original",
         okLabel: range ? "Save trim" : "Restore",
       });
-      if (!confirmed) return;
+      if (!confirmed || generation !== previewGeneration.current) return;
 
       setFileEdit(range ? "trim" : "restore");
       setError(null);
@@ -898,11 +1008,33 @@ function App() {
       }
       const warning = await editClipFile(path, range);
       if (queued) setSegments(prev => prev.filter(segment => segment.path !== path));
-      await openClip(path);
+      if (generation !== previewGeneration.current) return;
+      await openClip(path, openRow ?? undefined, mix);
       if (warning) setError(warning);
       else setStatus(range ? "Trim saved to file." : "Original restored.");
     } catch (e) {
       setError(String(e));
+    } finally {
+      setFileEdit(null);
+    }
+  }
+
+  async function recoverOriginalCopy() {
+    if (!indexedPath || fileEdit || exporting) return;
+    const generation = previewGeneration.current;
+    const defaultPath = indexedPath.replace(/(\.[^.\\/]+)$/, " (recovered)$1");
+    const destination = await save({ defaultPath });
+    if (!destination || generation !== previewGeneration.current) return;
+    setFileEdit("restore");
+    setError(null);
+    try {
+      const row = await recoverClipOriginal(indexedPath, destination);
+      if (generation === previewGeneration.current) {
+        await openClip(row.path, row);
+        setStatus(`Recovered a copy at ${row.path}.`);
+      }
+    } catch (error) {
+      if (generation === previewGeneration.current) setError(String(error));
     } finally {
       setFileEdit(null);
     }
@@ -917,17 +1049,18 @@ function App() {
     }
   }
 
-  async function confirmDeleteClip(mode: DeleteMode) {
+  async function confirmDeleteClip(mode: DeleteMode, original: string | null) {
     const entry = deleteTarget;
     if (!entry) return;
     setDeleteTarget(null);
     try {
-      if (mode === "file") await deleteClipFile(entry.id, entry.path);
+      if (mode === "file") await deleteClipFile(entry.id, entry.path, original);
       else if (entry.id >= 0) await removeFromLibrary(entry.id);
       setLibrary(prev => prev.filter(x => x.id !== entry.id));
+      void loadView(false);
     } catch (err) {
       setGridNotice(String(err));
-      loadView(activeView);
+      loadView();
     }
   }
 
@@ -939,9 +1072,10 @@ function App() {
     if (entry.id < 0) return; // in-session-only fallback row, nothing to persist
     try {
       await setClipFavorite(entry.id, favorite);
+      void loadView(false);
     } catch (err) {
       console.error("Failed to set favorite:", err);
-      loadView(activeView); // reconcile with the source of truth
+      loadView(); // reconcile with the source of truth
     }
   }
 
@@ -969,14 +1103,15 @@ function App() {
     if (id < 0) return;
     try {
       await renameLibraryClip(id, name);
+      void loadView(false);
     } catch (err) {
       if (openRow?.id === id) {
-        setOpenRow(openRow);
+        setOpenRow(current => current?.id === id ? { ...current, displayName: openRow.displayName } : current);
         setError(String(err));
       } else {
         setGridNotice(String(err));
       }
-      loadView(activeView);
+      loadView();
     }
   }
 
@@ -997,10 +1132,7 @@ function App() {
   async function addToFolder(clipId: number, folderId: number) {
     try {
       await addClipToFolder(clipId, folderId);
-      // In the Unsorted view the clip has just left this filter.
-      if (activeView.kind === "unsorted") {
-        setLibrary(prev => prev.filter(c => c.id !== clipId));
-      }
+      void loadView(false);
     } catch (err) {
       console.error("Failed to add clip to folder:", err);
     }
@@ -1012,9 +1144,10 @@ function App() {
     setLibrary(prev => prev.filter(c => c.id !== clipId));
     try {
       await removeClipFromFolder(clipId, folderId);
+      void loadView(false);
     } catch (err) {
       console.error("Failed to remove clip from folder:", err);
-      loadView(activeView);
+      loadView();
     }
   }
 
@@ -1047,7 +1180,8 @@ function App() {
     e.stopPropagation();
     try {
       await deleteFolder(folder.id);
-      setFolders(prev => prev.filter(f => f.id !== folder.id));
+      refreshFolders();
+      void loadView(false);
       setActiveView(prev =>
         prev.kind === "folder" && prev.id === folder.id ? { kind: "all" } : prev
       );
@@ -1055,6 +1189,46 @@ function App() {
       console.error("Failed to delete folder:", err);
     }
   }
+
+  const handleFolderMove = useRef<(result: FolderMove) => void>(() => {});
+  useLayoutEffect(() => {
+    handleFolderMove.current = result => {
+      const moved = new Map(result.movedPaths);
+      setSegments(prev => remapSegments(prev, moved));
+      setMusic(prev => {
+        if (!prev) return prev;
+        const path = moved.get(prev.path);
+        return path === undefined ? prev : { ...prev, path };
+      });
+      setDeleteTarget(prev => {
+        if (!prev) return prev;
+        const path = moved.get(prev.path);
+        return path === undefined ? prev : { ...prev, path };
+      });
+      const next = path === null ? undefined : moved.get(path);
+      if (next !== undefined) {
+        const mix = meta ? { tracks: meta.audioTracks, configs: trackConfigsRef.current } : undefined;
+        void openClip(next, openRow ? { ...openRow, path: next } : undefined, mix);
+      }
+      void loadView(false);
+      refreshFolders();
+      const summary = result.completed
+        ? `Moved the watched folder to ${result.newRoot}.`
+        : `${result.cancelled ? "Move cancelled." : "Move stopped."} ${moved.size} files moved.`;
+      setGridNotice([summary, result.warning, result.watcherWarning].filter(Boolean).join(" "));
+    };
+  });
+
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen<FolderMove>("folder-moved", event => {
+      if (active) handleFolderMove.current(event.payload);
+    });
+    return () => {
+      active = false;
+      unlisten.then(f => f());
+    };
+  }, []);
 
   // ── Render ──────────────────────────────────────────────────────────────────
   if (appRoot === undefined) {
@@ -1091,7 +1265,7 @@ function App() {
       {diffOpen && (
         <SyncDiffModal
           onClose={() => setDiffOpen(false)}
-          onImported={() => loadView(activeView)}
+          onImported={() => loadView()}
           library={library}
           mediaEndpoint={mediaEndpoint}
         />
@@ -1101,7 +1275,7 @@ function App() {
         library={library}
         loading={libraryState === "loading"}
         error={libraryError}
-        onRetry={() => loadView(activeView)}
+        onRetry={() => loadView()}
         folders={folders}
         activeView={activeView}
         onSelectView={setActiveView}
@@ -1112,7 +1286,7 @@ function App() {
         onCreateFolder={createFolderClick}
         onCancelCreateFolder={cancelFolderCreation}
         onStartCreateFolder={() => setCreatingFolder(true)}
-        onOpenClip={openClip}
+        onOpenClip={row => void openClip(row.path, row)}
         onToggleFavorite={toggleFavorite}
         onAddToFolder={addToFolder}
         onRemoveFromCurrentFolder={removeFromCurrentFolder}
@@ -1208,7 +1382,7 @@ function App() {
                     ref={videoRef}
                     key={`${previewGeneration.current}:${previewPath(path, proxyPath, videoOnlyPath)}`}
                     src={fileEdit ? undefined : mediaUrl(mediaEndpoint, previewPath(path, proxyPath, videoOnlyPath))}
-                    muted={audioReady || masterMuted || masterVolume === 0}
+                    muted={strictPreviewMix || audioReady || masterMuted || masterVolume === 0}
                     preload="metadata"
                     className="video-player"
                     draggable={false}
@@ -1301,9 +1475,9 @@ function App() {
               <div className="clip-edit-pane">
                 {error && <div className="msg-error">{error}</div>}
 
-                {indexedPath && meta && (
+                {indexedPath && (
                   <div className="trim-controls">
-                    <button
+                    {meta && <button
                       className="btn-cancel"
                       disabled={exporting || fileEdit !== null || inPoint === null || outPoint === null
                         || (inPoint === 0 && outPoint === meta.durationSecs)}
@@ -1312,17 +1486,23 @@ function App() {
                       }}
                     >
                       Save trim to file
-                    </button>
-                    {originalAvailable && (
+                    </button>}
+                    {originalStatus && (
                       <button className="btn-cancel" disabled={exporting || fileEdit !== null}
-                        onClick={() => void changeClipFile(null)}>
-                        Restore original
+                        onClick={() => originalStatus === "restore" && meta ? void changeClipFile(null) : void recoverOriginalCopy()}>
+                        {originalStatus === "restore" && meta ? "Restore original" : "Recover original to a new file"}
                       </button>
                     )}
                     {fileEdit && <span role="status">{fileEdit === "trim" ? "Saving trim…" : "Restoring original…"}</span>}
                   </div>
                 )}
 
+                {changedStreams.length > 0 && (
+                  <div className="msg-warn" role="status">
+                    Review the mix for changed streams {changedStreams.join(", ")}. Unmatched tracks start muted.
+                    <button className="btn-sm" onClick={() => setChangedStreams([])}>Use this mix</button>
+                  </div>
+                )}
                 <ExportControls
                   tracks={trackConfigs}
                   inPoint={inPoint}
@@ -1335,6 +1515,7 @@ function App() {
                   onModeChange={setExportMode}
                   exporting={exporting}
                   editingFile={fileEdit !== null}
+                  mixNeedsReview={changedStreams.length > 0}
                   onExport={doExport}
                   onCancel={cancelExportClick}
                 />
@@ -1368,6 +1549,20 @@ function App() {
                   </div>
                 )}
 
+                {Object.entries(audioFailures).filter(([i]) => {
+                  const config = trackConfigs[Number(i)];
+                  return config?.enabled && config.volume > 0;
+                }).map(([i, warning]) => (
+                  <div key={i} className="msg-warn" role="status">
+                    {warning}. This track is missing from preview and will still be included in export.
+                    <button className="btn-sm" onClick={() => updateTrackConfig(Number(i), { enabled: false })}>
+                      Mute track
+                    </button>
+                    <button className="btn-sm"
+                      disabled={rebuildingAudio.includes(Number(i)) || previewRetries.current.has(audioTrackPaths[Number(i)]?.path)}
+                      onClick={() => void retryPreviewTrack(Number(i))}>Retry preview</button>
+                  </div>
+                ))}
                 {meta && (
                   <AudioPanel
                     meta={meta}
@@ -1383,7 +1578,7 @@ function App() {
                   musicName={music ? basename(music.path) : ""}
                   exporting={exporting}
                   editingFile={fileEdit !== null}
-                  canAddClip={!fileEdit && inPoint !== null && outPoint !== null}
+                  canAddClip={!fileEdit && changedStreams.length === 0 && inPoint !== null && outPoint !== null}
                   onAddClip={addToSequence}
                   onPickMusic={pickMusic}
                   onMoveSegment={(index, direction) =>

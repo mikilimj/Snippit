@@ -1,3 +1,4 @@
+import { canFetchAudioChunk } from "./audioChunks";
 import { describe, expect, it } from "vitest";
 import {
   CACHED_CHUNKS_PER_TRACK,
@@ -121,4 +122,12 @@ describe("decoded-PCM budget", () => {
       CACHED_CHUNKS_PER_TRACK * CHUNK_SECONDS * FLOAT32_STEREO_48K_BYTES_PER_SECOND;
     expect(trackBytes).toBeLessThanOrEqual(8 * 1024 * 1024);
   });
+});
+
+it("stops a failed stream and ignores a short stream after its natural end", () => {
+  expect(canFetchAudioChunk(0, 0.3, false, true)).toBe(true);
+  expect(canFetchAudioChunk(1, 0.3, false, true)).toBe(false);
+  expect(canFetchAudioChunk(0, 10, true, true)).toBe(false);
+  expect(canFetchAudioChunk(0, 10, false, false)).toBe(false);
+  expect(canFetchAudioChunk(0, 10, false, true)).toBe(true);
 });

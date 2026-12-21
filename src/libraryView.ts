@@ -78,3 +78,17 @@ export function captureLabel(row: ClipRow): string | null {
     day: "numeric",
   });
 }
+
+/** Invalidation and fresh requests both retire every earlier result. */
+export function createLibraryRequestGate() {
+  let latest = 0;
+  return {
+    begin() {
+      const id = ++latest;
+      return () => id === latest;
+    },
+    invalidate() {
+      latest++;
+    },
+  };
+}

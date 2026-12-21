@@ -15,7 +15,7 @@ fn main() {
         } else {
             ""
         };
-        for name in ["ffmpeg", "ffprobe", "rclone"] {
+        for name in ["ffmpeg", "ffprobe", "snippit-rclone"] {
             let file = format!("{name}{suffix}");
             fs::rename(staged.join(&file), profile.join(&file))
                 .unwrap_or_else(|e| panic!("Failed to stage {file}: {e}"));

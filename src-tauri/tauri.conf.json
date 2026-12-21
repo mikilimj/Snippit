@@ -37,7 +37,7 @@
     "externalBin": [
       "binaries/ffmpeg",
       "binaries/ffprobe",
-      "binaries/rclone"
+      "binaries/snippit-rclone"
     ],
     "linux": {
       "appimage": {

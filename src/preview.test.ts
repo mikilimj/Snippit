@@ -1,3 +1,4 @@
+import { claimPreviewRetry } from "./preview";
 import { describe, it, expect } from "vitest";
 import { previewPath, shouldTryProxy } from "./preview";
 
@@ -30,4 +31,13 @@ describe("shouldTryProxy", () => {
   it("does not re-proxy when the proxy itself fails (avoids an infinite loop)", () => {
     expect(shouldTryProxy("/cache/proxies/abc.mp4")).toBe(false);
   });
+});
+
+it("gives each generated item one rebuild until the preview changes", () => {
+  const tried = new Set<string>();
+  expect(claimPreviewRetry(tried, "audio-1")).toBe(true);
+  expect(claimPreviewRetry(tried, "audio-1")).toBe(false);
+  expect(claimPreviewRetry(tried, "video-only")).toBe(true);
+  tried.clear();
+  expect(claimPreviewRetry(tried, "audio-1")).toBe(true);
 });

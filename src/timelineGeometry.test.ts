@@ -1,3 +1,4 @@
+import { timeForHandleDrag } from "./timelineGeometry";
 import { describe, expect, it } from "vitest";
 import { SEEK_STEP_SECS_COARSE, timeAtClientX, timeForKey } from "./timelineGeometry";
 
@@ -51,4 +52,15 @@ describe("timeForKey", () => {
     expect(timeForKey("i", 10, DURATION)).toBeNull();
     expect(timeForKey("ArrowRight", 10, 0)).toBeNull();
   });
+});
+
+it("keeps the trim point where the handle was first grabbed", () => {
+  const grip = { pointerId: 7, clientX: 105, time: 900, width: 400 };
+  expect(timeForHandleDrag(grip, 7, 105, 3600)).toBe(900);
+  expect(timeForHandleDrag(grip, 7, 106, 3600)).toBe(909);
+  expect(timeForHandleDrag(grip, 7, 54, 3600)).toBe(441);
+  expect(timeForHandleDrag(grip, 7, -300, 3600)).toBe(0);
+  expect(timeForHandleDrag(grip, 7, 900, 3600)).toBe(3600);
+  expect(timeForHandleDrag(grip, 8, 120, 3600)).toBeNull();
+  expect(timeForHandleDrag({ ...grip, width: 0 }, 7, 106, 3600)).toBeNull();
 });
