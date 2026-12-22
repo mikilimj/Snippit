@@ -197,7 +197,7 @@ fn copy_into_free_name(
         {
             continue;
         }
-        match fs::hard_link(&output, &candidate) {
+        match reversible_trim::publish_unoccupied(&output, &candidate) {
             Ok(()) => {
                 #[cfg(unix)]
                 fs::File::open(clips_dir)?.sync_all()?;

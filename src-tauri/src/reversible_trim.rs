@@ -35,7 +35,7 @@ pub(crate) fn open_staged_for_sync(path: &Path) -> io::Result<File> {
 pub fn is_staged(path: &Path) -> bool {
     path.components().any(|part| {
         let name = part.as_os_str().to_string_lossy();
-        name.starts_with(STAGE_PREFIX) || name.starts_with(crate::cache::PREVIEW_STAGE_PREFIX)
+        name.starts_with(STAGE_PREFIX) || crate::cache::is_preview_stage(&name)
     })
 }
 
@@ -79,6 +79,7 @@ pub fn file_version(meta: &Metadata) -> (u64, Option<std::time::SystemTime>) {
 pub struct StagingDir {
     path: PathBuf,
     retained: bool,
+    preview_owner: Option<File>,
 }
 
 impl StagingDir {
@@ -87,8 +88,14 @@ impl StagingDir {
     }
 
     pub(crate) fn preview(source: &Path) -> io::Result<Self> {
-        let stage = Self::with_prefix(source, crate::cache::PREVIEW_STAGE_PREFIX)?;
-        fs::write(stage.path().join(crate::cache::SCRATCH_MARKER), [])?;
+        let mut stage = Self::with_prefix(source, crate::cache::PREVIEW_STAGE_PREFIX)?;
+        let owner = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(stage.path().join(crate::cache::SCRATCH_MARKER))?;
+        owner.try_lock()?;
+        stage.preview_owner = Some(owner);
         Ok(stage)
     }
 
@@ -101,6 +108,7 @@ impl StagingDir {
         Ok(Self {
             path,
             retained: false,
+            preview_owner: None,
         })
     }
 
@@ -123,6 +131,7 @@ impl StagingDir {
 
 impl Drop for StagingDir {
     fn drop(&mut self) {
+        drop(self.preview_owner.take());
         if !self.retained {
             let _ = fs::remove_dir_all(&self.path);
         }
@@ -205,7 +214,7 @@ impl Publication {
     }
 }
 
-fn publish_unoccupied(staged: &Path, target: &Path) -> io::Result<()> {
+pub(crate) fn publish_unoccupied(staged: &Path, target: &Path) -> io::Result<()> {
     match fs::hard_link(staged, target) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),

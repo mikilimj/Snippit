@@ -32,10 +32,13 @@ fn hash(s: &str) -> bool {
     (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+pub(crate) fn is_preview_stage(name: &str) -> bool {
+    name.strip_prefix(PREVIEW_STAGE_PREFIX)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok().map(|uuid| (id, uuid)))
+        .is_some_and(|(id, uuid)| uuid.hyphenated().to_string() == id)
+}
+
 fn is_scratch_dir(name: &str) -> bool {
-    if let Some(id) = name.strip_prefix(PREVIEW_STAGE_PREFIX) {
-        return uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id);
-    }
     name.strip_prefix("snippit_export_")
         .or_else(|| name.strip_prefix("snippit_import_"))
         .and_then(|s| s.split_once('_'))
@@ -83,7 +86,9 @@ pub fn sweep_dir(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if !is_temp_artifact(name) && !is_scratch_dir(name) {
+        let preview = is_preview_stage(name);
+        let scratch = preview || is_scratch_dir(name);
+        if !is_temp_artifact(name) && !scratch {
             continue;
         }
         // No mtime (vanished, or a future timestamp from a clock jump) => leave it.
@@ -100,13 +105,22 @@ pub fn sweep_dir(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
         let path = entry.path();
         if meta.is_file() && is_temp_artifact(name) {
             removed += usize::from(std::fs::remove_file(path).is_ok());
-        } else if meta.is_dir()
-            && is_scratch_dir(name)
-            && path
-                .join(SCRATCH_MARKER)
-                .symlink_metadata()
-                .is_ok_and(|marker| marker.is_file())
-        {
+        } else if meta.is_dir() && scratch {
+            let marker = path.join(SCRATCH_MARKER);
+            if !marker.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            if preview {
+                let Ok(owner) = std::fs::File::options().read(true).write(true).open(marker) else {
+                    continue;
+                };
+                if owner.try_lock().is_err() {
+                    continue;
+                }
+                // Producers create a new UUID for every run. Only another
+                // sweeper could open this marker after we release the lock.
+                drop(owner);
+            }
             removed += usize::from(std::fs::remove_dir_all(path).is_ok());
         }
     }
@@ -145,22 +159,24 @@ mod tests {
 
         let dir = test_dir("preview-stages");
         let target = dir.join("snippit-a0-deadbeef-fs.m4a");
-        let mut stale = StagingDir::preview(&target).unwrap();
-        let mut fresh = StagingDir::preview(&target).unwrap();
+        let mut abandoned = StagingDir::preview(&target).unwrap();
+        let mut active = StagingDir::preview(&target).unwrap();
         let mut trim = StagingDir::new(&target).unwrap();
         let unmarked = dir.join(format!("{PREVIEW_STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
         fs::create_dir(&unmarked).unwrap();
-        for stage in [&mut stale, &mut fresh, &mut trim] {
+        for stage in [&mut abandoned, &mut active, &mut trim] {
             fs::write(stage.output(&target), b"partial preview").unwrap();
             stage.retain();
         }
 
+        let abandoned_path = abandoned.path().to_owned();
+        drop(abandoned);
         let now = SystemTime::now();
         assert_eq!(sweep_dir(&dir, now, MAX_AGE), 0);
-        assert!(fresh.path().exists());
-        assert_eq!(sweep_dir(&dir, now + 2 * MAX_AGE, MAX_AGE), 2);
-        assert!(!stale.path().exists());
-        assert!(!fresh.path().exists());
+        assert_eq!(sweep_dir(&dir, now + 2 * MAX_AGE, MAX_AGE), 1);
+        assert!(!abandoned_path.exists());
+        assert!(active.path().exists());
+        drop(active);
         assert!(trim.path().exists());
         assert!(unmarked.exists());
         fs::remove_dir_all(dir).unwrap();
