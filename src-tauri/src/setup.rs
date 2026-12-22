@@ -107,6 +107,18 @@ pub fn is_dir_empty_or_absent(path: &Path) -> Result<bool, String> {
 /// skipped. Per-file copy failures are collected into the warnings list rather than
 /// aborting the whole operation; a failure to even read `source` itself is fatal.
 pub fn copy_video_files(source: &Path, clips_dir: &Path) -> Result<(usize, Vec<String>), String> {
+    copy_video_files_with_sync(source, clips_dir, |_dir| {
+        #[cfg(unix)]
+        fs::File::open(_dir)?.sync_all()?;
+        Ok(())
+    })
+}
+
+fn copy_video_files_with_sync(
+    source: &Path,
+    clips_dir: &Path,
+    sync: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(usize, Vec<String>), String> {
     let entries =
         fs::read_dir(source).map_err(|e| format!("Cannot read {}: {e}", source.display()))?;
     let mut copied = 0usize;
@@ -152,6 +164,12 @@ pub fn copy_video_files(source: &Path, clips_dir: &Path) -> Result<(usize, Vec<S
         match copy_into_free_name(path, clips_dir, &reserved) {
             Ok(saved) => {
                 copied += 1;
+                if let Err(err) = sync(clips_dir) {
+                    warnings.push(format!(
+                        "Copied {}, but could not sync the Clips directory: {err}",
+                        saved.display()
+                    ));
+                }
                 if saved.file_name() != Some(name) {
                     warnings.push(format!(
                         "Copied {} as {}.",
@@ -198,11 +216,7 @@ fn copy_into_free_name(
             continue;
         }
         match reversible_trim::publish_unoccupied(&output, &candidate) {
-            Ok(()) => {
-                #[cfg(unix)]
-                fs::File::open(clips_dir)?.sync_all()?;
-                return Ok(candidate);
-            }
+            Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
@@ -446,13 +460,32 @@ mod tests {
     use std::path::PathBuf;
 
     fn temp_subdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "snippit_setup_test_{name}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("snippit_setup_test_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn counts_a_published_copy_when_directory_sync_fails() {
+        let source = temp_subdir("copy_sync_source");
+        let dest = temp_subdir("copy_sync_destination");
+        fs::write(source.join("clip.mp4"), b"complete recording").unwrap();
+        let (copied, warnings) = copy_video_files_with_sync(&source, &dest, |_| {
+            Err(std::io::Error::other("injected directory sync failure"))
+        })
+        .unwrap();
+        assert_eq!(copied, 1);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("could not sync the Clips directory"));
+        assert_eq!(
+            fs::read(dest.join("clip.mp4")).unwrap(),
+            b"complete recording"
+        );
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        fs::remove_dir_all(source).unwrap();
+        fs::remove_dir_all(dest).unwrap();
     }
 
     #[test]

@@ -8,6 +8,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use rusqlite::OptionalExtension;
+
 use crate::reversible_trim::{Publication, StagingDir};
 
 /// Whether `p` is an absolute path (unix `/…`, or Windows `C:\…` / `C:/…`).
@@ -143,7 +145,7 @@ pub fn write_bundle(
         return Ok(false);
     }
     target
-        .publish_if(&output, || !cancelled())
+        .publish_export_if(&output, || !cancelled())
         .map_err(|e| e.to_string())
 }
 
@@ -585,6 +587,15 @@ pub(crate) fn verify_export_snapshot(
     Ok(true)
 }
 
+fn open_import_owner(stage: &Path) -> io::Result<fs::File> {
+    fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(stage.join(".snippit-import-owner"))
+}
+
 pub(crate) fn import_library(
     conn: &rusqlite::Connection,
     archive: &Path,
@@ -619,6 +630,8 @@ pub(crate) fn import_library(
         .path()
         .to_str()
         .ok_or("Unsupported import directory name.")?;
+    let owner = open_import_owner(stage.path()).map_err(|e| e.to_string())?;
+    owner.try_lock().map_err(|e| e.to_string())?;
     let journal = serde_json::to_string(&plan.files).map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT INTO bundle_imports VALUES (?1, ?2)",
@@ -645,6 +658,7 @@ pub(crate) fn import_library(
         })?;
     }
     drop(index);
+    drop(owner);
     let _ = fs::remove_dir_all(stage.path());
     result
 }
@@ -735,6 +749,8 @@ pub(crate) fn publish_recording(
         digest: crate::reversible_trim::fingerprint(staged).map_err(|e| e.to_string())?,
     };
     let files = [file];
+    let owner = open_import_owner(stage.path()).map_err(|e| e.to_string())?;
+    owner.try_lock().map_err(|e| e.to_string())?;
     let json = serde_json::to_string(&files).map_err(|e| e.to_string())?;
     conn.execute(
         "INSERT INTO bundle_imports VALUES (?1, ?2)",
@@ -762,21 +778,39 @@ pub(crate) fn publish_recording(
 
 pub(crate) fn recover_imports(conn: &rusqlite::Connection) -> Result<(), String> {
     let mut stmt = conn
-        .prepare("SELECT staging, publications FROM bundle_imports")
+        .prepare("SELECT staging FROM bundle_imports")
         .map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
+    let stages = stmt
+        .query_map([], |row| row.get::<_, String>(0))
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     drop(stmt);
-    for (stage, files) in rows {
-        let stage = Path::new(&stage);
+    for stage in stages {
+        let path = Path::new(&stage);
+        let owner = match open_import_owner(path) {
+            Ok(owner) => match owner.try_lock() {
+                Ok(()) => Some(owner),
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(err) => return Err(format!("Could not lock import at {stage}: {err}")),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(format!("Could not open import at {stage}: {err}")),
+        };
+        // The live writer may have committed between listing and locking.
+        let files = conn
+            .query_row(
+                "SELECT publications FROM bundle_imports WHERE staging = ?1",
+                [&stage],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some(files) = files else { continue };
         let files: Vec<ImportFile> = serde_json::from_str(&files).map_err(|e| e.to_string())?;
-        rollback_import(conn, stage, &files)?;
-        let _ = fs::remove_dir_all(stage);
+        rollback_import(conn, path, &files)?;
+        drop(owner);
+        let _ = fs::remove_dir_all(path);
     }
     Ok(())
 }
@@ -784,6 +818,51 @@ pub(crate) fn recover_imports(conn: &rusqlite::Connection) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_rolls_back_an_abandoned_import() {
+        let root_target = std::env::temp_dir().join("snippit-recovery");
+        let root = StagingDir::new(&root_target).unwrap();
+        let db_path = root.path().join("library.db");
+        let conn = crate::library::open_db(&db_path).unwrap();
+        let target = root.path().join("clip.mp4");
+        let mut stage = StagingDir::new(&target).unwrap();
+        let staged = stage.output(&target);
+        fs::write(&staged, b"recording").unwrap();
+        let owner = open_import_owner(stage.path()).unwrap();
+        owner.try_lock().unwrap();
+        let file = ImportFile {
+            digest: crate::reversible_trim::fingerprint(&staged).unwrap(),
+            staged: staged.clone(),
+            target: target.clone(),
+        };
+        let stage_path = stage.path().to_owned();
+        conn.execute(
+            "INSERT INTO bundle_imports VALUES (?1, ?2)",
+            rusqlite::params![
+                stage_path.to_str().unwrap(),
+                serde_json::to_string(&[file]).unwrap()
+            ],
+        )
+        .unwrap();
+        Publication::new(&target, [])
+            .unwrap()
+            .publish_new(&staged)
+            .unwrap();
+        stage.retain();
+        drop(stage);
+        drop(owner);
+        drop(conn);
+
+        let startup = crate::library::open_db(&db_path).unwrap();
+        recover_imports(&startup).unwrap();
+        assert!(!target.exists());
+        assert!(!stage_path.exists());
+        let remaining: u32 = startup
+            .query_row("SELECT COUNT(*) FROM bundle_imports", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
 
     #[test]
     fn is_absolute_path_detects_unix_and_windows_roots() {
@@ -1140,16 +1219,27 @@ mod tests {
         assert_eq!(library::list_clips(&dest).unwrap(), [existing_row]);
         assert_eq!(fs::read_dir(&target_root).unwrap().count(), 1);
         dest.execute_batch("DROP TRIGGER reject_import").unwrap();
+        let startup = library::open_db(&root.join("destination.db")).unwrap();
+        let mut recovery_runs = 0;
         let result = import_library(
             &dest,
             &archive,
             &target_root,
             false,
             &|| false,
-            &mut |_, _| {},
+            &mut |_, _| {
+                recover_imports(&startup).unwrap();
+                recovery_runs += 1;
+                let active: u32 = startup
+                    .query_row("SELECT COUNT(*) FROM bundle_imports", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(active, 1);
+            },
         )
         .unwrap()
         .unwrap();
+        assert!(recovery_runs > 0);
+        drop(startup);
         assert_eq!(result.renamed, 1);
         assert_eq!(fs::read(&existing).unwrap(), b"existing recording");
         let imported = target_root.join("clip (2).mp4");

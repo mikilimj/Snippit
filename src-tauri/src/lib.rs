@@ -557,7 +557,7 @@ impl VideoPublication {
         }
         if !self
             .target
-            .publish_if(Path::new(&self.output), || !job.slot.cancelled())
+            .publish_export_if(Path::new(&self.output), || !job.slot.cancelled())
             .map_err(|e| e.to_string())?
         {
             return Err("Export cancelled.".to_string());
@@ -1112,7 +1112,7 @@ async fn export_library(
             return Ok(false);
         }
         target
-            .publish_if(&scratch.path().join("bundle.zip"), || {
+            .publish_export_if(&scratch.path().join("bundle.zip"), || {
                 !app2.state::<BundleJob>().0.cancelled()
             })
             .map_err(|e| e.to_string())

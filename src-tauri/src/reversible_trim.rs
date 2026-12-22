@@ -207,11 +207,83 @@ impl Publication {
         Ok(true)
     }
 
+    pub(crate) fn publish_export_if(
+        &self,
+        staged: &Path,
+        proceed: impl FnOnce() -> bool,
+    ) -> io::Result<bool> {
+        let Some(before) = &self.before else {
+            return self.publish_if(staged, proceed);
+        };
+        open_staged_for_sync(staged)?.sync_all()?;
+        if !proceed() {
+            return Ok(false);
+        }
+        let expected = self.open_export_destination(before)?;
+        self.replace_export_destination(staged, before, &expected)?;
+        Ok(true)
+    }
+
+    fn open_export_destination(&self, before: &Metadata) -> io::Result<same_file::Handle> {
+        check_unchanged(&self.path, before)?;
+        let file = File::open(&self.path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file()
+            || file_version(&opened) != file_version(before)
+            || !same_revision(&opened, before)
+        {
+            return Err(export_destination_changed());
+        }
+        same_file::Handle::from_file(file)
+    }
+
+    fn replace_export_destination(
+        &self,
+        staged: &Path,
+        before: &Metadata,
+        expected: &same_file::Handle,
+    ) -> io::Result<()> {
+        let mut recovery = StagingDir::new(&self.path)?;
+        let previous = recovery.path().join("previous");
+        // Claim the name by moving whatever occupies it into a private
+        // directory. Validation after the move closes the check/rename race.
+        rename_no_replace(&self.path, &previous)?;
+        recovery.retain();
+        let result = (|| {
+            let metadata = previous.symlink_metadata()?;
+            if !metadata.is_file()
+                || file_version(&metadata) != file_version(before)
+                || &same_file::Handle::from_path(&previous)? != expected
+            {
+                return Err(export_destination_changed());
+            }
+            publish_unoccupied(staged, &self.path)
+        })();
+        if let Err(err) = result {
+            if let Err(restore) = rename_no_replace(&previous, &self.path) {
+                return Err(io::Error::other(format!(
+                    "{err} The displaced destination is preserved at {} ({restore}).",
+                    previous.display()
+                )));
+            }
+            recovery.cleanup_on_drop();
+            self.sync_parent()?;
+            return Err(err);
+        }
+        self.sync_parent()?;
+        recovery.cleanup_on_drop();
+        Ok(())
+    }
+
     fn sync_parent(&self) -> io::Result<()> {
         #[cfg(unix)]
         File::open(self.path.parent().expect("destination has a parent"))?.sync_all()?;
         Ok(())
     }
+}
+
+fn export_destination_changed() -> io::Error {
+    io::Error::other("The export destination changed while Snippit was working.")
 }
 
 pub(crate) fn publish_unoccupied(staged: &Path, target: &Path) -> io::Result<()> {
@@ -266,11 +338,13 @@ fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
 
-    let source = fs::canonicalize(source)?;
-    let parent = fs::canonicalize(dest.parent().expect("destination has a parent"))?;
-    let dest = parent.join(dest.file_name().expect("destination has a name"));
-    let from: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
-    let to: Vec<u16> = dest.as_os_str().encode_wide().chain([0]).collect();
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let parent = fs::canonicalize(path.parent().expect("path has a parent"))?;
+        let path = parent.join(path.file_name().expect("path has a name"));
+        Ok(path.as_os_str().encode_wide().chain([0]).collect())
+    };
+    let from = wide(source)?;
+    let to = wide(dest)?;
     // The paths are canonical absolute paths with live UTF-16 buffers. Zero
     // flags disallow both overwriting and copying across volumes.
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
@@ -945,6 +1019,33 @@ mod tests {
         rename_no_replace(&output, &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"export");
         assert!(!output.exists());
+        fs::remove_file(&target).unwrap();
+    }
+
+    #[test]
+    fn replacement_restores_file_swapped_in_after_validation() {
+        let target = std::env::temp_dir().join(format!("replace-export-{}", uuid::Uuid::new_v4()));
+        fs::write(&target, b"old export").unwrap();
+        let publication = Publication::new(&target, []).unwrap();
+        let stage = StagingDir::new(publication.path()).unwrap();
+        let output = stage.output(publication.path());
+        fs::write(&output, b"new export").unwrap();
+
+        let before = publication.before.as_ref().unwrap();
+        let expected = publication.open_export_destination(before).unwrap();
+        let moved = stage.path().join("moved");
+        fs::rename(&target, &moved).unwrap();
+        fs::write(&target, b"unrelated file").unwrap();
+        assert!(publication
+            .replace_export_destination(&output, before, &expected)
+            .is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"unrelated file");
+        assert_eq!(fs::read(&moved).unwrap(), b"old export");
+        assert_eq!(fs::read(&output).unwrap(), b"new export");
+
+        let replace = Publication::new(&target, []).unwrap();
+        assert!(replace.publish_export_if(&output, || true).unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"new export");
         fs::remove_file(&target).unwrap();
     }
 
