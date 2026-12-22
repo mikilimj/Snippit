@@ -20,7 +20,7 @@ import {
 
 export class ChunkedAudioEngine {
   private readonly ctx: AudioContext;
-  private readonly tracks: PreviewAudioTrack[];
+  private readonly tracks: (PreviewAudioTrack | null)[];
   private blocked = new Set<number>();
   private retrying = new Set<number>();
   private readonly totalDur: number;
@@ -47,7 +47,7 @@ export class ChunkedAudioEngine {
 
   constructor(
     ctx: AudioContext,
-    tracks: PreviewAudioTrack[],
+    tracks: (PreviewAudioTrack | null)[],
     totalDur: number,
     initialGains: number[],
     private readonly onFailure: (track: number, chunk: number, error: unknown) => void,
@@ -55,6 +55,7 @@ export class ChunkedAudioEngine {
   ) {
     this.ctx = ctx;
     this.tracks = [...tracks];
+    tracks.forEach((track, i) => { if (!track) this.blocked.add(i); });
     this.totalDur = totalDur;
     // Every track gain feeds this one node, which feeds the destination: the
     // transport's volume/mute is a single multiply on top of the per-track mix,
@@ -91,6 +92,10 @@ export class ChunkedAudioEngine {
     } else {
       this.releaseTrack(i);
     }
+  }
+
+  trackSource(index: number) {
+    return this.tracks[index] ?? null;
   }
 
   retryTrack(index: number, track: PreviewAudioTrack) {
@@ -203,7 +208,8 @@ export class ChunkedAudioEngine {
   private ensureWindow(t: number) {
     for (const idx of chunkWindow(t, this.totalDur)) {
       for (let track = 0; track < this.tracks.length; track++) {
-        if (!canFetchAudioChunk(idx, this.tracks[track].durationSecs, this.blocked.has(track), this.active[track])) continue;
+        const source = this.tracks[track];
+        if (!source || !canFetchAudioChunk(idx, source.durationSecs, this.blocked.has(track), this.active[track])) continue;
         void this.scheduleChunk(track, idx);
       }
     }
@@ -211,8 +217,13 @@ export class ChunkedAudioEngine {
 
   private async scheduleChunk(track: number, idx: number) {
     const key = `${track}:${idx}`;
-    if (!this.active[track] || this.scheduled.has(key)) return;
+    if (!this.active[track]) return;
+    if (this.scheduled.has(key)) {
+      this.confirmTrackRecovery(track, idx);
+      return;
+    }
     const epoch = this.epoch;
+    const item = this.tracks[track];
     const buf = await this.getBuffer(track, idx);
     // The world may have moved on while the chunk was fetched/decoded — and the
     // track may have been muted meanwhile, which voids the whole fetch.
@@ -221,6 +232,8 @@ export class ChunkedAudioEngine {
       this.disposed ||
       !this.playing ||
       !this.active[track] ||
+      this.blocked.has(track) ||
+      this.tracks[track] !== item ||
       epoch !== this.epoch ||
       this.scheduled.has(key)
     ) {
@@ -244,6 +257,14 @@ export class ChunkedAudioEngine {
     };
     src.start(spec.when, spec.offset, spec.duration);
     this.scheduled.set(key, src);
+    this.confirmTrackRecovery(track, idx);
+  }
+
+  private confirmTrackRecovery(track: number, idx: number) {
+    const currentTime = this.currentMediaTime();
+    if (currentTime !== null && idx === chunkIndexAt(currentTime) && this.retrying.delete(track)) {
+      this.onRecovery(track);
+    }
   }
 
   private getBuffer(track: number, idx: number): Promise<AudioBuffer | null> {
@@ -253,38 +274,40 @@ export class ChunkedAudioEngine {
     const pending = this.inflight.get(key);
     if (pending) return pending;
     // Silent track: don't spawn ffmpeg for audio nobody can hear.
-    if (!this.active[track]) return Promise.resolve(null);
-
     const item = this.tracks[track];
+    if (!item || !this.active[track]) return Promise.resolve(null);
     const epoch = this.epoch;
+    const canKeepChunk = () =>
+      !this.disposed && this.playing && this.active[track] && !this.blocked.has(track)
+      && this.tracks[track] === item && this.inflight.get(key) === request;
     const start = idx * CHUNK_SECONDS;
-    const p = audioChunk(item.path, start, Math.min(CHUNK_SECONDS, item.durationSecs - start))
+    const request: Promise<AudioBuffer | null> = audioChunk(item.path, start, Math.min(CHUNK_SECONDS, item.durationSecs - start))
       .then(bytes => {
-        if (this.disposed || !this.playing || !this.active[track]) return null;
+        if (!canKeepChunk()) return null;
         return this.ctx.decodeAudioData(bytes);
       })
       .then(buf => {
         // pause() already pruned the cache. Late decodes from a seek must not
         // repopulate it while the video is parked.
-        if (!buf || this.disposed || !this.playing || !this.active[track]) return null;
-        if (this.retrying.delete(track)) this.onRecovery(track);
+        if (!buf || !canKeepChunk()) return null;
         this.buffers.set(key, buf);
         this.evictFarChunks(track);
         return buf;
       })
       .catch(err => {
-        if (!this.disposed && this.epoch === epoch && this.active[track]
-          && this.tracks[track] === item && !this.blocked.has(track)) {
+        if (canKeepChunk() && this.epoch === epoch) {
           this.blocked.add(track);
+          this.retrying.delete(track);
+          this.releaseTrack(track);
           this.onFailure(track, idx, err);
         }
         return null;
       })
       .finally(() => {
-        this.inflight.delete(key);
+        if (this.inflight.get(key) === request) this.inflight.delete(key);
       });
-    this.inflight.set(key, p);
-    return p;
+    this.inflight.set(key, request);
+    return request;
   }
 
   /** Drop cached chunks far from the playhead so memory stays bounded. */
@@ -324,8 +347,11 @@ export class ChunkedAudioEngine {
       src.disconnect();
       this.scheduled.delete(key);
     });
-    for (const key of [...this.buffers.keys()]) {
+    for (const key of this.buffers.keys()) {
       if (key.startsWith(prefix)) this.buffers.delete(key);
+    }
+    for (const key of this.inflight.keys()) {
+      if (key.startsWith(prefix)) this.inflight.delete(key);
     }
   }
 }

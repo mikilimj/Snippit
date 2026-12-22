@@ -8,7 +8,7 @@ import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 import { claimPreviewRetry, previewPath, shouldTryProxy } from "./preview";
 import { ChunkedAudioEngine } from "./audioEngine";
 import { moveSegment, remapSegments, removeSegment, toBackendSegments, type SequenceSegment } from "./sequence";
-import { isCustomSelectionValid, resolveTargetMb } from "./exportOptions";
+import { exportFailureMessage, isCustomSelectionValid, resolveTargetMb } from "./exportOptions";
 import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
@@ -29,6 +29,10 @@ import "./App.css";
 
 function basename(p: string) {
   return p.split(/[\\/]/).pop() ?? p;
+}
+
+function audioPreviewRetryKey(streamIndex: number) {
+  return `audio-stream:${streamIndex}`;
 }
 
 const MIN_PREVIEW_HEIGHT = 16;
@@ -121,7 +125,7 @@ function App() {
   const [strictPreviewMix, setStrictPreviewMix] = useState(false);
   const [changedStreams, setChangedStreams] = useState<number[]>([]);
   const [trackConfigs, setTrackConfigs] = useState<TrackConfig[]>([]);
-  const [audioTrackPaths, setAudioTrackPaths] = useState<PreviewAudioTrack[]>([]);
+  const [audioTrackPaths, setAudioTrackPaths] = useState<(PreviewAudioTrack | null)[]>([]);
   const [audioFailures, setAudioFailures] = useState<Record<number, string>>({});
   const [rebuildingAudio, setRebuildingAudio] = useState<number[]>([]);
   const previewRetries = useRef(new Set<string>());
@@ -549,15 +553,16 @@ function App() {
 
   async function retryPreviewTrack(track: number) {
     if (!path || !meta) return;
-    const source = audioTrackPaths[track];
-    const stream = meta.audioTracks[track];
-    if (!source || !stream || !claimPreviewRetry(previewRetries.current, source.path)) return;
-    const generation = previewGeneration.current;
     const engine = engineRef.current;
+    const source = engine?.trackSource(track);
+    const stream = meta.audioTracks[track];
+    if (!stream || !claimPreviewRetry(previewRetries.current, audioPreviewRetryKey(stream.index))) return;
+    const generation = previewGeneration.current;
     setRebuildingAudio(prev => [...prev, track]);
     try {
-      await evictPreview(source.path);
+      if (source) await evictPreview(source.path);
       const [replacement] = await prepareAudioTracks(path, [stream.index]);
+      if (!replacement) throw new Error("Audio preview was not generated.");
       if (generation === previewGeneration.current && engine === engineRef.current) {
         engine?.retryTrack(track, replacement);
       }
@@ -764,8 +769,7 @@ function App() {
           : await exportCompressed(path, inPoint, outPoint, dest, trackConfigs, targetMb);
       setExportStatus(`Exported: ${out}`);
     } catch (e) {
-      const msg = String(e);
-      setExportStatus(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);
+      setExportStatus(exportFailureMessage(e));
     } finally {
       setExportJob(null);
       setCancellingExport(false);
@@ -834,8 +838,7 @@ function App() {
       const out = await exportSequence(toBackendSegments(segments), music, dest, targetMb);
       setExportStatus(`Exported: ${out}`);
     } catch (e) {
-      const msg = String(e);
-      setExportStatus(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);
+      setExportStatus(exportFailureMessage(e));
     } finally {
       setExportJob(null);
       setCancellingExport(false);
@@ -984,9 +987,26 @@ function App() {
             setAudioTrackPaths(paths);
             setAudioPreparingMsg(null);
           })
-          .catch(err => {
+          .catch(async () => {
             if (generation !== previewGeneration.current) return;
-            setAudioPreparingMsg(`Preview mix unavailable. ${err}`);
+            // Keep stream positions stable so a failed extraction cannot
+            // shift the gain controls onto the neighboring tracks.
+            const paths: (PreviewAudioTrack | null)[] = [];
+            const failures: Record<number, string> = {};
+            for (const [i, index] of indices.entries()) {
+              try {
+                const [preview] = await prepareAudioTracks(p, [index]);
+                if (!preview) throw new Error("Audio preview was not generated.");
+                paths.push(preview);
+              } catch (error) {
+                failures[i] = `Stream ${index}: ${error}`;
+                paths.push(null);
+              }
+              if (generation !== previewGeneration.current) return;
+            }
+            setAudioFailures(failures);
+            setAudioTrackPaths(paths);
+            setAudioPreparingMsg(null);
           });
       }
     } catch (e) {
@@ -1263,7 +1283,8 @@ function App() {
     <footer className="clip-export-footer" aria-label="Export">
       {exportStatus && (
         <div
-          className={exportStatusClass}
+          className={`clip-export-status ${exportStatusClass}`}
+          tabIndex={exportStatusClass === "msg-error" ? 0 : undefined}
           role="status"
           data-testid="export-status"
         >
@@ -1598,7 +1619,7 @@ function App() {
                         Mute track
                       </button>
                       <button className="btn-sm"
-                        disabled={rebuildingAudio.includes(Number(i)) || previewRetries.current.has(audioTrackPaths[Number(i)]?.path)}
+                        disabled={rebuildingAudio.includes(Number(i)) || previewRetries.current.has(audioPreviewRetryKey(trackConfigs[Number(i)].streamIndex))}
                         onClick={() => void retryPreviewTrack(Number(i))}>Retry preview</button>
                     </div>
                   ))}

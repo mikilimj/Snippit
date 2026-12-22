@@ -33,3 +33,8 @@ export function fastExportLabel(tracks: TrackConfig[]): string {
   }
   return "Fast (lossless copy)";
 }
+
+export function exportFailureMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message === "Export cancelled." ? message : `Export failed: ${message}`;
+}

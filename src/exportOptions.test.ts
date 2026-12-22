@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fastExportLabel, isCustomSelectionValid, resolveTargetMb, TARGET_SIZE_PRESETS } from "./exportOptions";
+import { exportFailureMessage, fastExportLabel, isCustomSelectionValid, resolveTargetMb, TARGET_SIZE_PRESETS } from "./exportOptions";
 
 describe("resolveTargetMb", () => {
   it("returns null for original quality (no size target)", () => {
@@ -45,4 +45,15 @@ it("describes the fast export for the enabled mix", () => {
   expect(fastExportLabel([{ ...track, enabled: false }])).toBe("Fast (video only)");
   expect(fastExportLabel([{ ...track, volume: 0.5 }])).toContain("mix AAC");
   expect(fastExportLabel([track, { ...track, streamIndex: 2 }])).toContain("mix AAC");
+});
+
+describe("exportFailureMessage", () => {
+  it("recognizes the backend's cancellation result", () => {
+    expect(exportFailureMessage("Export cancelled.")).toBe("Export cancelled.");
+  });
+
+  it("preserves errors mentioning paths containing cancellation words", () => {
+    expect(exportFailureMessage(new Error("Cannot write /tmp/cancelled-clips/output.mp4")))
+      .toBe("Export failed: Cannot write /tmp/cancelled-clips/output.mp4");
+  });
 });

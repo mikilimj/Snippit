@@ -596,6 +596,12 @@ video {
   overflow-wrap: anywhere;
 }
 
+.clip-export-status {
+  max-height: min(96px, 20vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
 .clip-export-footer .trim-controls {
   justify-content: space-between;
 }

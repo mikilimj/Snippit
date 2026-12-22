@@ -58,6 +58,8 @@ pub fn build_proxy_args(source: &str, out_path: &str) -> Vec<String> {
         "23".into(),
         "-c:a".into(),
         "aac".into(),
+        "-map_chapters".into(),
+        "-1".into(),
         "-movflags".into(),
         "+faststart".into(),
         out_path.into(),
@@ -90,6 +92,8 @@ pub fn build_audio_track_args(source: &str, index: u32, output: &str) -> Vec<Str
         "aac",
         "-b:a",
         "192k",
+        "-map_chapters",
+        "-1",
         "-movflags",
         "+faststart",
         output,
@@ -160,8 +164,8 @@ pub fn patch_wav_sizes(bytes: &mut [u8]) -> bool {
     false
 }
 
-/// FFmpeg arguments to remux a preview source into a video-only copy (all video
-/// streams, no audio/subtitles, no re-encode). Served to the <video> element
+/// FFmpeg arguments to remux the primary video stream for preview without
+/// audio, subtitles, or re-encoding. Served to the <video> element
 /// once Web Audio owns playback: with no audio track in the file, the WebView
 /// never builds an audio pipeline for it, so the muted-but-visible OS audio
 /// stream the element would otherwise register disappears.
@@ -171,7 +175,9 @@ pub fn build_video_only_args(source: &str, out_path: &str) -> Vec<String> {
         "-i".into(),
         source.into(),
         "-map".into(),
-        "0:v".into(),
+        "0:V:0".into(),
+        "-map_chapters".into(),
+        "-1".into(),
         "-c".into(),
         "copy".into(),
     ];
@@ -440,9 +446,9 @@ mod tests {
     }
 
     #[test]
-    fn video_only_args_copy_video_streams_only() {
+    fn video_only_args_copy_primary_video_only() {
         let args = build_video_only_args("/v/a.mkv", "/c/a-vo.mkv");
-        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:v"));
+        assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:V:0"));
         assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"));
         // mkv output: no mp4-only faststart flag
         assert!(!args.iter().any(|a| a == "-movflags"));
