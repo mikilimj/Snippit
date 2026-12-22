@@ -17,7 +17,7 @@
         "height": 600,
         "minWidth": 560,
         "minHeight": 420,
-        "decorations": false
+        "decorations": true
       }
     ],
     "security": {
@@ -37,7 +37,7 @@
     "externalBin": [
       "binaries/ffmpeg",
       "binaries/ffprobe",
-      "binaries/rclone"
+      "binaries/snippit-rclone"
     ],
     "linux": {
       "appimage": {

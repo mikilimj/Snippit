@@ -57,3 +57,15 @@ export function timeForKey(
       return null;
   }
 }
+
+export interface TrimHandleGrab {
+  pointerId: number;
+  clientX: number;
+  time: number;
+  width: number;
+}
+
+export function timeForHandleDrag(grab: TrimHandleGrab, pointerId: number, x: number, duration: number): number | null {
+  if (grab.pointerId !== pointerId || grab.width <= 0 || duration <= 0) return null;
+  return clamp(grab.time + (x - grab.clientX) * duration / grab.width, 0, duration);
+}

@@ -8,7 +8,7 @@ pkgdesc="Desktop clip-trimming tool with live multi-track audio mixing and lossl
 arch=('x86_64')
 url="https://github.com/mikilimj/Snippit"
 license=('LicenseRef-proprietary')
-depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'ffmpeg' 'rclone'
+depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'ffmpeg'
          'gst-plugins-good' 'gst-libav' 'hicolor-icon-theme')
 provides=('snippit')
 conflicts=('snippit')
@@ -17,9 +17,9 @@ sha256sums=('c1ebc40351524e0000749c463d3e3c547c7b17c2deecf0f1daa370a1cd43996b')
 
 package() {
   # makepkg has already unpacked the .deb (an ar archive) into $srcdir;
-  # unpack its payload and drop the bundled sidecars — the app resolves
-  # them next to /usr/bin/snippit, where the system packages provide them.
+  # Keep the private sync binary. Arch supplies FFmpeg and FFprobe.
   bsdtar -xf "$srcdir"/data.tar.* -C "$pkgdir"
-  rm -f "$pkgdir"/usr/bin/{ffmpeg,ffprobe,rclone}
+  rm -f "$pkgdir"/usr/bin/{ffmpeg,ffprobe}
+  test -x "$pkgdir/usr/bin/snippit-rclone"
   chmod -R u+rwX,go+rX,go-w "$pkgdir/usr"
 }

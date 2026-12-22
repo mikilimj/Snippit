@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { displayNameFor, formatSize, percentIsValid } from "./syncDiff";
+import { customSizeCommit, displayNameFor, formatSize, percentIsValid } from "./syncDiff";
 
 describe("formatSize", () => {
   it("formats bytes, MB and GB", () => {
@@ -28,5 +28,18 @@ describe("percentIsValid", () => {
     expect(percentIsValid(0)).toBe(false);
     expect(percentIsValid(100)).toBe(false);
     expect(percentIsValid(49.5)).toBe(false);
+  });
+});
+
+describe("customSizeCommit", () => {
+  it("only commits valid whole percentages on Apply", () => {
+    for (const draft of ["1", "10", "100"]) {
+      expect(customSizeCommit(draft, "edit")).toBeUndefined();
+    }
+    for (const draft of ["100", "", "2.5", "1e1", "0", "-1"]) {
+      expect(customSizeCommit(draft, "apply")).toBeUndefined();
+    }
+    expect(customSizeCommit("1", "apply")).toBe(1);
+    expect(customSizeCommit("99", "apply")).toBe(99);
   });
 });

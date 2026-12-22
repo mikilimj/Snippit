@@ -1,7 +1,7 @@
 import { useDialogFocus } from "./useDialogFocus";
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { open, save } from "@tauri-apps/plugin-dialog";
+import { confirm as confirmImport, open, save } from "@tauri-apps/plugin-dialog";
 import {
   getWatchedFolder,
   listWatchedFolders,
@@ -44,9 +44,11 @@ function ProgressBar({ progress }: { progress: ExportProgress }) {
 export function SettingsModal({
   onClose,
   onOpenDiff,
+  onExportWarning,
 }: {
   onClose: () => void;
   onOpenDiff?: () => void;
+  onExportWarning: (warning: string) => void;
 }) {
   const dialogRef = useDialogFocus();
   const [watched, setWatched] = useState<string | null | undefined>(undefined);
@@ -125,7 +127,8 @@ export function SettingsModal({
     setBundleMsg(null);
     try {
       const out = await exportLibrary(dest, includeFiles);
-      setBundleMsg(`Exported bundle to ${out}.`);
+      setBundleMsg(out.warning ?? `Exported bundle to ${out.path}.`);
+      if (out.warning) onExportWarning(out.warning);
     } catch (e) {
       const msg = String(e);
       setBundleMsg(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);
@@ -143,6 +146,10 @@ export function SettingsModal({
     if (typeof bundle !== "string") return;
     const newRoot = await open({ directory: true, multiple: false, title: "Where do the clips live?" });
     if (typeof newRoot !== "string") return;
+    if (replace && !(await confirmImport(
+      "Replace this library’s index with the bundle? Video files already on disk will be kept.",
+      { title: "Replace library index", okLabel: "Replace index" },
+    ))) return;
     setBundling(true);
     setBundleProgress({ fraction: 0, phase: "Importing…" });
     setBundleMsg(null);
@@ -151,7 +158,7 @@ export function SettingsModal({
       setBundleMsg(
         `Imported ${stats.added} clip${stats.added === 1 ? "" : "s"} and ${stats.folders} folder${
           stats.folders === 1 ? "" : "s"
-        }${stats.missing > 0 ? ` · ${stats.missing} not found at that root` : ""}.`
+        }${stats.missing > 0 ? ` · ${stats.missing} not found at that root` : ""}${stats.renamed > 0 ? ` · ${stats.renamed} renamed to keep existing files` : ""}${stats.skipped > 0 ? ` · ${stats.skipped} existing entries kept` : ""}.`
       );
     } catch (e) {
       const msg = String(e);
@@ -200,9 +207,15 @@ export function SettingsModal({
     setProgress({ fraction: 0, phase: "Preparing…" });
     setNote(null);
     try {
-      const to = await relocateWatchedFolder(dest);
-      setWatched(to);
-      setNote({ text: `Moved to ${to}. The watcher re-targets on next launch.`, error: false });
+      const result = await relocateWatchedFolder(dest);
+      if (result.completed) setWatched(result.newRoot);
+      const summary = result.completed
+        ? `Moved to ${result.newRoot}.`
+        : result.cancelled ? "Move cancelled." : "Move stopped.";
+      setNote({
+        text: [summary, result.warning, result.watcherWarning].filter(Boolean).join(" "),
+        error: Boolean(result.warning || result.watcherWarning),
+      });
     } catch (e) {
       const msg = String(e);
       const cancelled = /cancel/i.test(msg);

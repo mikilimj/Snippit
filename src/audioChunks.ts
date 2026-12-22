@@ -113,3 +113,8 @@ export function needsResync(
 ): boolean {
   return Math.abs(videoTime - engineTime) > tolerance;
 }
+
+/** Whether this chunk belongs to the track and is still eligible for decoding. */
+export function canFetchAudioChunk(index: number, duration: number, blocked: boolean, enabled: boolean): boolean {
+  return enabled && !blocked && index >= 0 && index * CHUNK_SECONDS < duration;
+}

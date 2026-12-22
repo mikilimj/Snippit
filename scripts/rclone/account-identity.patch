@@ -1,0 +1,58 @@
+--- a/backend/drive/drive.go
++++ b/backend/drive/drive.go
+@@ -4678,6 +4678,18 @@
+ `
+ )
+ 
++// UserInfo identifies the authenticated account without exposing profile data.
++func (f *Fs) UserInfo(ctx context.Context) (map[string]string, error) {
++	info, err := f.svc.About.Get().Fields("user(permissionId)").Context(ctx).Do()
++	if err != nil {
++		return nil, errors.New("Drive account identity is unavailable")
++	}
++	if info.User == nil || info.User.PermissionId == "" {
++		return nil, errors.New("Drive returned no account ID")
++	}
++	return map[string]string{"provider": "drive", "account_id": info.User.PermissionId}, nil
++}
++
+ // Check the interfaces are satisfied
+ var (
+ 	_ fs.Fs              = (*Fs)(nil)
+@@ -4698,6 +4710,7 @@
+ 	_ fs.DirSetModTimer  = (*Fs)(nil)
+ 	_ fs.MkdirMetadataer = (*Fs)(nil)
+ 	_ fs.Abouter         = (*Fs)(nil)
++	_ fs.UserInfoer      = (*Fs)(nil)
+ 	_ fs.Object          = (*Object)(nil)
+ 	_ fs.MimeTyper       = (*Object)(nil)
+ 	_ fs.IDer            = (*Object)(nil)
+--- a/backend/dropbox/dropbox.go
++++ b/backend/dropbox/dropbox.go
+@@ -2132,6 +2132,18 @@
+ 	return err
+ }
+ 
++// UserInfo identifies the authenticated account without exposing profile data.
++func (f *Fs) UserInfo(ctx context.Context) (map[string]string, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	info, err := f.users.GetCurrentAccount()
++	if err != nil || info == nil || info.AccountId == "" {
++		return nil, errors.New("Dropbox account identity is unavailable")
++	}
++	return map[string]string{"provider": "dropbox", "account_id": info.AccountId}, nil
++}
++
+ // Check the interfaces are satisfied
+ var (
+ 	_ fs.Fs           = (*Fs)(nil)
+@@ -2143,6 +2155,7 @@
+ 	_ fs.DirMover     = (*Fs)(nil)
+ 	_ fs.ListPer      = (*Fs)(nil)
+ 	_ fs.Abouter      = (*Fs)(nil)
++	_ fs.UserInfoer   = (*Fs)(nil)
+ 	_ fs.Shutdowner   = &Fs{}
+ 	_ fs.Object       = (*Object)(nil)
+ 	_ fs.IDer         = (*Object)(nil)

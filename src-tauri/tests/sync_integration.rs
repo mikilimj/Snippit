@@ -12,7 +12,7 @@ fn rclone_bin() -> PathBuf {
         ("macos", "x86_64") => ("x86_64-apple-darwin", ""),
         (os, arch) => panic!("no bundled rclone sidecar known for {os}/{arch}"),
     };
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("binaries/rclone-{suffix}{ext}"))
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("binaries/snippit-rclone-{suffix}{ext}"))
 }
 
 fn run(args: &[String]) -> (bool, String) {
@@ -36,10 +36,17 @@ fn upload_list_download_delete_roundtrip_on_local_remote() {
     let mut create = snippit_lib::remote::base_args(&conf);
     create.extend(["config".into(), "create".into(), "snippit".into(), "local".into()]);
     assert!(run(&create).0, "config create failed");
+    let (version_ok, version) = run(&["version".into()]);
+    assert!(version_ok && version.contains("rclone v1.74.3-snippit.1"));
 
     let store = tmp.join("store").to_string_lossy().to_string();
     let dir = format!("snippit:{store}/Snippit/Clips");
     assert!(run(&snippit_lib::remote::mkdir_args(&conf, &dir)).0);
+
+    let mut account = snippit_lib::remote::base_args(&conf);
+    account.extend(["config".into(), "userinfo".into(), "snippit:".into(), "--json".into()]);
+    assert!(!run(&account).0, "a local backend cannot prove an OAuth principal");
+    assert!(std::fs::read_dir(tmp.join("store/Snippit/Clips")).unwrap().next().is_none());
 
     let local = tmp.join("a.mp4");
     std::fs::write(&local, b"fake video bytes").unwrap();
@@ -55,10 +62,26 @@ fn upload_list_download_delete_roundtrip_on_local_remote() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "sub/a.mp4");
     assert_eq!(files[0].size, 16);
+    let mut inventory = snippit_lib::remote::lsjson_args(&conf, &dir);
+    inventory.extend(["--hash-type".into(), "md5".into()]);
+    let (ok, inventory) = run(&inventory);
+    assert!(ok);
+    let inventory: serde_json::Value = serde_json::from_str(&inventory).unwrap();
+    let observed = inventory[0]["Hashes"]["md5"]
+        .as_str().or_else(|| inventory[0]["Hashes"]["MD5"].as_str()).unwrap();
+    let mut checksum = snippit_lib::remote::base_args(&conf);
+    checksum.extend(["hashsum".into(), "md5".into(), local.to_string_lossy().into_owned()]);
+    let (ok, checksum) = run(&checksum);
+    assert!(ok);
+    assert_eq!(checksum.split_whitespace().next(), Some(observed));
 
     let back = tmp.join("back.mp4");
     assert!(run(&snippit_lib::remote::download_args(&conf, &remote_file, &back.to_string_lossy())).0);
     assert_eq!(std::fs::read(&back).unwrap(), b"fake video bytes");
+
+    assert!(snippit_lib::remote::contains_recording(&json, "drive", "sub/a.mp4").unwrap());
+    assert!(snippit_lib::remote::contains_recording(&json, "dropbox", "Sub/A.MP4").unwrap());
+    assert!(!snippit_lib::remote::contains_recording(&json, "drive", "sub/new.mp4").unwrap());
 
     assert!(run(&snippit_lib::remote::deletefile_args(&conf, &remote_file)).0);
     let (ok, json) = run(&snippit_lib::remote::lsjson_args(&conf, &dir));

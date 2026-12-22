@@ -25,3 +25,10 @@ export function previewPath(
 export function shouldTryProxy(proxyPath: string | null): boolean {
   return proxyPath === null;
 }
+
+/** A failed generated item gets one rebuild during the current preview. */
+export function claimPreviewRetry(attempted: Set<string>, key: string): boolean {
+  if (attempted.has(key)) return false;
+  attempted.add(key);
+  return true;
+}

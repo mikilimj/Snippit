@@ -116,51 +116,121 @@ fn adjacent_audio_chunks_join_gaplessly() {
     let _ = std::fs::remove_file(&src);
 }
 
-/// The video-only remux must keep the video stream bit-identical in codec terms
-/// (stream copy) while carrying zero audio streams — that absence is what stops
-/// the WebView from registering an OS audio stream for the <video> element.
 #[test]
-fn video_only_remux_strips_all_audio_streams() {
-    let dir = std::env::temp_dir();
-    let src = dir.join("snippit_vo_src.mp4");
-    let out = dir.join("snippit_vo_out.mp4");
-    let src_s = src.to_str().unwrap();
-    let out_s = out.to_str().unwrap();
-    let _ = std::fs::remove_file(&out);
+fn preview_outputs_keep_only_the_streams_the_player_needs() {
+    use snippit_lib::media::{
+        build_audio_track_args, build_proxy_args, preview_duration, PreviewKind,
+    };
 
-    let gen = Command::new("ffmpeg")
+    let dir = std::env::temp_dir().join(format!("snippit-preview-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let src = dir.join("source.mp4");
+    let chapters = dir.join("chapters.txt");
+    std::fs::write(
+        &chapters,
+        ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=2000\ntitle=Intro\n",
+    )
+    .unwrap();
+    let src = src.to_str().unwrap();
+    let make = Command::new("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=2:size=640x360:rate=30",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-            "-f", "lavfi", "-i", "sine=frequency=880:duration=2",
-            "-map", "0:v", "-map", "1:a", "-map", "2:a",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
-            src_s,
-        ])
-        .status()
-        .expect("ffmpeg generate runs");
-    assert!(gen.success(), "source generation failed");
-
-    let make = Command::new("ffmpeg")
-        .args(build_video_only_args(src_s, out_s))
-        .status()
-        .expect("ffmpeg remux runs");
-    assert!(make.success(), "video-only remux failed");
-
-    let probe = Command::new("ffprobe")
-        .args([
-            "-v", "error",
-            "-show_entries", "stream=codec_type",
-            "-of", "default=noprint_wrappers=1",
-            out_s,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=2",
+            "-i",
+            chapters.to_str().unwrap(),
+            "-map",
+            "0:v",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-map_chapters",
+            "3",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            src,
         ])
         .output()
-        .expect("ffprobe runs");
-    let info = String::from_utf8_lossy(&probe.stdout);
-    assert!(info.contains("codec_type=video"), "video stream missing: {info}");
-    assert!(!info.contains("codec_type=audio"), "audio stream survived the remux: {info}");
+        .unwrap();
+    assert!(
+        make.status.success(),
+        "{}",
+        String::from_utf8_lossy(&make.stderr)
+    );
 
-    let _ = std::fs::remove_file(&src);
-    let _ = std::fs::remove_file(&out);
+    let audio = dir.join("track.m4a");
+    let video = dir.join("video-only.mp4");
+    let proxy = dir.join("proxy.mp4");
+    for (path, args, kind) in [
+        (
+            &audio,
+            build_audio_track_args(src, 2, audio.to_str().unwrap()),
+            PreviewKind::Audio,
+        ),
+        (
+            &video,
+            build_video_only_args(src, video.to_str().unwrap()),
+            PreviewKind::VideoOnly,
+        ),
+        (
+            &proxy,
+            build_proxy_args(src, proxy.to_str().unwrap()),
+            PreviewKind::Proxy,
+        ),
+    ] {
+        let make = Command::new("ffmpeg").args(args).output().unwrap();
+        assert!(
+            make.status.success(),
+            "{}",
+            String::from_utf8_lossy(&make.stderr)
+        );
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_streams",
+                "-show_format",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        assert!(preview_duration(&probe.stdout, kind).unwrap() >= 1.9);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_validation_accepts_short_audio_and_rejects_wrong_stream_shapes() {
+    use snippit_lib::media::{preview_duration, PreviewKind};
+    let short_audio = br#"{"streams":[{"codec_type":"audio","codec_name":"aac","duration":"0.085"}],"format":{"duration":"0.085"}}"#;
+    assert_eq!(
+        preview_duration(short_audio, PreviewKind::Audio).unwrap(),
+        0.085
+    );
+    assert!(preview_duration(short_audio, PreviewKind::VideoOnly).is_err());
+    assert!(preview_duration(short_audio, PreviewKind::Proxy).is_err());
+    let wrong =
+        br#"{"streams":[{"codec_type":"video","codec_name":"vp8"}],"format":{"duration":"2.2"}}"#;
+    assert!(preview_duration(wrong, PreviewKind::Proxy).is_err());
+    assert!(preview_duration(b"", PreviewKind::Audio).is_err());
 }

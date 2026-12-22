@@ -2,121 +2,6 @@
    Consumes the instrument tokens from theme.css. No literal colours live in this
    file: every value here is a token, so the palette is decided in one place. */
 
-/* ─── Custom window chrome ──────────────────────────────────────────────────────
-   The OS titlebar is disabled (`decorations: false`), so this slim bar is the only
-   chrome: brand + drag region on the left, window controls on the right. Its
-   height is the `--titlebar-h` token, which the screens below offset against. */
-
-.titlebar {
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: var(--titlebar-h);
-  display: flex;
-  align-items: center;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  z-index: 90;
-  user-select: none;
-  -webkit-user-select: none;
-  cursor: default;
-}
-
-/* Whole subtree drags (`data-tauri-drag-region="deep"`); the buttons below are
-   clickable elements, which Tauri's drag script hit-tests out. */
-.titlebar-drag {
-  flex: 1;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 12px;
-  overflow: hidden;
-}
-
-.titlebar-logo {
-  width: 16px;
-  height: 16px;
-  border-radius: var(--radius-sm);
-  display: block;
-  flex: none;
-}
-
-.titlebar-name {
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.titlebar-controls {
-  display: flex;
-  align-items: stretch;
-  height: 100%;
-  flex: none;
-}
-
-/* Minimal geometric glyphs (underscore / square-or-restore / cross) drawn as inline
-   SVG, so no icon font or asset is needed and they stay crisp at 10px. */
-.titlebar-btn {
-  width: 42px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: background 120ms ease, color 120ms ease;
-}
-
-.titlebar-btn:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.titlebar-btn:active {
-  background: var(--surface-hover);
-}
-
-/* The one destructive affordance in the chrome, so the one place --danger appears
-   outside a dialog. */
-.titlebar-btn-close:hover {
-  background: var(--danger);
-  color: var(--on-danger);
-}
-
-.titlebar-btn-close:active {
-  background: var(--danger-dim);
-  color: var(--on-danger);
-}
-
-/* Invisible edge grips: an undecorated window loses the WM's resize borders
-   (notably on Linux), so these hand the drag to the window server directly. */
-.window-resize-layer {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 95;
-}
-
-.window-resize-handle {
-  position: absolute;
-  pointer-events: auto;
-}
-
-.rz-s  { left: 0; right: 0; bottom: 0; height: 4px;  cursor: ns-resize; }
-.rz-e  { top: 0; right: 0; bottom: 0; width: 4px;   cursor: ew-resize; }
-.rz-w  { top: 0; left: 0; bottom: 0;  width: 4px;   cursor: ew-resize; }
-.rz-sw { left: 0; bottom: 0;  width: 12px; height: 12px; cursor: nesw-resize; }
-.rz-se { right: 0; bottom: 0; width: 12px; height: 12px; cursor: nwse-resize; }
-
 .library-remove {
   flex: none;
   display: inline-flex;
@@ -222,19 +107,18 @@
 /* ─── Clip popup: the editor floats over the grid, never fullscreen ─────────── */
 .clip-modal-backdrop {
   position: fixed;
-  /* Start below the window chrome so the bar (and its controls) stay live. */
-  inset: var(--titlebar-h) 0 0 0;
+  inset: 0;
   background: rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 24px;
+  padding: 16px;
   z-index: 40;
 }
 
 .clip-modal {
-  width: min(1100px, 92vw);
-  max-height: 90vh;
+  width: min(1100px, 100%);
+  max-height: 100%;
   display: flex;
   flex-direction: column;
   background: var(--surface);
@@ -283,6 +167,53 @@ video {
   padding: 14px;
 }
 
+.clip-preview-pane,
+.clip-edit-pane {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  min-width: 0;
+  gap: 10px;
+}
+
+.clip-settings-pane { display: contents; }
+
+.clip-modal-body[data-side-by-side="true"] {
+  flex-direction: row;
+  gap: 16px;
+  overflow: hidden;
+}
+
+[data-side-by-side="true"] .clip-preview-pane,
+[data-side-by-side="true"] .clip-edit-pane {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+[data-side-by-side="true"] .clip-preview-pane { flex: 1; }
+
+[data-side-by-side="true"] .clip-settings-pane {
+  display: flex;
+  flex: 0 0 max(280px, 41%);
+  flex-direction: column;
+  min-width: 0;
+}
+
+[data-side-by-side="true"] .clip-edit-pane {
+  flex: 1;
+  padding: 3px 3px 10px;
+}
+
+[data-side-by-side="true"] .clip-settings-pane .clip-export-footer {
+  padding: 10px 3px 3px;
+}
+
+@media (max-width: 759px) and (max-height: 460px) {
+  .clip-modal-backdrop { padding: 8px; }
+  .clip-modal-body { padding: 10px; }
+  .clip-modal > .clip-export-footer { padding-inline: 10px; }
+}
+
 /* ─── Clip info bar ─────────────────────────────────────────────────────────── */
 .clip-info {
   display: flex;
@@ -304,19 +235,40 @@ video {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1;
+  min-width: 0;
   /* Clicking the name in the popup header renames the clip. */
   cursor: text;
 }
 
 .clip-name:hover { color: var(--accent); }
 
-.clip-name-input {
-  flex: 1;
-  min-width: 0;
-  padding: 3px 8px;
+.clip-name-field {
+  position: relative;
+  min-width: 3rem;
   font-size: var(--fs-small);
   font-weight: 600;
+}
+
+/* Measure the draft with the same typography and spacing as the input. */
+.clip-name-field::before,
+.clip-name-input {
+  padding: 3px 8px;
+  border: 1px solid transparent;
+}
+
+.clip-name-field::before {
+  content: attr(data-draft) " ";
+  display: block;
+  visibility: hidden;
+  white-space: pre;
+}
+
+.clip-name-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  font: inherit;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-control);
   background: var(--surface-raised);
@@ -327,13 +279,14 @@ video {
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
+  margin-left: auto;
   font-variant-numeric: tabular-nums;
 }
 
 /* ─── Video player ──────────────────────────────────────────────────────────── */
 .video-player {
   width: 100%;
-  max-height: var(--video-max-height, 50vh);
+  max-height: var(--video-max-height, 34vh);
   background: var(--stage);
   /* Contain, not cover: if the reserved ratio is ever clamped by max-height the
      picture letterboxes instead of stretching. */
@@ -356,6 +309,7 @@ video {
 }
 
 .player-shell .resize-handle-y { margin: -4px 0; }
+.player-shell .tl-bar { margin-inline: 12px; }
 
 .player-shell:fullscreen,
 .player-shell.player-shell-expanded {
@@ -367,8 +321,7 @@ video {
 
 .player-shell.player-shell-expanded {
   position: fixed;
-  /* In-window fullscreen fallback: keep the window chrome reachable. */
-  inset: var(--titlebar-h) 0 0 0;
+  inset: 0;
   z-index: 60;
 }
 
@@ -388,7 +341,10 @@ video {
 }
 
 .resize-handle-y {
-  height: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 12px;
   flex-shrink: 0;
   border-radius: var(--radius-sm);
   cursor: row-resize;
@@ -397,8 +353,17 @@ video {
   touch-action: none;
 }
 
-.resize-handle-y:hover {
+.resize-handle-y::before {
+  content: "";
+  width: 32px;
+  height: 3px;
+  border-radius: var(--radius-sm);
   background: var(--border-control);
+}
+
+.resize-handle-y:hover::before,
+.resize-handle-y:focus-visible::before {
+  background: var(--text-secondary);
 }
 
 /* ─── Transport bar (the app's only playback controller) ─────────────────────── */
@@ -621,6 +586,40 @@ video {
   flex-wrap: wrap;
 }
 
+.clip-export-footer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+}
+
+.clip-export-status {
+  max-height: min(96px, 20vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.clip-export-footer .trim-controls {
+  justify-content: space-between;
+}
+
+.clip-export-job {
+  flex: 1;
+  min-width: 0;
+}
+
+.clip-export-job-name {
+  display: block;
+  margin-bottom: 3px;
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+
+.clip-export-job .export-progress-label { white-space: normal; }
+
 .trim-readout {
   font-size: 12px;
   color: var(--text-secondary);
@@ -650,14 +649,33 @@ video {
 ::placeholder { color: var(--text-muted); }
 
 /* ─── Export size picker ────────────────────────────────────────────────────── */
+.export-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.export-size-row,
 .export-size {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-/* Sentence case, no tracking: this is a control label, not an eyebrow. */
+.export-size-row .export-size {
+  flex: 1;
+  min-width: 0;
+}
+
+.export-size-select {
+  flex: 1;
+  min-width: 0;
+}
+
 .export-size-label {
+  flex: 0 0 6ch;
   font-size: var(--fs-small);
   color: var(--text-secondary);
 }
@@ -747,8 +765,7 @@ button:disabled { opacity: 0.45; }
 /* ─── Settings modal (spec §4.7 folder relocation) ──────────────────────────── */
 .modal-backdrop {
   position: fixed;
-  /* Below the custom window chrome (--titlebar-h) so it stays clickable. */
-  inset: var(--titlebar-h) 0 0 0;
+  inset: 0;
   background: rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: center;
@@ -1086,7 +1103,7 @@ button:disabled { opacity: 0.45; }
 }
 .storage-dot-idle { background: var(--text-secondary); }
 .storage-dot-syncing { background: var(--accent); }
-.storage-dot-error { background: var(--danger); }
+.storage-dot-error, .storage-dot-paused { background: var(--danger); }
 
 .storage-size-row {
   display: flex;
@@ -1481,10 +1498,12 @@ button:disabled { opacity: 0.45; }
   align-items: center;
   gap: 6px;
   flex: 1;
+  min-width: 0;
 }
 
 .audio-volume-slider {
   flex: 1;
+  min-width: 0;
   height: 3px;
   cursor: pointer;
   accent-color: var(--accent);
@@ -1509,9 +1528,7 @@ button:disabled { opacity: 0.45; }
   display: flex;
   flex-direction: column;
   height: 100vh;
-  /* Sit under the custom window chrome instead of behind it, and keep the same
-     16px gutter at the bottom of the window that the cards get on the sides. */
-  padding: var(--titlebar-h) 0 16px;
+  padding-bottom: 16px;
   background: var(--bg);
   color: var(--text);
   /* Click-dragging across cards must not paint text with the system selection

@@ -42,7 +42,7 @@ interface LibraryGridProps {
   onCancelCreateFolder: () => void;
   onStartCreateFolder: () => void;
   // Clip actions
-  onOpenClip: (path: string) => void;
+  onOpenClip: (entry: ClipRow) => void;
   onToggleFavorite: (entry: ClipRow) => void;
   onAddToFolder: (clipId: number, folderId: number) => void;
   onRemoveFromCurrentFolder: (clipId: number) => void;
@@ -176,7 +176,7 @@ export default function LibraryGrid({
     if (e.target !== e.currentTarget) return;
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      onOpenClip(entry.path);
+      onOpenClip(entry);
     } else if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
       e.preventDefault();
       const box = e.currentTarget.getBoundingClientRect();
@@ -335,7 +335,7 @@ export default function LibraryGrid({
                 role={editing ? undefined : "button"}
                 tabIndex={editing ? -1 : 0}
                 aria-label={`Open ${entry.displayName}`}
-                onClick={() => onOpenClip(entry.path)}
+                onClick={() => onOpenClip(entry)}
                 onContextMenu={e => {
                   e.preventDefault();
                   openMenu(entry, e.clientX, e.clientY, e.currentTarget);

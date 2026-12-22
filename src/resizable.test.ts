@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clamp, parseStoredSize } from "./resizable";
+import { clamp, parseStoredSize, resizeFromKey } from "./resizable";
 
 describe("clamp", () => {
   it("passes through a value within range", () => {
@@ -31,5 +31,20 @@ describe("parseStoredSize", () => {
   });
   it("clamps the fallback itself when the fallback is out of range", () => {
     expect(parseStoredSize(null, 999, 184, 480)).toBe(480);
+  });
+});
+
+describe("resizeFromKey", () => {
+  it("uses the axis and its step size", () => {
+    expect(resizeFromKey("ArrowUp", "y", 30, 16, 42)).toBe(35);
+    expect(resizeFromKey("ArrowLeft", "x", 260, 100, 400)).toBe(240);
+    expect(resizeFromKey("ArrowRight", "y", 30, 16, 42)).toBeUndefined();
+  });
+
+  it("supports Home and End and clamps arrow movements", () => {
+    expect(resizeFromKey("Home", "y", 30, 16, 42)).toBe(16);
+    expect(resizeFromKey("End", "x", 260, 100, 400)).toBe(400);
+    expect(resizeFromKey("ArrowDown", "y", 18, 16, 42)).toBe(16);
+    expect(resizeFromKey("ArrowRight", "x", 395, 100, 400)).toBe(400);
   });
 });

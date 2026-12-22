@@ -7,7 +7,7 @@
 use crate::probe::ClipMeta;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -62,7 +62,7 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-fn filename_of(path: &str) -> String {
+pub(crate) fn filename_of(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
@@ -74,10 +74,21 @@ pub fn open_db(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
+pub(crate) fn open_portable_db(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|e| e.to_string())?;
+    init_schema(&conn, false)?;
+    Ok(conn)
+}
+
 /// Creates the schema if it does not already exist. Idempotent — safe to call on
 /// every open.
 pub fn init_db(conn: &Connection) -> Result<(), String> {
-    conn.execute_batch(
+    init_schema(conn, true)
+}
+
+fn init_schema(conn: &Connection, read_local_mtime: bool) -> Result<(), String> {
+    let schema = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    schema.execute_batch(
         "CREATE TABLE IF NOT EXISTS clips (
             id                INTEGER PRIMARY KEY,
             path              TEXT NOT NULL UNIQUE,
@@ -93,7 +104,8 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             missing           INTEGER NOT NULL DEFAULT 0,
             added_at          INTEGER NOT NULL,
             captured_at       INTEGER,
-            file_mtime        INTEGER
+            file_mtime        INTEGER,
+            preserve_local    INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS clips_thumbnail_path ON clips(thumbnail_path);
         CREATE TABLE IF NOT EXISTS removed_clips (path TEXT PRIMARY KEY);
@@ -111,16 +123,103 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             folder_id INTEGER NOT NULL,
             PRIMARY KEY (clip_id, folder_id)
         );
+        CREATE TABLE IF NOT EXISTS trim_originals (
+            path TEXT PRIMARY KEY,
+            clip_id INTEGER,
+            original TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS bundle_imports (
+            staging TEXT PRIMARY KEY,
+            publications TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS folder_moves (
+            source_root TEXT PRIMARY KEY,
+            target_root TEXT NOT NULL,
+            complete INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS move_directories (
+            source_root TEXT PRIMARY KEY, target_root TEXT NOT NULL, marker TEXT NOT NULL, files TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS move_files (
+            source_root TEXT NOT NULL,
+            target_root TEXT NOT NULL,
+            source TEXT PRIMARY KEY,
+            stage TEXT NOT NULL,
+            digest TEXT NOT NULL,
+            indexed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS clip_deletions (
+            path TEXT PRIMARY KEY, files TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS local_replacements (
+            source TEXT PRIMARY KEY, operation TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pending_trims (
+            path TEXT PRIMARY KEY,
+            operation TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS sync_conflicts (
+            identity TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (identity, name)
+        );
+        CREATE TABLE IF NOT EXISTS sync_exclusions (
+            identity TEXT NOT NULL,
+            name TEXT NOT NULL,
+            pending INTEGER NOT NULL,
+            PRIMARY KEY (identity, name)
+        );
+        CREATE TABLE IF NOT EXISTS index_revision (id INTEGER PRIMARY KEY CHECK(id = 1), value INTEGER NOT NULL);
+        INSERT OR IGNORE INTO index_revision VALUES (1, 1);
+        CREATE TABLE IF NOT EXISTS index_uploaded (identity TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS index_local_snapshot (identity TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS index_clip_update AFTER UPDATE OF display_name, favorite, path ON clips
+        WHEN NEW.display_name IS NOT OLD.display_name OR NEW.favorite IS NOT OLD.favorite OR NEW.path IS NOT OLD.path
+        BEGIN UPDATE index_revision SET value = value + 1; END;
+        CREATE TRIGGER IF NOT EXISTS index_clip_insert AFTER INSERT ON clips
+        BEGIN UPDATE index_revision SET value = value + 1; END;
+        CREATE TRIGGER IF NOT EXISTS index_clip_delete AFTER DELETE ON clips
+        BEGIN UPDATE index_revision SET value = value + 1; END;
+        CREATE TRIGGER IF NOT EXISTS index_membership_insert AFTER INSERT ON clip_folders
+        BEGIN UPDATE index_revision SET value = value + 1; END;
+        CREATE TRIGGER IF NOT EXISTS index_membership_delete AFTER DELETE ON clip_folders
+        BEGIN UPDATE index_revision SET value = value + 1; END;
+        CREATE TRIGGER IF NOT EXISTS index_folder_delete AFTER DELETE ON folders
+        BEGIN UPDATE index_revision SET value = value + 1; END;
         CREATE TABLE IF NOT EXISTS sync_state (
             path TEXT PRIMARY KEY,
             size_bytes INTEGER NOT NULL,
             mtime INTEGER NOT NULL,
             remote_name TEXT NOT NULL,
             uploaded_at INTEGER NOT NULL
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS sync_versions (
+            identity TEXT NOT NULL, path TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+            mtime INTEGER NOT NULL, remote_name TEXT NOT NULL, uploaded_at INTEGER NOT NULL,
+            PRIMARY KEY (identity, path)
+        );
+        CREATE TABLE IF NOT EXISTS quarantined_sync_exclusions (
+            identity TEXT NOT NULL, name TEXT NOT NULL, pending INTEGER NOT NULL,
+            PRIMARY KEY (identity, name)
+        );
+        CREATE TABLE IF NOT EXISTS quarantined_sync_conflicts (
+            identity TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (identity, name)
+        );
+        CREATE TABLE IF NOT EXISTS quarantined_index_uploaded (
+            identity TEXT PRIMARY KEY, revision INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS verified_sync_targets (identity TEXT PRIMARY KEY);
+        INSERT OR IGNORE INTO quarantined_sync_exclusions
+            SELECT * FROM sync_exclusions WHERE identity NOT GLOB 'sftp:*' AND identity NOT GLOB 'oauth:v1:*';
+        DELETE FROM sync_exclusions WHERE identity NOT GLOB 'sftp:*' AND identity NOT GLOB 'oauth:v1:*';
+        INSERT OR IGNORE INTO quarantined_sync_conflicts
+            SELECT * FROM sync_conflicts WHERE identity NOT GLOB 'sftp:*' AND identity NOT GLOB 'oauth:v1:*';
+        DELETE FROM sync_conflicts WHERE identity NOT GLOB 'sftp:*' AND identity NOT GLOB 'oauth:v1:*';
+        INSERT OR IGNORE INTO quarantined_index_uploaded
+            SELECT * FROM index_uploaded WHERE identity NOT GLOB 'sftp:*' AND identity NOT GLOB 'oauth:v1:*';
+        DELETE FROM index_uploaded WHERE identity NOT GLOB 'sftp:*' AND identity NOT GLOB 'oauth:v1:*';",
     )
     .map_err(|e| e.to_string())?;
-    migrate_clip_columns(conn)
+    schema.commit().map_err(|e| e.to_string())?;
+    migrate_clip_columns(conn, read_local_mtime)
 }
 
 /// Adds columns introduced after a database was first created. `CREATE TABLE IF
@@ -133,7 +232,7 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
 /// retried — leaving those clips ordered by `added_at` with nothing to show for
 /// it. Inside a transaction a crash rolls the schema back and the next open
 /// simply retries.
-fn migrate_clip_columns(conn: &Connection) -> Result<(), String> {
+fn migrate_clip_columns(conn: &Connection, read_local_mtime: bool) -> Result<(), String> {
     let existing = |name: &str| -> Result<bool, String> {
         let mut stmt = conn
             .prepare("SELECT name FROM pragma_table_info('clips')")
@@ -148,7 +247,8 @@ fn migrate_clip_columns(conn: &Connection) -> Result<(), String> {
 
     let add_captured_at = !existing("captured_at")?;
     let add_file_mtime = !existing("file_mtime")?;
-    if !add_captured_at && !add_file_mtime {
+    let add_preserve_local = !existing("preserve_local")?;
+    if !add_captured_at && !add_file_mtime && !add_preserve_local {
         return ensure_capture_index(conn);
     }
 
@@ -158,7 +258,7 @@ fn migrate_clip_columns(conn: &Connection) -> Result<(), String> {
     // metadata-less clips; files that vanish keep NULL and sort last. Collected
     // before the transaction so no filesystem walk happens while holding a write
     // lock, and read before the ALTER because the column does not exist yet.
-    let backfill: Vec<(i64, i64)> = if add_file_mtime {
+    let backfill: Vec<(i64, i64)> = if add_file_mtime && read_local_mtime {
         let paths: Vec<(i64, String)> = {
             let mut stmt = conn
                 .prepare("SELECT id, path FROM clips")
@@ -179,6 +279,13 @@ fn migrate_clip_columns(conn: &Connection) -> Result<(), String> {
     };
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    if add_preserve_local {
+        tx.execute(
+            "ALTER TABLE clips ADD COLUMN preserve_local INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
     if add_captured_at {
         tx.execute("ALTER TABLE clips ADD COLUMN captured_at INTEGER", [])
             .map_err(|e| e.to_string())?;
@@ -366,7 +473,7 @@ pub fn was_removed(conn: &Connection, path: &str) -> Result<bool, String> {
     .map_err(|e| e.to_string())
 }
 
-fn drop_clip_rows(conn: &Connection, id: i64, path: &str) -> Result<(), String> {
+pub(crate) fn drop_clip_rows(conn: &Connection, id: i64, path: &str) -> Result<(), String> {
     sync_state_remove(conn, path)?;
     conn.execute("DELETE FROM clip_folders WHERE clip_id = ?1", params![id])
         .map_err(|e| e.to_string())?;
@@ -384,27 +491,16 @@ pub fn remove_clip(conn: &Connection, id: i64) -> Result<(), String> {
     tx.execute("INSERT OR IGNORE INTO removed_clips VALUES (?1)", [&path])
         .map_err(|e| e.to_string())?;
     drop_clip_rows(&tx, id, &path)?;
+    tx.execute(
+        "UPDATE trim_originals SET clip_id = NULL WHERE path = ?1",
+        [&path],
+    )
+    .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 
-/// The confirmed row and path must still agree. Stage all SQL before touching
-/// the file so a read-only database or failed unlink leaves the index intact.
 pub fn delete_clip_file(conn: &Connection, id: i64, path: &str) -> Result<(), String> {
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    if clip_id_by_path(&tx, path)? != Some(id) {
-        return Err("The library entry changed. Select the clip again.".into());
-    }
-    let file = Path::new(path);
-    if !file.is_absolute()
-        || !crate::setup::is_video_extension(file)
-        || !file.symlink_metadata().is_ok_and(|m| m.is_file())
-    {
-        return Err(format!("Not a regular video file: {path}"));
-    }
-    drop_clip_rows(&tx, id, path)?;
-    std::fs::remove_file(file).map_err(|e| format!("Could not delete {path}: {e}"))?;
-    tx.commit()
-        .map_err(|e| format!("File deleted, but updating the library failed: {e}"))
+    crate::reversible_trim::delete_recording(conn, id, path, None)
 }
 
 /// Toggles a clip's favorite flag.
@@ -436,6 +532,18 @@ pub fn relink_clip_path(conn: &Connection, old_path: &str, new_path: &str) -> Re
         params![new_path, old_path],
     )
     .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE trim_originals SET path = ?1 WHERE path = ?2",
+        params![new_path, old_path],
+    )
+    .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE OR IGNORE removed_clips SET path = ?1 WHERE path = ?2",
+        params![new_path, old_path],
+    )
+    .map_err(|e| e.to_string())?;
+    // The old relative name may address a different remote object after the move.
+    sync_state_remove(conn, old_path)?;
     Ok(())
 }
 
@@ -458,14 +566,10 @@ pub fn relink_clip_prefix(
         .map_err(|e| e.to_string())?;
 
     let mut changed = 0;
-    for (id, path) in rows {
-        if let Some(rest) = path.strip_prefix(old_prefix) {
-            let new_path = format!("{new_prefix}{rest}");
-            conn.execute(
-                "UPDATE clips SET path = ?1 WHERE id = ?2",
-                params![new_path, id],
-            )
-            .map_err(|e| e.to_string())?;
+    for (_, path) in rows {
+        if let Ok(rest) = Path::new(&path).strip_prefix(old_prefix) {
+            let new_path = Path::new(new_prefix).join(rest);
+            relink_clip_path(conn, &path, &new_path.to_string_lossy())?;
             changed += 1;
         }
     }
@@ -477,6 +581,260 @@ pub fn clip_id_by_path(conn: &Connection, path: &str) -> Result<Option<i64>, Str
     conn.query_row("SELECT id FROM clips WHERE path = ?1", params![path], |r| r.get(0))
         .optional()
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn clip_index_fields(
+    conn: &Connection,
+    path: &str,
+) -> Result<Option<(i64, String, bool, i64)>, String> {
+    conn.query_row(
+        "SELECT id, display_name, favorite, added_at FROM clips WHERE path = ?1",
+        [path],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn clip_folder_names(conn: &Connection, clip_id: i64) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM folders JOIN clip_folders ON folder_id = folders.id
+                  WHERE clip_id = ?1 ORDER BY name COLLATE NOCASE",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([clip_id], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<rusqlite::Result<_>>()
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn preserve_local_clip(conn: &Connection, path: &str) -> Result<(), String> {
+    let updated = conn
+        .execute(
+            "UPDATE clips SET preserve_local = 1 WHERE path = ?1",
+            [path],
+        )
+        .map_err(|e| e.to_string())?;
+    if updated != 1 {
+        return Err("The library entry changed. Select the clip again.".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn record_sync_conflict(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT OR IGNORE INTO sync_conflicts VALUES (?1, ?2)",
+        params![identity, name],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn has_sync_conflict(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_conflicts WHERE identity = ?1 AND name = ?2)",
+        params![identity, name],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn clear_sync_conflict(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM sync_conflicts WHERE identity = ?1 AND name = ?2",
+        params![identity, name],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn exclusion(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+) -> Result<Option<bool>, String> {
+    conn.query_row(
+        "SELECT pending FROM sync_exclusions WHERE identity = ?1 AND name = ?2",
+        params![identity, name],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn publication_pending(conn: &Connection, path: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM bundle_imports, json_each(publications)
+            WHERE json_extract(json_each.value, '$.target') = ?1)
+         OR EXISTS(SELECT 1 FROM pending_trims WHERE path = ?1)
+         OR EXISTS(SELECT 1 FROM clip_deletions WHERE path = ?1)
+         OR EXISTS(SELECT 1 FROM local_replacements WHERE source = ?1)",
+        [path], |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
+pub(crate) fn sync_version_matches(
+    conn: &Connection,
+    identity: &str,
+    path: &str,
+    size: u64,
+    mtime: i64,
+) -> Result<bool, String> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM sync_versions WHERE identity = ?1 AND path = ?2 AND size_bytes = ?3 AND mtime = ?4)",
+        params![identity, path, size, mtime], |row| row.get(0)).map_err(|e| e.to_string())
+}
+
+pub(crate) fn has_recorded_remote_name(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sync_versions WHERE identity = ?1 AND remote_name = ?2)",
+        params![identity, name],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn record_verified_oauth_target(conn: &Connection, identity: &str) -> Result<(), String> {
+    conn.execute("INSERT OR IGNORE INTO verified_sync_targets VALUES (?1)", [identity])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn verified_oauth_targets(conn: &Connection) -> Result<Vec<String>, String> {
+    let mut statement = conn
+        .prepare("SELECT identity FROM verified_sync_targets")
+        .map_err(|e| e.to_string())?;
+    let rows = statement.query_map([], |row| row.get(0)).map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+pub(crate) fn quarantined_sync_name(conn: &Connection, name: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM quarantined_sync_exclusions WHERE name = ?1)
+             OR EXISTS(SELECT 1 FROM quarantined_sync_conflicts WHERE name = ?1)",
+        [name],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn pending_deletions(conn: &Connection, identity: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM sync_exclusions WHERE identity = ?1 AND pending = 1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([identity], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn set_exclusion(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+    pending: bool,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO sync_exclusions VALUES (?1, ?2, ?3)
+         ON CONFLICT(identity, name) DO UPDATE SET pending = excluded.pending",
+        params![identity, name, pending],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn clear_exclusion(conn: &Connection, identity: &str, name: &str) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM sync_exclusions WHERE identity = ?1 AND name = ?2 AND pending = 0",
+        params![identity, name],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn mark_index_dirty(conn: &Connection) -> Result<(), String> {
+    conn.execute("UPDATE index_revision SET value = value + 1", [])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn dirty_revision(conn: &Connection, identity: &str) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT value FROM index_revision WHERE value > COALESCE(
+            (SELECT revision FROM index_uploaded WHERE identity = ?1), 0
+        )",
+        [identity],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn last_index_snapshot(conn: &Connection, identity: &str) -> Result<Option<String>, String> {
+    conn.query_row(
+        "SELECT snapshot FROM index_local_snapshot WHERE identity = ?1",
+        [identity],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn store_index_snapshot(
+    conn: &Connection,
+    identity: &str,
+    snapshot: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO index_local_snapshot VALUES (?1, ?2)
+         ON CONFLICT(identity) DO UPDATE SET snapshot = excluded.snapshot",
+        params![identity, snapshot],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn acknowledge_index(
+    conn: &Connection,
+    identity: &str,
+    revision: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO index_uploaded VALUES (?1, ?2)
+         ON CONFLICT(identity) DO UPDATE SET revision = MAX(revision, excluded.revision)",
+        params![identity, revision],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn should_preserve_local(conn: &Connection, path: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM clips WHERE path = ?1 AND preserve_local = 1)
+         OR EXISTS(SELECT 1 FROM trim_originals WHERE path = ?1)
+         OR EXISTS(SELECT 1 FROM pending_trims WHERE path = ?1)",
+        [path],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Finds a folder's id by exact name, if it exists.
@@ -493,55 +851,220 @@ pub struct ImportStats {
     pub added: usize,
     pub missing: usize,
     pub folders: usize,
+    pub renamed: usize,
+    pub skipped: usize,
 }
 
-/// Copies this library's index into a fresh DB at `dest_path`, rewriting every
-/// clip path relative to `root` (spec §4.6). Ids are preserved so folder
-/// memberships copy verbatim; thumbnails are dropped (cache regenerates lazily).
-/// Returns (relative_path, absolute_source_path) for each clip so the caller can
-/// optionally add the files to the bundle.
+#[derive(Debug, Clone)]
+pub(crate) struct BundleEntry {
+    pub clip_path: String,
+    pub digest: Option<String>,
+    pub original_path: Option<String>,
+    pub original_digest: Option<String>,
+}
+
 pub fn export_index(
     src: &Connection,
     dest_path: &Path,
     root: &str,
 ) -> Result<Vec<(String, String)>, String> {
+    export_bundle_index(src, dest_path, root, false)
+}
+
+/// The portable map lives in the same SQLite snapshot as the rows and folder links.
+pub(crate) fn export_bundle_index(
+    src: &Connection,
+    dest_path: &Path,
+    root: &str,
+    include_files: bool,
+) -> Result<Vec<(String, String)>, String> {
+    let source = src.unchecked_transaction().map_err(|e| e.to_string())?;
+    let clips = list_clips(&source)?;
+    let memberships = read_memberships(&source)?;
+    let folders = {
+        let mut stmt = source
+            .prepare("SELECT id, name, created_at FROM folders")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let clip_fields = {
+        let mut stmt = source
+            .prepare("SELECT id, file_mtime, preserve_local FROM clips")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    (r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<HashMap<_, _>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    source.commit().map_err(|e| e.to_string())?;
+
     let dest = open_db(dest_path)?;
-    dest.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    dest.execute_batch(
+        "CREATE TABLE bundle_format (version INTEGER NOT NULL);
+         INSERT INTO bundle_format VALUES (1);
+         CREATE TABLE bundle_media (
+            clip_id INTEGER PRIMARY KEY,
+            clip_path TEXT NOT NULL UNIQUE,
+            digest TEXT,
+            original_path TEXT UNIQUE,
+            original_digest TEXT
+         );",
+    )
+    .map_err(|e| e.to_string())?;
+    let tx = dest.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut files = Vec::new();
-    for c in list_clips(src)? {
+    let mut occupied = HashSet::new();
+    let mut directories = HashMap::new();
+    for c in clips {
         let rel = crate::bundle::relativize_path(&c.path, root);
-        dest.execute(
+        let rel = crate::bundle::safe_relative(&rel)
+            .ok()
+            .filter(|rel| {
+                let top = rel.split('/').next().unwrap_or("").to_ascii_lowercase();
+                !matches!(top.as_str(), "_external" | "_originals")
+                    && !occupied.contains(&rel.to_lowercase())
+                    && !directories.contains_key(&rel.to_lowercase())
+                    && Path::new(rel).ancestors().skip(1).all(|p| {
+                        let exact = p.to_string_lossy().replace('\\', "/");
+                        let key = exact.to_lowercase();
+                        !occupied.contains(&key)
+                            && directories.get(&key).is_none_or(|value| value == &exact)
+                    })
+            })
+            .unwrap_or_else(|| crate::bundle::portable_name(c.id, &c.path));
+        occupied.insert(rel.to_lowercase());
+        for dir in Path::new(&rel).ancestors().skip(1) {
+            let exact = dir.to_string_lossy().replace('\\', "/");
+            directories.insert(exact.to_lowercase(), exact);
+        }
+
+        let (file_mtime, preserve_local) = clip_fields[&c.id];
+        let digest = if include_files {
+            Some(
+                crate::reversible_trim::fingerprint(Path::new(&c.path))
+                    .map_err(|e| format!("{}: {e}", c.path))?,
+            )
+        } else {
+            None
+        };
+        let original = match &digest {
+            Some(digest) => crate::reversible_trim::verified_original(src, &c.path, digest)?,
+            None => None,
+        };
+        let original_path = original
+            .as_ref()
+            .map(|_| format!("_originals/{}/original.snippit-backup", c.id));
+        tx.execute(
             "INSERT INTO clips
                 (id, path, display_name, duration_secs, width, height, container,
                  video_codec, audio_track_count, thumbnail_path, favorite, missing, added_at,
-                 captured_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, 0, ?11, ?12)",
+                 captured_at, file_mtime, preserve_local)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, 0, ?11, ?12, ?13, ?14)",
             params![
-                c.id, rel, c.display_name, c.duration_secs, c.width as i64, c.height as i64,
-                c.container, c.video_codec, c.audio_track_count as i64, c.favorite as i64, c.added_at,
-                c.captured_at
+                c.id,
+                rel,
+                c.display_name,
+                c.duration_secs,
+                c.width,
+                c.height,
+                c.container,
+                c.video_codec,
+                c.audio_track_count,
+                c.favorite,
+                c.added_at,
+                c.captured_at,
+                file_mtime,
+                preserve_local
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO bundle_media VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                c.id,
+                rel,
+                digest,
+                original_path,
+                original.as_ref().map(|o| &o.original_digest)
             ],
         )
         .map_err(|e| e.to_string())?;
         files.push((rel, c.path));
+        if let (Some(path), Some(original)) = (original_path, original) {
+            files.push((path, original.backup.to_string_lossy().into_owned()));
+        }
     }
-    for f in list_folders(src)? {
-        dest.execute(
-            "INSERT INTO folders (id, name, created_at) VALUES (?1, ?2, 0)",
-            params![f.id, f.name],
+    for (id, name, created_at) in folders {
+        tx.execute(
+            "INSERT INTO folders (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![id, name, created_at],
         )
         .map_err(|e| e.to_string())?;
     }
-    let memberships = read_memberships(src)?;
     for (clip_id, folder_id) in memberships {
-        dest.execute(
-            "INSERT OR IGNORE INTO clip_folders (clip_id, folder_id) VALUES (?1, ?2)",
+        tx.execute(
+            "INSERT INTO clip_folders VALUES (?1, ?2)",
             params![clip_id, folder_id],
         )
         .map_err(|e| e.to_string())?;
     }
-    dest.execute_batch("COMMIT").map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(files)
+}
+
+pub(crate) fn bundle_manifest(
+    conn: &Connection,
+) -> Result<Option<HashMap<i64, BundleEntry>>, String> {
+    let versioned: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'bundle_format' AND type = 'table')",
+        [], |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !versioned {
+        return Ok(None);
+    }
+    let version: i64 = conn
+        .query_row("SELECT version FROM bundle_format", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    if version != 1 {
+        return Err(format!("Unsupported library bundle version {version}."));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT clip_id, clip_path, digest, original_path, original_digest FROM bundle_media",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                BundleEntry {
+                    clip_path: row.get(1)?,
+                    digest: row.get(2)?,
+                    original_path: row.get(3)?,
+                    original_digest: row.get(4)?,
+                },
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<HashMap<_, _>, _>>()
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 
 /// Imports a bundle's index into this library (spec §4.6). Clip paths are
@@ -555,10 +1078,41 @@ pub fn import_index(
     new_root: &str,
     replace: bool,
 ) -> Result<ImportStats, String> {
-    dest.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+    let mut mapped = HashMap::new();
+    for clip in list_clips(bundle)? {
+        let relative = crate::bundle::safe_relative(&clip.path)
+            .unwrap_or_else(|_| crate::bundle::portable_name(clip.id, &clip.path));
+        let path = Path::new(new_root).join(relative);
+        mapped.insert(
+            clip.id,
+            ImportedClip {
+                missing: !path.is_file(),
+                path: path.to_string_lossy().into_owned(),
+                original: None,
+            },
+        );
+    }
+    let tx = dest.unchecked_transaction().map_err(|e| e.to_string())?;
+    let result = import_mapped_index(&tx, bundle, replace, &mapped)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+pub(crate) struct ImportedClip {
+    pub path: String,
+    pub missing: bool,
+    pub original: Option<crate::reversible_trim::Original>,
+}
+
+pub(crate) fn import_mapped_index(
+    dest: &Connection,
+    bundle: &Connection,
+    replace: bool,
+    mapped: &HashMap<i64, ImportedClip>,
+) -> Result<ImportStats, String> {
     if replace {
         dest.execute_batch(
-            "DELETE FROM clip_folders; DELETE FROM folders; DELETE FROM clips;",
+            "DELETE FROM clip_folders; DELETE FROM folders; DELETE FROM clips; UPDATE trim_originals SET clip_id = NULL;",
         )
         .map_err(|e| e.to_string())?;
     }
@@ -584,21 +1138,31 @@ pub fn import_index(
     let mut added = 0;
     let mut missing = 0;
     for c in list_clips(bundle)? {
-        let abs = crate::bundle::absolutize_path(&c.path, new_root);
-        let dest_id = match existing_by_path.get(&abs) {
+        let target = mapped
+            .get(&c.id)
+            .ok_or("Bundle clip is missing its path mapping.")?;
+        let abs = &target.path;
+        let dest_id = match existing_by_path.get(abs) {
             Some(&id) => id, // merge: keep the existing clip
             None => {
-                let is_missing = !Path::new(&abs).exists();
+                let is_missing = target.missing;
+                let (file_mtime, preserve_local): (Option<i64>, bool) = bundle
+                    .query_row(
+                        "SELECT file_mtime, preserve_local FROM clips WHERE id = ?1",
+                        [c.id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
                 dest.execute(
                     "INSERT INTO clips
                         (path, display_name, duration_secs, width, height, container,
                          video_codec, audio_track_count, thumbnail_path, favorite, missing, added_at,
-                         captured_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12)",
+                         captured_at, file_mtime, preserve_local)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14)",
                     params![
                         abs, c.display_name, c.duration_secs, c.width as i64, c.height as i64,
                         c.container, c.video_codec, c.audio_track_count as i64, c.favorite as i64,
-                        is_missing as i64, c.added_at, c.captured_at
+                        is_missing, c.added_at, c.captured_at, file_mtime, preserve_local || target.original.is_some()
                     ],
                 )
                 .map_err(|e| e.to_string())?;
@@ -607,10 +1171,13 @@ pub fn import_index(
                     missing += 1;
                 }
                 let id = dest.last_insert_rowid();
-                existing_by_path.insert(abs, id);
+                existing_by_path.insert(abs.clone(), id);
                 id
             }
         };
+        if let Some(original) = &target.original {
+            crate::reversible_trim::register_original(dest, abs, dest_id, original)?;
+        }
         clip_map.insert(c.id, dest_id);
     }
 
@@ -620,8 +1187,13 @@ pub fn import_index(
         }
     }
 
-    dest.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-    Ok(ImportStats { added, missing, folders: folders_added })
+    Ok(ImportStats {
+        added,
+        missing,
+        folders: folders_added,
+        renamed: 0,
+        skipped: mapped.len() - added,
+    })
 }
 
 fn read_memberships(conn: &Connection) -> Result<Vec<(i64, i64)>, String> {
@@ -748,28 +1320,29 @@ pub fn list_unsorted_clips(conn: &Connection) -> Result<Vec<ClipRow>, String> {
 
 pub fn sync_state_upsert(
     conn: &Connection,
+    identity: &str,
     path: &str,
     size_bytes: u64,
     mtime: i64,
     remote_name: &str,
 ) -> Result<(), String> {
     conn.execute(
-        "INSERT INTO sync_state (path, size_bytes, mtime, remote_name, uploaded_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(path) DO UPDATE SET
-           size_bytes = ?2, mtime = ?3, remote_name = ?4, uploaded_at = ?5",
-        params![path, size_bytes as i64, mtime, remote_name, now_unix()],
+        "INSERT INTO sync_versions (identity, path, size_bytes, mtime, remote_name, uploaded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(identity, path) DO UPDATE SET
+           size_bytes = ?3, mtime = ?4, remote_name = ?5, uploaded_at = ?6",
+        params![identity, path, size_bytes as i64, mtime, remote_name, now_unix()],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub fn sync_state_list(conn: &Connection) -> Result<Vec<SyncRow>, String> {
+pub fn sync_state_list(conn: &Connection, identity: &str) -> Result<Vec<SyncRow>, String> {
     let mut stmt = conn
-        .prepare("SELECT path, size_bytes, mtime, remote_name, uploaded_at FROM sync_state")
+        .prepare("SELECT path, size_bytes, mtime, remote_name, uploaded_at FROM sync_versions WHERE identity = ?1")
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map([identity], |r| {
             Ok(SyncRow {
                 path: r.get(0)?,
                 size_bytes: r.get::<_, i64>(1)?.max(0) as u64,
@@ -785,19 +1358,13 @@ pub fn sync_state_list(conn: &Connection) -> Result<Vec<SyncRow>, String> {
 }
 
 pub fn sync_state_remove(conn: &Connection, path: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM sync_state WHERE path = ?1", params![path])
+    conn.execute("DELETE FROM sync_versions WHERE path = ?1", params![path])
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub fn sync_state_remove_by_remote_name(conn: &Connection, remote_name: &str) -> Result<(), String> {
-    conn.execute("DELETE FROM sync_state WHERE remote_name = ?1", params![remote_name])
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-pub fn sync_state_clear(conn: &Connection) -> Result<(), String> {
-    conn.execute("DELETE FROM sync_state", [])
+pub fn sync_state_remove_by_remote_name(conn: &Connection, identity: &str, remote_name: &str) -> Result<(), String> {
+    conn.execute("DELETE FROM sync_versions WHERE identity = ?1 AND remote_name = ?2", params![identity, remote_name])
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -838,6 +1405,48 @@ mod tests {
             captured_at: None,
             file_mtime: None,
         }
+    }
+
+    #[test]
+    fn server_deletion_exclusions_survive_reopen_and_are_scoped_by_remote() {
+        let path = std::env::temp_dir().join(format!("sync-test-{}.db", uuid::Uuid::new_v4()));
+        let conn = open_db(&path).unwrap();
+        set_exclusion(&conn, "sftp:fixture-a", "clip.mp4", true).unwrap();
+        assert_eq!(pending_deletions(&conn, "sftp:fixture-a").unwrap(), ["clip.mp4"]);
+        clear_exclusion(&conn, "sftp:fixture-a", "clip.mp4").unwrap();
+        assert!(exclusion(&conn, "sftp:fixture-a", "clip.mp4").unwrap().unwrap());
+        set_exclusion(&conn, "sftp:fixture-a", "clip.mp4", false).unwrap();
+        drop(conn);
+        let conn = open_db(&path).unwrap();
+        assert_eq!(exclusion(&conn, "sftp:fixture-b", "clip.mp4").unwrap(), None);
+        let state = exclusion(&conn, "sftp:fixture-a", "clip.mp4").unwrap();
+        assert!(!crate::sync::may_upload(state, false));
+        assert!(crate::sync::may_upload(state, true));
+        clear_exclusion(&conn, "sftp:fixture-a", "clip.mp4").unwrap();
+        assert!(crate::sync::may_upload(
+            exclusion(&conn, "sftp:fixture-a", "clip.mp4").unwrap(),
+            false
+        ));
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn metadata_revision_acknowledges_only_the_snapshot_sent() {
+        let conn = mem_db();
+        let row = upsert_clip(&conn, "/clips/a.mp4", &sample_meta(), None).unwrap();
+        let first = dirty_revision(&conn, "remote-a").unwrap().unwrap();
+        acknowledge_index(&conn, "remote-a", first).unwrap();
+        assert_eq!(dirty_revision(&conn, "remote-a").unwrap(), None);
+        rename_clip(&conn, row.id, "Game").unwrap();
+        let second = dirty_revision(&conn, "remote-a").unwrap().unwrap();
+        set_favorite(&conn, row.id, true).unwrap();
+        let folder = create_folder(&conn, "Group").unwrap();
+        add_clip_to_folder(&conn, row.id, folder.id).unwrap();
+        acknowledge_index(&conn, "remote-a", second).unwrap();
+        assert!(dirty_revision(&conn, "remote-a").unwrap().unwrap() > second);
+        assert!(dirty_revision(&conn, "remote-b").unwrap().is_some());
+        assert!(sync_state_list(&conn, "sftp:fixture").unwrap().is_empty());
     }
 
     #[test]
@@ -1168,14 +1777,14 @@ mod tests {
         let row = upsert_clip(&conn, path, &sample_meta(), None).unwrap();
         let folder = create_folder(&conn, "Games").unwrap();
         add_clip_to_folder(&conn, row.id, folder.id).unwrap();
-        sync_state_upsert(&conn, path, 5, 1, "clip.mp4").unwrap();
+        sync_state_upsert(&conn, "sftp:fixture", path, 5, 1, "clip.mp4").unwrap();
         assert!(delete_clip_file(&conn, row.id + 1, path).is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"video");
         delete_clip_file(&conn, row.id, path).unwrap();
         assert!(!file.exists());
         assert!(list_clips(&conn).unwrap().is_empty());
         assert!(list_clips_in_folder(&conn, folder.id).unwrap().is_empty());
-        assert!(sync_state_list(&conn).unwrap().is_empty());
+        assert!(sync_state_list(&conn, "sftp:fixture").unwrap().is_empty());
         assert!(!was_removed(&conn, path).unwrap());
     }
 
@@ -1314,6 +1923,30 @@ mod tests {
     }
 
     #[test]
+    fn bundle_index_gives_extra_folders_distinct_portable_paths() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        upsert_clip(&conn, "/Games/clip.mp4", &sample_meta(), None).unwrap();
+        upsert_clip(&conn, "/Games2/clip.mp4", &sample_meta(), None).unwrap();
+        upsert_clip(&conn, "/external/clip.mp4", &sample_meta(), None).unwrap();
+        let db = std::env::temp_dir().join(format!("bundle-test-{}.db", uuid::Uuid::new_v4()));
+        let files = export_index(&conn, &db, "/Games").unwrap();
+        std::fs::remove_file(db).unwrap();
+        assert_eq!(files.len(), 3);
+        assert!(files
+            .iter()
+            .any(|(path, source)| path == "clip.mp4" && source == "/Games/clip.mp4"));
+        let external: Vec<_> = files
+            .iter()
+            .filter(|(_, source)| source != "/Games/clip.mp4")
+            .collect();
+        assert!(external
+            .iter()
+            .all(|(path, _)| path.starts_with("_external/") && path.ends_with("/clip.mp4")));
+        assert_ne!(external[0].0, external[1].0);
+    }
+
+    #[test]
     fn lookup_helpers_find_by_path_and_name() {
         let conn = mem_db();
         let a = upsert_clip(&conn, "/v/a.mp4", &sample_meta(), None).unwrap();
@@ -1409,12 +2042,8 @@ mod tests {
         let a = clips.iter().find(|c| c.path.ends_with("a.mp4")).unwrap();
         let b = clips.iter().find(|c| c.path.ends_with("b.mp4")).unwrap();
         assert_eq!(a.captured_at, Some(1_234), "a capture time survived export");
-        // A bundle carries capture times but not file mtimes, and import does not
-        // re-probe (the file's mtime at its new location is the copy time, which
-        // would reorder the library on import). The tagless clip therefore keeps
-        // its original ingest order through `added_at`.
         assert_eq!(b.captured_at, None);
-        assert_eq!(b.effective_captured_at, b.added_at);
+        assert_eq!(b.effective_captured_at, 500);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1434,11 +2063,54 @@ mod tests {
     }
 
     #[test]
+    fn legacy_state_is_quarantined_and_verified_ledgers_survive_switching_accounts() {
+        let conn = mem_db();
+        let old = "drive:690b4df5-f1c7-4f4f-91af-3699988289fc";
+        set_exclusion(&conn, old, "held.mp4", true).unwrap();
+        acknowledge_index(&conn, old, 100).unwrap();
+        conn.execute("INSERT INTO sync_state VALUES ('old-path', 10, 20, 'held.mp4', 100)", [])
+            .unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER interrupt_migration BEFORE DELETE ON sync_exclusions
+             BEGIN SELECT RAISE(ABORT, 'fixture interrupted migration'); END;",
+        ).unwrap();
+        assert!(init_db(&conn).is_err());
+        assert_eq!(pending_deletions(&conn, old).unwrap(), ["held.mp4"]);
+        assert!(!quarantined_sync_name(&conn, "held.mp4").unwrap());
+        conn.execute_batch("DROP TRIGGER interrupt_migration").unwrap();
+        init_db(&conn).unwrap();
+        assert!(quarantined_sync_name(&conn, "held.mp4").unwrap());
+        assert!(pending_deletions(&conn, old).unwrap().is_empty());
+        assert!(dirty_revision(&conn, old).unwrap().is_some());
+
+        let key = |principal: &str| crate::remote::OAuthIdentity::new(
+            "drive", None, principal.into(), format!("{principal}-parent"), format!("{principal}-clips"),
+        ).key().unwrap();
+        let a = key("account-a");
+        let b = key("account-b");
+        let path = "/library/Clips/same.mp4";
+        assert!(sync_state_list(&conn, &a).unwrap().is_empty());
+        sync_state_upsert(&conn, &a, path, 10, 20, "same.mp4").unwrap();
+        set_exclusion(&conn, &a, "to-delete.mp4", true).unwrap();
+        sync_state_upsert(&conn, &b, path, 50, 60, "same.mp4").unwrap();
+        record_verified_oauth_target(&conn, &a).unwrap();
+        record_verified_oauth_target(&conn, &b).unwrap();
+        init_db(&conn).unwrap();
+        assert!(sync_version_matches(&conn, &a, path, 10, 20).unwrap());
+        assert!(sync_version_matches(&conn, &b, path, 50, 60).unwrap());
+        assert_eq!(pending_deletions(&conn, &a).unwrap(), ["to-delete.mp4"]);
+        assert!(pending_deletions(&conn, &b).unwrap().is_empty());
+        assert_eq!(verified_oauth_targets(&conn).unwrap().len(), 2);
+        sync_state_remove_by_remote_name(&conn, &b, "same.mp4").unwrap();
+        assert!(sync_version_matches(&conn, &a, path, 10, 20).unwrap());
+    }
+
+    #[test]
     fn sync_state_upsert_list_roundtrip_and_update() {
         let conn = mem_db();
-        sync_state_upsert(&conn, "/root/Clips/a.mp4", 100, 10, "a.mp4").unwrap();
-        sync_state_upsert(&conn, "/root/Clips/a.mp4", 200, 20, "a.mp4").unwrap();
-        let rows = sync_state_list(&conn).unwrap();
+        sync_state_upsert(&conn, "sftp:fixture", "/root/Clips/a.mp4", 100, 10, "a.mp4").unwrap();
+        sync_state_upsert(&conn, "sftp:fixture", "/root/Clips/a.mp4", 200, 20, "a.mp4").unwrap();
+        let rows = sync_state_list(&conn, "sftp:fixture").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].size_bytes, 200);
         assert_eq!(rows[0].mtime, 20);
@@ -1449,14 +2121,14 @@ mod tests {
     #[test]
     fn sync_state_remove_variants_and_clear() {
         let conn = mem_db();
-        sync_state_upsert(&conn, "/r/Clips/a.mp4", 1, 1, "a.mp4").unwrap();
-        sync_state_upsert(&conn, "/r/Clips/s/b.mp4", 1, 1, "s/b.mp4").unwrap();
+        sync_state_upsert(&conn, "sftp:fixture", "/r/Clips/a.mp4", 1, 1, "a.mp4").unwrap();
+        sync_state_upsert(&conn, "sftp:fixture", "/r/Clips/s/b.mp4", 1, 1, "s/b.mp4").unwrap();
         sync_state_remove(&conn, "/r/Clips/a.mp4").unwrap();
-        assert_eq!(sync_state_list(&conn).unwrap().len(), 1);
-        sync_state_remove_by_remote_name(&conn, "s/b.mp4").unwrap();
-        assert_eq!(sync_state_list(&conn).unwrap().len(), 0);
-        sync_state_upsert(&conn, "/r/Clips/c.mp4", 1, 1, "c.mp4").unwrap();
-        sync_state_clear(&conn).unwrap();
-        assert!(sync_state_list(&conn).unwrap().is_empty());
+        assert_eq!(sync_state_list(&conn, "sftp:fixture").unwrap().len(), 1);
+        sync_state_remove_by_remote_name(&conn, "sftp:fixture", "s/b.mp4").unwrap();
+        assert_eq!(sync_state_list(&conn, "sftp:fixture").unwrap().len(), 0);
+        sync_state_upsert(&conn, "sftp:fixture", "/r/Clips/c.mp4", 1, 1, "c.mp4").unwrap();
+        sync_state_remove(&conn, "/r/Clips/c.mp4").unwrap();
+        assert!(sync_state_list(&conn, "sftp:fixture").unwrap().is_empty());
     }
 }

@@ -175,6 +175,26 @@ impl ExportDevice {
     }
 }
 
+pub fn build_in_place_trim_args(input: &str, start: f64, end: f64, output: &str) -> Vec<String> {
+    vec![
+        "-nostdin".into(),
+        "-v".into(),
+        "error".into(),
+        "-ss".into(),
+        format!("{start:.6}"),
+        "-i".into(),
+        input.into(),
+        "-t".into(),
+        format!("{:.6}", end - start),
+        "-map".into(),
+        "0".into(),
+        "-c".into(),
+        "copy".into(),
+        "-copy_unknown".into(),
+        output.into(),
+    ]
+}
+
 /// Build ffmpeg args for a trim export with per-track audio control.
 ///
 /// Fast path (stream copy): exactly one enabled track, at volume ≈ 1.0.
@@ -253,7 +273,7 @@ fn amix_filter(enabled: &[&TrackConfig]) -> String {
         .collect();
     let labels: String = (0..enabled.len()).map(|i| format!("[a{i}]")).collect();
     parts.push(format!(
-        "{}amix=inputs={}:duration=first:normalize=0[aout]",
+        "{}amix=inputs={}:duration=longest:normalize=0[aout]",
         labels,
         enabled.len()
     ));
@@ -489,9 +509,9 @@ pub fn build_sequence_args(
             args.extend(device.video_bitrate_args(t.video_kbps));
             if device.supports_two_pass() {
                 args.extend([
-                    "-pass".to_string(),
+                    "-pass:v".to_string(),
                     t.pass.to_string(),
-                    "-passlogfile".to_string(),
+                    "-passlogfile:v".to_string(),
                     t.passlog.clone(),
                 ]);
             }
@@ -630,9 +650,9 @@ pub fn build_compress_pass_args(
         args.extend(["-map".to_string(), "0:v:0".to_string()]);
         args.extend(device.video_bitrate_args(video_kbps));
         args.extend([
-            "-pass".to_string(),
+            "-pass:v".to_string(),
             "1".to_string(),
-            "-passlogfile".to_string(),
+            "-passlogfile:v".to_string(),
             passlog.to_string(),
             "-an".to_string(),
             "-f".to_string(),
@@ -673,9 +693,9 @@ pub fn build_compress_pass_args(
     args.extend(device.video_bitrate_args(video_kbps));
     if device.supports_two_pass() {
         args.extend([
-            "-pass".to_string(),
+            "-pass:v".to_string(),
             "2".to_string(),
-            "-passlogfile".to_string(),
+            "-passlogfile:v".to_string(),
             passlog.to_string(),
         ]);
     }
@@ -832,8 +852,8 @@ mod tests {
         let args = build_compress_pass_args(
             "in.mp4", 1.0, 11.0, "out.mp4", &tracks, 1200, 128, 1, "/tmp/log", &ExportDevice::Cpu,
         );
-        assert!(args.contains(&"-pass".to_string()));
-        let p = args.iter().position(|a| a == "-pass").unwrap();
+        assert!(args.contains(&"-pass:v".to_string()));
+        let p = args.iter().position(|a| a == "-pass:v").unwrap();
         assert_eq!(args[p + 1], "1");
         assert!(args.contains(&"-an".to_string()));
         assert!(args.contains(&"1200k".to_string()));
@@ -850,6 +870,8 @@ mod tests {
         assert!(args.contains(&"0:1".to_string()));
         assert!(!args.contains(&"-filter_complex".to_string()));
         assert!(args.contains(&"aac".to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "-pass:v" && w[1] == "2"));
+        assert!(args.windows(2).any(|w| w[0] == "-passlogfile:v" && w[1] == "/tmp/log"));
         assert!(args.contains(&"128k".to_string()));
         assert!(args.contains(&"+faststart".to_string()));
         assert_eq!(args.last().unwrap(), "out.mp4");
@@ -1116,8 +1138,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "1200k"));
         assert!(args.windows(2).any(|w| w[0] == "-maxrate" && w[1] == "1200k"));
         assert!(args.windows(2).any(|w| w[0] == "-bufsize" && w[1] == "2400k"));
-        assert!(!args.contains(&"-pass".to_string()));
-        assert!(!args.contains(&"-passlogfile".to_string()));
+        assert!(!args.contains(&"-pass:v".to_string()));
+        assert!(!args.contains(&"-passlogfile:v".to_string()));
     }
 
     #[test]
@@ -1147,7 +1169,7 @@ mod tests {
         assert!(fc.contains("concat=n=2:v=1:a=0"), "fc: {fc}");
         assert!(!fc.contains("[a0]"), "no audio chains in analysis: {fc}");
         assert!(args.contains(&"-an".to_string()));
-        assert!(args.windows(2).any(|w| w[0] == "-pass" && w[1] == "1"));
+        assert!(args.windows(2).any(|w| w[0] == "-pass:v" && w[1] == "1"));
         // Music input skipped in the analysis pass.
         assert_eq!(args.iter().filter(|a| *a == "-i").count(), 2);
         assert!(args.last().unwrap() == "/dev/null" || args.last().unwrap() == "NUL");
@@ -1162,7 +1184,7 @@ mod tests {
         let args =
             build_sequence_args(&segs, 1280, 720, None, "out.mp4", &ExportDevice::Cpu, Some(&target));
         assert!(args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "1000k"));
-        assert!(args.windows(2).any(|w| w[0] == "-pass" && w[1] == "2"));
+        assert!(args.windows(2).any(|w| w[0] == "-pass:v" && w[1] == "2"));
         assert!(args.windows(2).any(|w| w[0] == "-b:a" && w[1] == "96k"));
         assert!(!args.contains(&"-crf".to_string()));
         assert_eq!(args.last().unwrap(), "out.mp4");
@@ -1179,7 +1201,7 @@ mod tests {
         );
         assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_nvenc"));
         assert!(args.windows(2).any(|w| w[0] == "-maxrate" && w[1] == "1000k"));
-        assert!(!args.contains(&"-pass".to_string()));
+        assert!(!args.contains(&"-pass:v".to_string()));
         assert_eq!(args.last().unwrap(), "out.mp4");
     }
 }

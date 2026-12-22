@@ -70,9 +70,6 @@
   --radius-md: 6px;
   --radius-lg: 10px;
 
-  /* Custom window chrome height (src/TitleBar.tsx) — screens offset against it. */
-  --titlebar-h: 32px;
-
   font-family: "Schibsted Grotesk Variable", "Schibsted Grotesk", "Segoe UI",
     Avenir, Helvetica, Arial, sans-serif;
   font-size: 14px;

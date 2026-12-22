@@ -32,3 +32,9 @@ export function displayNameFor(relPath: string, index: RemoteIndexEntry[] | null
 export function percentIsValid(p: number): boolean {
   return Number.isInteger(p) && p >= 1 && p <= 99;
 }
+
+export function customSizeCommit(draft: string, action: "edit" | "apply"): number | undefined {
+  if (action !== "apply" || !/^\d+$/.test(draft)) return undefined;
+  const value = Number(draft);
+  return percentIsValid(value) ? value : undefined;
+}

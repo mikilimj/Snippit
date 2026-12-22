@@ -8,9 +8,6 @@ on:
 permissions:
   contents: write
 
-env:
-  RCLONE_VERSION: "1.74.3"
-
 jobs:
   build:
     strategy:
@@ -52,7 +49,9 @@ jobs:
         id: cache-ffmpeg
         uses: actions/cache@v4
         with:
-          path: src-tauri/binaries
+          path: |
+            src-tauri/binaries/ffmpeg-*
+            src-tauri/binaries/ffprobe-*
           key: ffmpeg-sidecars-linux64-gpl-${{ steps.ffmpeg-etag.outputs.etag }}
 
       - name: Stage ffmpeg/ffprobe sidecars (Linux)
@@ -64,19 +63,6 @@ jobs:
           cp ffmpeg-extract/bin/ffmpeg src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu
           cp ffmpeg-extract/bin/ffprobe src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu
           chmod +x src-tauri/binaries/*
-
-      # Runs even on ffmpeg cache hits: caches saved before rclone became a
-      # sidecar contain only ffmpeg/ffprobe, so presence is checked per run.
-      - name: Stage rclone sidecar (Linux)
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          if [ ! -f src-tauri/binaries/rclone-x86_64-unknown-linux-gnu ]; then
-            curl -L -o rclone.zip "https://downloads.rclone.org/v${RCLONE_VERSION}/rclone-v${RCLONE_VERSION}-linux-amd64.zip"
-            mkdir -p src-tauri/binaries
-            unzip -j rclone.zip '*/rclone' -d src-tauri/binaries
-            mv src-tauri/binaries/rclone src-tauri/binaries/rclone-x86_64-unknown-linux-gnu
-            chmod +x src-tauri/binaries/rclone-x86_64-unknown-linux-gnu
-          fi
 
       - name: Resolve ffmpeg asset ETag (Windows)
         if: matrix.platform == 'windows-latest'
@@ -92,7 +78,9 @@ jobs:
         id: cache-ffmpeg-windows
         uses: actions/cache@v4
         with:
-          path: src-tauri/binaries
+          path: |
+            src-tauri/binaries/ffmpeg-*
+            src-tauri/binaries/ffprobe-*
           key: ffmpeg-sidecars-win64-gpl-${{ steps.ffmpeg-etag-windows.outputs.etag }}
 
       - name: Stage ffmpeg/ffprobe sidecars (Windows)
@@ -106,17 +94,15 @@ jobs:
           Copy-Item "$($dir.FullName)/bin/ffmpeg.exe" "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
           Copy-Item "$($dir.FullName)/bin/ffprobe.exe" "src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe"
 
-      - name: Stage rclone sidecar (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: pwsh
-        run: |
-          if (-not (Test-Path "src-tauri/binaries/rclone-x86_64-pc-windows-msvc.exe")) {
-            Invoke-WebRequest -Uri "https://downloads.rclone.org/v$env:RCLONE_VERSION/rclone-v$env:RCLONE_VERSION-windows-amd64.zip" -OutFile rclone.zip
-            Expand-Archive rclone.zip -DestinationPath rclone-extract
-            New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
-            $dir = Get-ChildItem -Directory rclone-extract | Select-Object -First 1
-            Copy-Item "$($dir.FullName)/rclone.exe" "src-tauri/binaries/rclone-x86_64-pc-windows-msvc.exe"
-          }
+      - name: Install Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.3'
+          cache: false
+
+      - name: Build private rclone sidecar
+        shell: bash
+        run: bash scripts/rclone/build.sh "${{ matrix.target }}"
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable

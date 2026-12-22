@@ -1,6 +1,6 @@
 import { useRef, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
 import { formatTimecode } from "./timecode";
-import { timeAtClientX, timeForKey } from "./timelineGeometry";
+import { timeAtClientX, timeForHandleDrag, timeForKey, type TrimHandleGrab } from "./timelineGeometry";
 import { useVideoClock } from "./useVideoClock";
 
 /** What a timeline drag writes: the playhead, or one of the two trim points. */
@@ -35,7 +35,7 @@ export function Timeline({
 }: Props) {
   const barRef = useRef<HTMLDivElement>(null);
   // Which gesture is in flight: scrubbing the playhead, or dragging a handle.
-  const dragRef = useRef<DragTarget | null>(null);
+  const dragRef = useRef<({ target: DragTarget } & TrimHandleGrab) | null>(null);
   const currentTime = useVideoClock(videoRef);
 
   const inSecs = inPoint ?? 0;
@@ -50,32 +50,35 @@ export function Timeline({
     return timeAtClientX(clientX, bar.getBoundingClientRect(), duration);
   }
 
-  function emit(target: DragTarget, clientX: number) {
-    const t = timeAt(clientX);
-    if (target === "seek") onSeek(t);
-    else if (target === "in") onChangeIn(t);
-    else onChangeOut(t);
-  }
-
-  // One gesture for scrubbing and trimming alike: the grabbed target decides
-  // which point the drag writes, and the rest of the handling is identical.
   function beginDrag(target: DragTarget, e: ReactPointerEvent<HTMLDivElement>) {
-    if (duration <= 0 || !e.isPrimary || e.button !== 0) return;
-    dragRef.current = target;
-    // Trimming shouldn't fight playback: park the video so the drag is a scrub.
-    if (target !== "seek") videoRef.current?.pause();
+    if (duration <= 0 || !e.isPrimary || e.button !== 0 || dragRef.current) return;
+    dragRef.current = {
+      target,
+      pointerId: e.pointerId,
+      clientX: e.clientX,
+      time: target === "in" ? inSecs : outSecs,
+      width: barRef.current?.getBoundingClientRect().width ?? 0,
+    };
     e.currentTarget.setPointerCapture(e.pointerId);
-    emit(target, e.clientX);
+    if (target === "seek") onSeek(timeAt(e.clientX));
+    else videoRef.current?.pause();
   }
 
   function moveDrag(e: ReactPointerEvent<HTMLDivElement>) {
-    const target = dragRef.current;
-    if (target === null) return;
-    emit(target, e.clientX);
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (drag.target === "seek") {
+      onSeek(timeAt(e.clientX));
+      return;
+    }
+    const next = timeForHandleDrag(drag, e.pointerId, e.clientX, duration);
+    if (next === null) return;
+    if (drag.target === "in") onChangeIn(next);
+    else onChangeOut(next);
   }
 
   function endDrag(e: ReactPointerEvent<HTMLDivElement>) {
-    if (dragRef.current === null) return;
+    if (dragRef.current?.pointerId !== e.pointerId) return;
     dragRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
@@ -105,6 +108,7 @@ export function Timeline({
     onPointerMove: moveDrag,
     onPointerUp: endDrag,
     onPointerCancel: endDrag,
+    onLostPointerCapture: endDrag,
     onKeyDown: (e: ReactKeyboardEvent<HTMLDivElement>) => {
       const next = keyStep(t, e);
       if (next === null) return;
@@ -129,6 +133,7 @@ export function Timeline({
         onPointerMove={moveDrag}
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
+        onLostPointerCapture={endDrag}
         onKeyDown={e => {
           const next = keyStep(currentTime, e);
           if (next !== null) onSeek(next);

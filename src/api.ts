@@ -82,6 +82,18 @@ export function listLibrary(): Promise<ClipRow[]> {
   return invoke<ClipRow[]>("list_library");
 }
 
+export function clipOriginalStatus(path: string): Promise<"restore" | "recover" | null> {
+  return invoke("clip_original_status", { path });
+}
+
+export function recoverClipOriginal(path: string, destination: string): Promise<ClipRow> {
+  return invoke("recover_clip_original", { path, destination });
+}
+
+export function editClipFile(path: string, range: [number, number] | null): Promise<string | null> {
+  return invoke<string | null>("edit_clip_file", { path, range });
+}
+
 /** Remove a clip from the library index only (never deletes the source file). */
 export function removeFromLibrary(id: number): Promise<void> {
   return invoke<void>("remove_from_library", { id });
@@ -91,8 +103,12 @@ export function removeFromLibrary(id: number): Promise<void> {
  * Delete a clip's source file from disk and drop it from the library index.
  * The UI owns the confirmation; this is the destructive half of "delete clip".
  */
-export function deleteClipFile(id: number, path: string): Promise<void> {
-  return invoke<void>("delete_clip_file", { id, path });
+export function clipDeleteOriginal(path: string): Promise<string | null> {
+  return invoke("clip_delete_original", { path });
+}
+
+export function deleteClipFile(id: number, path: string, original: string | null): Promise<void> {
+  return invoke<void>("delete_clip_file", { id, path, original });
 }
 
 /**
@@ -188,8 +204,17 @@ export function listUnsortedLibrary(): Promise<ClipRow[]> {
 }
 
 /** Extract each requested audio stream to a temp M4A file and return their paths. */
-export function prepareAudioTracks(path: string, streamIndices: number[]): Promise<string[]> {
-  return invoke<string[]>("prepare_audio_tracks", { path, streamIndices });
+export interface PreviewAudioTrack {
+  path: string;
+  durationSecs: number;
+}
+
+export function prepareAudioTracks(path: string, streamIndices: number[]): Promise<PreviewAudioTrack[]> {
+  return invoke("prepare_audio_tracks", { path, streamIndices });
+}
+
+export function evictPreview(path: string): Promise<void> {
+  return invoke("evict_preview", { path });
 }
 
 /**
@@ -219,6 +244,11 @@ export interface ExportProgress {
   phase: string; // "Exporting" | "Analyzing" | "Compressing"
 }
 
+export interface ExportResult {
+  path: string;
+  warning: string | null;
+}
+
 export function exportTrim(
   source: string,
   inSecs: number,
@@ -226,8 +256,8 @@ export function exportTrim(
   output: string,
   trackConfigs: TrackConfig[],
   mode: ExportMode,
-): Promise<string> {
-  return invoke<string>("export_trim", { source, inSecs, outSecs, output, trackConfigs, mode });
+): Promise<ExportResult> {
+  return invoke<ExportResult>("export_trim", { source, inSecs, outSecs, output, trackConfigs, mode });
 }
 
 /** Cancel the in-flight export (kills ffmpeg); the export promise then rejects with a cancel message. */
@@ -243,8 +273,8 @@ export function exportCompressed(
   output: string,
   trackConfigs: TrackConfig[],
   targetMb: number,
-): Promise<string> {
-  return invoke<string>("export_compressed", {
+): Promise<ExportResult> {
+  return invoke<ExportResult>("export_compressed", {
     source,
     inSecs,
     outSecs,
@@ -279,8 +309,8 @@ export function exportSequence(
   music: MusicOverlay | null,
   output: string,
   targetMb: number | null,
-): Promise<string> {
-  return invoke<string>("export_sequence", { segments, music, output, targetMb });
+): Promise<ExportResult> {
+  return invoke<ExportResult>("export_sequence", { segments, music, output, targetMb });
 }
 
 /** One export encode device (CPU or a probed hardware encoder). */
@@ -310,9 +340,19 @@ export function getWatchedFolder(): Promise<string | null> {
   return invoke<string | null>("get_watched_folder");
 }
 
+export interface FolderMove {
+  completed: boolean;
+  cancelled: boolean;
+  oldRoot: string;
+  newRoot: string;
+  movedPaths: [string, string][];
+  warning: string | null;
+  watcherWarning: string | null;
+}
+
 /** Move the watched source folder to `dest`; progress arrives via `relocate-progress`. */
-export function relocateWatchedFolder(dest: string): Promise<string> {
-  return invoke<string>("relocate_watched_folder", { dest });
+export function relocateWatchedFolder(dest: string): Promise<FolderMove> {
+  return invoke<FolderMove>("relocate_watched_folder", { dest });
 }
 
 /** Extra folders watched on top of Clips/ and the watch-mode source folder. */
@@ -340,11 +380,13 @@ export interface ImportStats {
   added: number;
   missing: number;
   folders: number;
+  renamed: number;
+  skipped: number;
 }
 
 /** Export the library to a portable zip bundle; progress via `bundle-progress` (§4.6). */
-export function exportLibrary(dest: string, includeFiles: boolean): Promise<string> {
-  return invoke<string>("export_library", { dest, includeFiles });
+export function exportLibrary(dest: string, includeFiles: boolean): Promise<ExportResult> {
+  return invoke<ExportResult>("export_library", { dest, includeFiles });
 }
 
 /** Import a bundle, re-rooting clip paths under `newRoot`; merge or replace (§4.6). */
@@ -364,6 +406,10 @@ export function cancelBundle(): Promise<void> {
 export interface SetupResult {
   rootPath: string;
   warnings: string[];
+}
+
+export function libraryRecoveryWarnings(): Promise<string[]> {
+  return invoke("library_recovery_warnings");
 }
 
 export function getAppRoot(): Promise<string | null> {
@@ -388,7 +434,8 @@ export function completeSetup(
 
 export interface StorageStatus {
   provider: string | null;
-  state: "idle" | "syncing" | "error";
+  state: "idle" | "syncing" | "error" | "paused";
+  ready: boolean;
   message: string | null;
   syncedCount: number;
   pendingCount: number;
@@ -403,6 +450,7 @@ export interface RemoteFile {
 export interface SyncDiffResult {
   remoteOnly: RemoteFile[];
   localOnly: string[];
+  conflicts: string[];
 }
 
 export interface SyncSettings {
@@ -434,8 +482,14 @@ export function storageScanDiff(): Promise<SyncDiffResult> {
   return invoke<SyncDiffResult>("storage_scan_diff");
 }
 
-export function storageImportClips(relNames: string[]): Promise<number> {
-  return invoke<number>("storage_import_clips", { relNames });
+export interface RemoteImportReport {
+  imported: number;
+  failed: [string, string][];
+  metadataWarning: string | null;
+}
+
+export function storageImportClips(relNames: string[]): Promise<RemoteImportReport> {
+  return invoke<RemoteImportReport>("storage_import_clips", { relNames });
 }
 
 export function storageDeleteRemote(relName: string): Promise<void> {
@@ -448,6 +502,10 @@ export function storageDownloadThumb(relName: string): Promise<string> {
 
 export function storageSyncedRelNames(): Promise<string[]> {
   return invoke<string[]>("storage_synced_rel_names");
+}
+
+export function storageUploadSelected(relNames: string[]): Promise<{ queued: number; alreadyActive: number }> {
+  return invoke("storage_upload_selected", { relNames });
 }
 
 export function syncNow(): Promise<void> {

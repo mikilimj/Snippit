@@ -56,3 +56,77 @@ fn two_pass_compress_lands_at_or_under_the_target_size() {
     let _ = std::fs::remove_file(dir.join("snippit_compress_passlog-0.log"));
     let _ = std::fs::remove_file(dir.join("snippit_compress_passlog-0.log.mbtree"));
 }
+
+#[test]
+fn size_reencode_keeps_an_mkv_container_and_two_audio_streams() {
+    use snippit_lib::{
+        export::ExportDevice,
+        media::{build_size_reencode_args, reencode_container},
+    };
+    use std::{path::Path, process::Command};
+    let dir = std::env::temp_dir().join(format!("snippit-mkv-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let input = dir.join("input.mkv");
+    let output = dir.join("output.mkv");
+    let src = input.to_str().unwrap();
+    let dst = output.to_str().unwrap();
+    assert!(Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=2:size=128x96:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=2",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            src,
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let args = build_size_reencode_args(src, dst, 180, 32, &ExportDevice::Cpu);
+    assert!(!args.iter().any(|arg| arg == "-movflags"));
+    assert!(Command::new("ffmpeg")
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_format",
+            "-show_streams",
+            dst,
+        ])
+        .output()
+        .unwrap();
+    assert!(probe.status.success());
+    let meta =
+        snippit_lib::probe::parse_ffprobe_json(&String::from_utf8_lossy(&probe.stdout)).unwrap();
+    assert!(meta.container.split(',').any(|item| item == "matroska"));
+    assert_eq!(meta.audio_tracks.len(), 2);
+    assert!(reencode_container(Path::new("some.webm")).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}

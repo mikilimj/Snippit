@@ -6,6 +6,7 @@ import {
   sortByCapture,
   upsertByCapture,
   captureLabel,
+  createLibraryRequestGate,
   type LibraryView,
 } from "./libraryView";
 import type { ClipRow } from "./api";
@@ -141,5 +142,31 @@ describe("captureLabel", () => {
     // An mtime fallback sorts the clip but must not be presented as a
     // recording date — it would be the copy date, which is misleading.
     expect(captureLabel(row({ capturedAt: null, effectiveCapturedAt: 1_700_000_000 }))).toBeNull();
+  });
+});
+
+describe("library request order", () => {
+  it("keeps the newest request when A → B → A resolves out of order", async () => {
+    const gate = createLibraryRequestGate();
+    const oldA = gate.begin();
+    const b = gate.begin();
+    const newA = gate.begin();
+    const results = await Promise.all([
+      Promise.resolve(newA()).then(current => current && "new A"),
+      Promise.resolve(b()).then(current => current && "B error"),
+      Promise.resolve(oldA()).then(current => current && "old A"),
+    ]);
+    expect(results).toEqual(["new A", false, false]);
+  });
+
+  it("invalidates earlier refreshes when a new library or event takes over", () => {
+    const gate = createLibraryRequestGate();
+    const initial = gate.begin();
+    const refresh = gate.begin();
+    expect(initial()).toBe(false);
+    expect(refresh()).toBe(true);
+    gate.invalidate();
+    expect(refresh()).toBe(false);
+    expect(gate.begin()()).toBe(true);
   });
 });

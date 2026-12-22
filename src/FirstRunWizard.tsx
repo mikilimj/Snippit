@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { join, videoDir } from "@tauri-apps/api/path";
 import {
@@ -6,12 +6,12 @@ import {
   checkPathWritable,
   completeSetup,
   storageScanDiff,
-  storageImportClips,
   type SetupResult,
   type SyncDiffResult,
 } from "./api";
 import { canContinueFromRootStep, canFinishIngestionStep, canFinishRestoreStep, type IngestionMode } from "./wizardValidation";
 import { displayNameFor, formatSize } from "./syncDiff";
+import { importRemoteSelection } from "./remoteImport";
 import { StorageConnectForm } from "./StorageSettings";
 import logo from "./assets/logo.png";
 import "./FirstRunWizard.css";
@@ -37,7 +37,9 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
   const [remoteDiff, setRemoteDiff] = useState<SyncDiffResult | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [restoreSelected, setRestoreSelected] = useState<Set<string>>(new Set());
-  const [importing, setImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState<string | null>(null);
+  const importing = importProgress !== null;
+  const cancelRestore = useRef(false);
 
   async function checkRootPath(path: string) {
     try {
@@ -109,7 +111,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
       .then(d => {
         setRemoteDiff(d);
         // Everything pre-checked: restoring wants the whole library by default.
-        setRestoreSelected(new Set(d.remoteOnly.map(f => f.path)));
+        setRestoreSelected(new Set(d.remoteOnly.filter(file => !d.conflicts.includes(file.path)).map(f => f.path)));
       })
       .catch(e => setDiffError(String(e)));
   }
@@ -124,18 +126,32 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
   }
 
   async function finishRestore() {
-    if (!setupResult) return;
-    setImporting(true);
-    setError(null);
-    try {
-      if (restoreSelected.size > 0) {
-        await storageImportClips(Array.from(restoreSelected));
-      }
+    if (!setupResult || importing) return;
+    const paths = [...restoreSelected];
+    if (paths.length === 0) {
       onComplete(setupResult);
-    } catch (e) {
-      setError(String(e));
-      setImporting(false);
+      return;
     }
+
+    cancelRestore.current = false;
+    setImportProgress(`Checked 0 of ${paths.length}`);
+    setError(null);
+    const { imported, problems, remaining } = await importRemoteSelection(
+      paths,
+      () => cancelRestore.current,
+      checked => setImportProgress(`Checked ${checked} of ${paths.length}`),
+    );
+    setImportProgress(null);
+    setRestoreSelected(remaining);
+    setRemoteDiff(prev => prev && ({
+      ...prev,
+      remoteOnly: prev.remoteOnly.filter(file => !restoreSelected.has(file.path) || remaining.has(file.path)),
+    }));
+    if (remaining.size > 0 || problems.length > 0) {
+      setError([`Restored ${imported} recordings.`, ...problems].join(" "));
+      return;
+    }
+    onComplete(setupResult);
   }
 
   return (
@@ -313,6 +329,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
                           <input
                             type="checkbox"
                             checked={restoreSelected.has(f.path)}
+                            disabled={importing}
                             onChange={() => toggleRestoreRow(f.path)}
                           />
                           <span className="wiz-restore-name" title={f.path}>
@@ -331,13 +348,18 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
 
             {connected && diffError === null && (
               <div className="wiz-nav wiz-nav-single">
+                {importing && (
+                  <button className="btn-cancel" onClick={() => { cancelRestore.current = true; }}>
+                    Cancel
+                  </button>
+                )}
                 <button
                   className="wiz-next"
                   disabled={!canFinishRestoreStep(connected) || remoteDiff === null || importing}
                   onClick={finishRestore}
                 >
                   {importing
-                    ? "Importing…"
+                    ? importProgress
                     : restoreSelected.size > 0
                       ? `Import ${restoreSelected.size} clip${restoreSelected.size === 1 ? "" : "s"} & finish`
                       : "Finish without importing"}

@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   moveSegment,
+  remapSegments,
   removeSegment,
   sequenceDuration,
   toBackendSegments,
@@ -67,4 +68,14 @@ describe("toBackendSegments", () => {
     expect(backend.tracks).toEqual(seg.tracks);
     expect(backend.tracks[0]).not.toBe(seg.tracks[0]); // defensive copy
   });
+});
+
+it("remaps repeated clips by their exact committed paths", () => {
+  const tracks = [{ streamIndex: 1, enabled: false, volume: 0.4 }];
+  const moved = { id: 1, path: "/old/Games/a.mp4", displayName: "A", inSecs: 2, outSecs: 4, tracks };
+  const sibling = { ...moved, id: 2, path: "/old/Games2/a.mp4" };
+  const list = [moved, sibling, { ...moved, id: 3 }];
+  expect(remapSegments(list, new Map([["/old/Games/a.mp4", "/new/a.mp4"]]))).toEqual([
+    { ...moved, path: "/new/a.mp4" }, sibling, { ...moved, id: 3, path: "/new/a.mp4" },
+  ]);
 });

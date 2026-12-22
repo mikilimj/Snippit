@@ -1,5 +1,5 @@
-import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { clamp, parseStoredSize } from "./resizable";
+import { useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { clamp, parseStoredSize, resizeFromKey } from "./resizable";
 
 export interface UseResizableOptions {
   axis: "x" | "y";
@@ -14,6 +14,7 @@ export interface UseResizableResult {
   onPointerDown: (e: ReactPointerEvent<HTMLElement>) => void;
   onPointerMove: (e: ReactPointerEvent<HTMLElement>) => void;
   onPointerUp: (e: ReactPointerEvent<HTMLElement>) => void;
+  onKeyDown: (e: KeyboardEvent<HTMLElement>) => void;
 }
 
 interface DragState {
@@ -64,13 +65,24 @@ export function useResizable({
 
   function onPointerUp(e: ReactPointerEvent<HTMLElement>) {
     if (!dragState.current) return;
-    const finalSize = sizeFromEvent(e);
-    setSize(finalSize);
-    localStorage.setItem(storageKey, String(finalSize));
+    commitSize(sizeFromEvent(e));
     dragState.current = null;
     document.body.style.cursor = "";
     document.body.style.userSelect = "";
   }
 
-  return { size, onPointerDown, onPointerMove, onPointerUp };
+  function commitSize(next: number) {
+    const clamped = clamp(next, min, max);
+    setSize(clamped);
+    localStorage.setItem(storageKey, String(clamped));
+  }
+
+  function onKeyDown(e: KeyboardEvent<HTMLElement>) {
+    const next = resizeFromKey(e.key, axis, size, min, max);
+    if (next === undefined) return;
+    commitSize(next);
+    e.preventDefault();
+  }
+
+  return { size, onPointerDown, onPointerMove, onPointerUp, onKeyDown };
 }
