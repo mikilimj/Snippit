@@ -10,6 +10,28 @@ use crate::{library, probe::ClipMeta};
 pub const STAGE_PREFIX: &str = ".snippit-trim-";
 pub static FILE_EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+#[cfg(not(windows))]
+pub(crate) fn open_staged_for_sync(path: &Path) -> io::Result<File> {
+    File::open(path)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_staged_for_sync(path: &Path) -> io::Result<File> {
+    // FlushFileBuffers requires a writable handle. Copies can inherit a
+    // read-only attribute, so clear it on the staging file only while opening.
+    let permissions = fs::metadata(path)?.permissions();
+    if !permissions.readonly() {
+        return File::options().write(true).open(path);
+    }
+
+    let mut writable = permissions.clone();
+    writable.set_readonly(false);
+    fs::set_permissions(path, writable)?;
+    let handle = File::options().write(true).open(path);
+    fs::set_permissions(path, permissions)?;
+    handle
+}
+
 pub fn is_staged(path: &Path) -> bool {
     path.components()
         .any(|part| part.as_os_str().to_string_lossy().starts_with(STAGE_PREFIX))
@@ -146,7 +168,7 @@ impl Publication {
     }
 
     pub fn publish_if(&self, staged: &Path, proceed: impl FnOnce() -> bool) -> io::Result<bool> {
-        File::open(staged)?.sync_all()?;
+        open_staged_for_sync(staged)?.sync_all()?;
         if !proceed() {
             return Ok(false);
         }
@@ -665,7 +687,7 @@ pub(crate) fn replace_recording(
     let before = source.symlink_metadata().map_err(|e| e.to_string())?;
     let old_copy = stage.path().join("before.snippit-backup");
     fs::copy(source, &old_copy).map_err(|e| e.to_string())?;
-    let file = File::open(&old_copy).map_err(|e| e.to_string())?;
+    let file = open_staged_for_sync(&old_copy).map_err(|e| e.to_string())?;
     if let Ok(modified) = before.modified() {
         file.set_modified(modified).map_err(|e| e.to_string())?;
     }

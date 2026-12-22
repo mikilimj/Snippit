@@ -182,7 +182,7 @@ fn copy_into_free_name(
         return Err(std::io::Error::other("Source must be a regular file."));
     }
     fs::copy(source, &output)?;
-    fs::File::open(&output)?.sync_all()?;
+    reversible_trim::open_staged_for_sync(&output)?.sync_all()?;
     reversible_trim::check_unchanged(source, &before)?;
     for suffix in 1.. {
         let name = if suffix == 1 {
