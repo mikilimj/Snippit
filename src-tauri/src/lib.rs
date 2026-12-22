@@ -4000,6 +4000,9 @@ pub fn run() {
     let context = tauri::generate_context!();
     #[cfg(target_os = "linux")]
     let context = {
+        // GTK uses the program name as the Wayland app ID. Match the desktop
+        // entry basename so the compositor can resolve the native window icon.
+        gtk::glib::set_prgname(context.config().product_name.as_deref());
         let mut context = context;
         if let Some(window) = context
             .config_mut()

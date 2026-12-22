@@ -45,7 +45,7 @@ package() {
   install -Dm755 "src-tauri/binaries/snippit-rclone-$CARCH-unknown-linux-gnu" \
     "$pkgdir/usr/bin/snippit-rclone"
   install -Dm644 "$srcdir/snippit.desktop" \
-    "$pkgdir/usr/share/applications/snippit.desktop"
+    "$pkgdir/usr/share/applications/Snippit.desktop"
 
   install -Dm644 src-tauri/icons/32x32.png \
     "$pkgdir/usr/share/icons/hicolor/32x32/apps/snippit.png"
