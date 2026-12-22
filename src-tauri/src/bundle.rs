@@ -144,8 +144,9 @@ pub fn write_bundle(
     if cancelled() {
         return Ok(false);
     }
+    let recovery = target.path().parent().unwrap().join(".snippit-export-recovery");
     target
-        .publish_export_if(&output, || !cancelled())
+        .publish_export_if(&output, &recovery, || !cancelled(), |warning| eprintln!("{warning}"))
         .map_err(|e| e.to_string())
 }
 
@@ -714,17 +715,41 @@ fn rollback_import(
     stage: &Path,
     files: &[ImportFile],
 ) -> Result<(), String> {
-    for file in files.iter().rev() {
-        if same_file::is_same_file(&file.staged, &file.target).unwrap_or(false) {
-            if crate::reversible_trim::fingerprint(&file.target).map_err(|e| e.to_string())?
-                != file.digest
-            {
-                return Err(format!(
-                    "An imported file changed at {}.",
-                    file.target.display()
-                ));
+    let claims = stage.join(".snippit-rollback");
+    for (index, file) in files.iter().enumerate().rev() {
+        let claim = claims.join(index.to_string());
+        match claim.symlink_metadata() {
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if !same_file::is_same_file(&file.staged, &file.target).unwrap_or(false) {
+                    continue;
+                }
+                fs::create_dir_all(&claims).map_err(|e| e.to_string())?;
+                match crate::reversible_trim::rename_no_replace(&file.target, &claim) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err.to_string()),
+                }
             }
-            fs::remove_file(&file.target).map_err(|e| e.to_string())?;
+            Err(err) => return Err(err.to_string()),
+        }
+        let same_recording = claim.symlink_metadata().is_ok_and(|meta| meta.is_file())
+            && same_file::is_same_file(&file.staged, &claim).unwrap_or(false);
+        if same_recording
+            && crate::reversible_trim::fingerprint(&claim).is_ok_and(|digest| digest == file.digest)
+        {
+            fs::remove_file(&claim).map_err(|e| e.to_string())?;
+            continue;
+        }
+        crate::reversible_trim::rename_no_replace(&claim, &file.target).map_err(|err| {
+            format!(
+                "Could not restore {}: {err}. The displaced file is preserved at {}.",
+                file.target.display(),
+                claim.display()
+            )
+        })?;
+        if same_recording {
+            return Err(format!("An imported file changed at {}.", file.target.display()));
         }
     }
     conn.execute(
@@ -862,6 +887,28 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM bundle_imports", [], |row| row.get(0))
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn import_rollback_restores_an_unrelated_file_claimed_during_a_swap() {
+        let root = StagingDir::new(&std::env::temp_dir().join("snippit-rollback-swap")).unwrap();
+        let target = root.path().join("clip.mp4");
+        let staged = root.path().join("staged.mp4");
+        let claims = root.path().join(".snippit-rollback");
+        fs::create_dir(&claims).unwrap();
+        fs::write(&staged, b"recording").unwrap();
+        // Simulate recovery after the competing file was claimed under the
+        // journal's private name, before its identity could be checked.
+        fs::write(claims.join("0"), b"unrelated file").unwrap();
+        let conn = crate::library::open_db(&root.path().join("library.db")).unwrap();
+        let file = ImportFile {
+            digest: crate::reversible_trim::fingerprint(&staged).unwrap(),
+            staged,
+            target: target.clone(),
+        };
+        rollback_import(&conn, root.path(), &[file]).unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"unrelated file");
+        assert!(!claims.join("0").exists());
     }
 
     #[test]

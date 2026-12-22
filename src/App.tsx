@@ -185,8 +185,10 @@ function App() {
   // Live export progress streamed from the Rust engine (spec §4.5).
   useEffect(() => {
     const unlisten = listen<ExportProgress>("export-progress", e => setProgress(e.payload));
+    const unlistenWarning = listen<string>("export-warning", e => setGridNotice(e.payload));
     return () => {
       unlisten.then(f => f());
+      unlistenWarning.then(f => f());
     };
   }, []);
 

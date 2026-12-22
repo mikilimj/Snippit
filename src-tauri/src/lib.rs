@@ -557,7 +557,12 @@ impl VideoPublication {
         }
         if !self
             .target
-            .publish_export_if(Path::new(&self.output), || !job.slot.cancelled())
+            .publish_export_if(
+                Path::new(&self.output),
+                &app.path().app_config_dir().map_err(|e| e.to_string())?.join("export-recovery"),
+                || !job.slot.cancelled(),
+                |warning| { let _ = app.emit("export-warning", warning); },
+            )
             .map_err(|e| e.to_string())?
         {
             return Err("Export cancelled.".to_string());
@@ -1112,9 +1117,12 @@ async fn export_library(
             return Ok(false);
         }
         target
-            .publish_export_if(&scratch.path().join("bundle.zip"), || {
-                !app2.state::<BundleJob>().0.cancelled()
-            })
+            .publish_export_if(
+                &scratch.path().join("bundle.zip"),
+                &app2.path().app_config_dir().map_err(|e| e.to_string())?.join("export-recovery"),
+                || !app2.state::<BundleJob>().0.cancelled(),
+                |warning| { let _ = app2.emit("export-warning", warning); },
+            )
             .map_err(|e| e.to_string())
     })
     .await
@@ -4060,7 +4068,10 @@ pub fn run() {
             app.manage(SyncEngine::default());
             // Start auto-import if already configured; a first-run launch starts
             // it from complete_setup instead.
-            let mut recovery = recover_library(app.handle());
+            let mut recovery = reversible_trim::recover_exports(
+                &app.path().app_config_dir()?.join("export-recovery"),
+            );
+            recovery.extend(recover_library(app.handle()));
             recovery.extend(start_watching(app.handle()));
             app.manage(StartupRecovery(recovery));
             // Resume any pending uploads planned before the last shutdown.

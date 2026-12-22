@@ -210,7 +210,9 @@ impl Publication {
     pub(crate) fn publish_export_if(
         &self,
         staged: &Path,
+        journal_root: &Path,
         proceed: impl FnOnce() -> bool,
+        warn: impl FnOnce(String),
     ) -> io::Result<bool> {
         let Some(before) = &self.before else {
             return self.publish_if(staged, proceed);
@@ -220,7 +222,14 @@ impl Publication {
             return Ok(false);
         }
         let expected = self.open_export_destination(before)?;
-        self.replace_export_destination(staged, before, &expected)?;
+        self.replace_export_destination(
+            staged,
+            before,
+            &expected,
+            journal_root,
+            || self.sync_parent(),
+            warn,
+        )?;
         Ok(true)
     }
 
@@ -242,14 +251,21 @@ impl Publication {
         staged: &Path,
         before: &Metadata,
         expected: &same_file::Handle,
+        journal_root: &Path,
+        sync_published: impl FnOnce() -> io::Result<()>,
+        warn: impl FnOnce(String),
     ) -> io::Result<()> {
         let mut recovery = StagingDir::new(&self.path)?;
         let previous = recovery.path().join("previous");
+        let mut journal = ExportJournal::begin(journal_root, &self.path, &previous)?;
         // Claim the name by moving whatever occupies it into a private
         // directory. Validation after the move closes the check/rename race.
         rename_no_replace(&self.path, &previous)?;
         recovery.retain();
+        journal.stage.retain();
         let result = (|| {
+            sync_directory(recovery.path())?;
+            self.sync_parent()?;
             let metadata = previous.symlink_metadata()?;
             if !metadata.is_file()
                 || file_version(&metadata) != file_version(before)
@@ -266,20 +282,130 @@ impl Publication {
                     previous.display()
                 )));
             }
-            recovery.cleanup_on_drop();
             self.sync_parent()?;
+            recovery.cleanup_on_drop();
+            journal.stage.cleanup_on_drop();
             return Err(err);
         }
-        self.sync_parent()?;
-        recovery.cleanup_on_drop();
+        if let Err(err) = sync_published() {
+            warn(format!(
+                "Export published at {}, but directory sync failed: {err}. The previous file is preserved at {}.",
+                self.path.display(),
+                previous.display()
+            ));
+        } else {
+            recovery.cleanup_on_drop();
+            journal.stage.cleanup_on_drop();
+        }
         Ok(())
     }
 
     fn sync_parent(&self) -> io::Result<()> {
-        #[cfg(unix)]
-        File::open(self.path.parent().expect("destination has a parent"))?.sync_all()?;
-        Ok(())
+        sync_directory(self.path.parent().expect("destination has a parent"))
     }
+}
+
+fn sync_directory(_path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(_path)?.sync_all()?;
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct ExportRecovery {
+    target: PathBuf,
+    previous: PathBuf,
+}
+
+struct ExportJournal {
+    owner: Option<File>,
+    stage: StagingDir,
+}
+
+impl ExportJournal {
+    fn begin(root: &Path, target: &Path, previous: &Path) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        sync_directory(root.parent().expect("journal root has a parent"))?;
+        let stage = StagingDir::new(&root.join("export.json"))?;
+        let owner = open_export_owner(stage.path())?;
+        owner.try_lock()?;
+        let manifest = File::create(stage.path().join("export.json"))?;
+        serde_json::to_writer(
+            &manifest,
+            &ExportRecovery {
+                target: target.to_owned(),
+                previous: previous.to_owned(),
+            },
+        )?;
+        manifest.sync_all()?;
+        sync_directory(stage.path())?;
+        sync_directory(root)?;
+        Ok(Self {
+            owner: Some(owner),
+            stage,
+        })
+    }
+}
+
+impl Drop for ExportJournal {
+    fn drop(&mut self) {
+        drop(self.owner.take());
+    }
+}
+
+fn open_export_owner(stage: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(stage.join("owner"))
+}
+
+pub(crate) fn recover_exports(root: &Path) -> Vec<String> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => return vec![format!("Could not read export recovery records: {err}")],
+    };
+    let mut warnings = Vec::new();
+    for entry in entries.flatten() {
+        let stage = entry.path();
+        let result = (|| -> io::Result<()> {
+            let owner = open_export_owner(&stage)?;
+            if owner.try_lock().is_err() {
+                return Ok(());
+            }
+            let manifest = match File::open(stage.join("export.json")) {
+                Ok(manifest) => manifest,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let ExportRecovery { target, previous } = serde_json::from_reader(manifest)?;
+            match previous.symlink_metadata() {
+                Ok(_) => {
+                    if let Err(err) = rename_no_replace(&previous, &target) {
+                        return Err(io::Error::other(format!(
+                            "Could not restore {}: {err}. The displaced file is preserved at {}.",
+                            target.display(),
+                            previous.display()
+                        )));
+                    }
+                    sync_directory(target.parent().expect("destination has a parent"))?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    target.symlink_metadata()?;
+                }
+                Err(err) => return Err(err),
+            }
+            drop(owner);
+            fs::remove_dir_all(stage)
+        })();
+        if let Err(err) = result {
+            warnings.push(format!("Export recovery: {err}"));
+        }
+    }
+    warnings
 }
 
 fn export_destination_changed() -> io::Error {
@@ -318,7 +444,7 @@ pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     let from = CString::new(source.as_os_str().as_bytes())?;
     let to = CString::new(dest.as_os_str().as_bytes())?;
@@ -331,7 +457,7 @@ fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -359,7 +485,7 @@ fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
     target_os = "macos",
     windows
 )))]
-fn rename_no_replace(_source: &Path, _dest: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(_source: &Path, _dest: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -1036,17 +1162,75 @@ mod tests {
         let moved = stage.path().join("moved");
         fs::rename(&target, &moved).unwrap();
         fs::write(&target, b"unrelated file").unwrap();
+        let journals = stage.path().join("recovery");
         assert!(publication
-            .replace_export_destination(&output, before, &expected)
+            .replace_export_destination(&output, before, &expected, &journals, || Ok(()), |_| {})
             .is_err());
         assert_eq!(fs::read(&target).unwrap(), b"unrelated file");
         assert_eq!(fs::read(&moved).unwrap(), b"old export");
         assert_eq!(fs::read(&output).unwrap(), b"new export");
 
         let replace = Publication::new(&target, []).unwrap();
-        assert!(replace.publish_export_if(&output, || true).unwrap());
+        assert!(replace
+            .publish_export_if(&output, &journals, || true, |_| {})
+            .unwrap());
         assert_eq!(fs::read(&target).unwrap(), b"new export");
         fs::remove_file(&target).unwrap();
+    }
+
+    #[test]
+    fn published_overwrite_reports_a_directory_sync_warning() {
+        let root = StagingDir::new(&std::env::temp_dir().join("export-sync-test")).unwrap();
+        let target = root.path().join("video.mp4");
+        let output = root.path().join("staged.mp4");
+        let journals = root.path().join("journals");
+        fs::write(&target, b"old video").unwrap();
+        fs::write(&output, b"new video").unwrap();
+        let publication = Publication::new(&target, []).unwrap();
+        let before = publication.before.as_ref().unwrap();
+        let expected = publication.open_export_destination(before).unwrap();
+        let mut warning = None;
+        publication
+            .replace_export_destination(
+                &output,
+                before,
+                &expected,
+                &journals,
+                || Err(io::Error::other("injected sync failure")),
+                |message| warning = Some(message),
+            )
+            .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new video");
+        let journal = fs::read_dir(&journals)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let record: ExportRecovery =
+            serde_json::from_reader(File::open(journal.join("export.json")).unwrap()).unwrap();
+        assert!(warning
+            .unwrap()
+            .contains(&record.previous.display().to_string()));
+        assert_eq!(fs::read(record.previous).unwrap(), b"old video");
+    }
+
+    #[test]
+    fn restart_restores_an_export_interrupted_after_displacement() {
+        let root = StagingDir::new(&std::env::temp_dir().join("export-recovery-test")).unwrap();
+        let target = root.path().join("video.mp4");
+        let previous = root.path().join("previous");
+        let journals = root.path().join("journals");
+        fs::write(&target, b"old video").unwrap();
+        let mut journal = ExportJournal::begin(&journals, &target, &previous).unwrap();
+        journal.stage.retain();
+        rename_no_replace(&target, &previous).unwrap();
+        assert!(recover_exports(&journals).is_empty());
+        assert!(!target.exists());
+        drop(journal);
+        assert!(recover_exports(&journals).is_empty());
+        assert_eq!(fs::read(&target).unwrap(), b"old video");
+        assert_eq!(fs::read_dir(journals).unwrap().count(), 0);
     }
 
     #[test]
