@@ -176,33 +176,42 @@ video {
   gap: 10px;
 }
 
-@media (min-width: 760px) {
-  .clip-modal-body {
-    flex-direction: row;
-    gap: 16px;
-    overflow: hidden;
-  }
+.clip-settings-pane { display: contents; }
 
-  .clip-preview-pane,
-  .clip-edit-pane {
-    min-height: 0;
-    overflow-y: auto;
-  }
+.clip-modal-body[data-side-by-side="true"] {
+  flex-direction: row;
+  gap: 16px;
+  overflow: hidden;
+}
 
-  .clip-preview-pane { flex: 1; }
-  .clip-edit-pane { flex: 0 0 max(280px, 41%); }
+[data-side-by-side="true"] .clip-preview-pane,
+[data-side-by-side="true"] .clip-edit-pane {
+  min-height: 0;
+  overflow-y: auto;
+}
 
-  .clip-edit-pane .export-format { flex-basis: 100%; }
-  .clip-edit-pane .export-format select,
-  .clip-edit-pane .btn-export {
-    flex: 1;
-    min-width: 0;
-  }
+[data-side-by-side="true"] .clip-preview-pane { flex: 1; }
+
+[data-side-by-side="true"] .clip-settings-pane {
+  display: flex;
+  flex: 0 0 max(280px, 41%);
+  flex-direction: column;
+  min-width: 0;
+}
+
+[data-side-by-side="true"] .clip-edit-pane {
+  flex: 1;
+  padding: 3px 3px 10px;
+}
+
+[data-side-by-side="true"] .clip-settings-pane .clip-export-footer {
+  padding: 10px 3px 3px;
 }
 
 @media (max-width: 759px) and (max-height: 460px) {
   .clip-modal-backdrop { padding: 8px; }
   .clip-modal-body { padding: 10px; }
+  .clip-modal > .clip-export-footer { padding-inline: 10px; }
 }
 
 /* ─── Clip info bar ─────────────────────────────────────────────────────────── */
@@ -226,19 +235,40 @@ video {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1;
+  min-width: 0;
   /* Clicking the name in the popup header renames the clip. */
   cursor: text;
 }
 
 .clip-name:hover { color: var(--accent); }
 
-.clip-name-input {
-  flex: 1;
-  min-width: 0;
-  padding: 3px 8px;
+.clip-name-field {
+  position: relative;
+  min-width: 3rem;
   font-size: var(--fs-small);
   font-weight: 600;
+}
+
+/* Measure the draft with the same typography and spacing as the input. */
+.clip-name-field::before,
+.clip-name-input {
+  padding: 3px 8px;
+  border: 1px solid transparent;
+}
+
+.clip-name-field::before {
+  content: attr(data-draft) " ";
+  display: block;
+  visibility: hidden;
+  white-space: pre;
+}
+
+.clip-name-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  font: inherit;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-control);
   background: var(--surface-raised);
@@ -249,6 +279,7 @@ video {
   color: var(--text-muted);
   white-space: nowrap;
   flex-shrink: 0;
+  margin-left: auto;
   font-variant-numeric: tabular-nums;
 }
 
@@ -555,6 +586,34 @@ video {
   flex-wrap: wrap;
 }
 
+.clip-export-footer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding: 10px 14px;
+  overflow-wrap: anywhere;
+}
+
+.clip-export-footer .trim-controls {
+  justify-content: space-between;
+}
+
+.clip-export-job {
+  flex: 1;
+  min-width: 0;
+}
+
+.clip-export-job-name {
+  display: block;
+  margin-bottom: 3px;
+  font-size: var(--fs-small);
+  font-weight: 600;
+}
+
+.clip-export-job .export-progress-label { white-space: normal; }
+
 .trim-readout {
   font-size: 12px;
   color: var(--text-secondary);
@@ -584,14 +643,33 @@ video {
 ::placeholder { color: var(--text-muted); }
 
 /* ─── Export size picker ────────────────────────────────────────────────────── */
+.export-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.export-size-row,
 .export-size {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-/* Sentence case, no tracking: this is a control label, not an eyebrow. */
+.export-size-row .export-size {
+  flex: 1;
+  min-width: 0;
+}
+
+.export-size-select {
+  flex: 1;
+  min-width: 0;
+}
+
 .export-size-label {
+  flex: 0 0 6ch;
   font-size: var(--fs-small);
   color: var(--text-secondary);
 }

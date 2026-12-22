@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictPreview, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
@@ -33,9 +33,16 @@ function basename(p: string) {
 
 const MIN_PREVIEW_HEIGHT = 16;
 const MAX_PREVIEW_HEIGHT = 42;
+const wideEditor = window.matchMedia("(min-width: 760px)");
+
+function subscribeWideEditor(onChange: () => void) {
+  wideEditor.addEventListener("change", onChange);
+  return () => wideEditor.removeEventListener("change", onChange);
+}
 
 function App() {
   const [path, setPath] = useState<string | null>(null);
+  const sideBySide = useSyncExternalStore(subscribeWideEditor, () => wideEditor.matches);
   const editorRef = useDialogFocus(path !== null);
   const [gridNotice, setGridNotice] = useState<string | null>(null);
   const [meta, setMeta] = useState<ClipMeta | null>(null);
@@ -71,8 +78,14 @@ function App() {
   const [mediaEndpoint, setMediaEndpoint] = useState<string | null>(null);
   const [sizeSelection, setSizeSelection] = useState("original");
   const [customMb, setCustomMb] = useState("");
+  const customSizeRef = useRef<HTMLInputElement>(null);
+  const [showCustomSizeError, setShowCustomSizeError] = useState(false);
   const [exportMode, setExportMode] = useState<ExportMode>("fast");
-  const [exporting, setExporting] = useState(false);
+  const [exportJob, setExportJob] = useState<"trim" | "sequence" | null>(null);
+  const exportActionRef = useRef<HTMLButtonElement>(null);
+  const exporting = exportJob !== null;
+  const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [cancellingExport, setCancellingExport] = useState(false);
   const [fileEdit, setFileEdit] = useState<"trim" | "restore" | null>(null);
   const [originalStatus, setOriginalStatus] = useState<"restore" | "recover" | null>(null);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
@@ -160,6 +173,10 @@ function App() {
     }
     return () => { active = false; };
   }, [indexedPath, fileEdit]);
+
+  useLayoutEffect(() => {
+    if (exportJob) exportActionRef.current?.focus({ preventScroll: true });
+  }, [exportJob]);
 
   // Live export progress streamed from the Rust engine (spec §4.5).
   useEffect(() => {
@@ -720,47 +737,50 @@ function App() {
   }
 
   // ── Export ────────────────────────────────────────────────────────────────────
+  function validateExportSize() {
+    if (isCustomSelectionValid(sizeSelection, customMb)) return true;
+    setShowCustomSizeError(true);
+    customSizeRef.current?.focus();
+    return false;
+  }
+
   async function doExport() {
-    if (changedStreams.length) return;
+    if (exporting || fileEdit || changedStreams.length) return;
     if (!path || inPoint === null || outPoint === null) {
       setStatus("Set In and Out first.");
       return;
     }
-    if (!isCustomSelectionValid(sizeSelection, customMb)) {
-      setStatus("Enter a valid custom size in MB first.");
-      return;
-    }
+    if (!validateExportSize()) return;
     const targetMb = resolveTargetMb(sizeSelection, customMb);
     const dest = await save({ defaultPath: "clip-trimmed.mp4" });
     if (!dest) return;
-    setExporting(true);
+    setExportJob("trim");
+    setExportStatus(null);
     setProgress({ fraction: 0, phase: targetMb === null ? "Exporting" : "Analyzing" });
-    setStatus(
-      targetMb === null
-        ? `Exporting (${exportMode === "fast" ? "Fast" : "Compatible"})…`
-        : `Compressing to ${targetMb} MB (two-pass encode)…`
-    );
     try {
       const out =
         targetMb === null
           ? await exportTrim(path, inPoint, outPoint, dest, trackConfigs, exportMode)
           : await exportCompressed(path, inPoint, outPoint, dest, trackConfigs, targetMb);
-      setStatus(`Exported: ${out}`);
+      setExportStatus(`Exported: ${out}`);
     } catch (e) {
       const msg = String(e);
-      setStatus(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);
+      setExportStatus(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);
     } finally {
-      setExporting(false);
+      setExportJob(null);
+      setCancellingExport(false);
       setProgress(null);
     }
   }
 
   async function cancelExportClick() {
-    setStatus("Cancelling…");
+    setExportStatus(null);
+    setCancellingExport(true);
     try {
       await cancelExport();
     } catch (e) {
-      console.error("Cancel failed:", e);
+      setCancellingExport(false);
+      setExportStatus(`Cancel failed: ${String(e)}`);
     }
   }
 
@@ -800,31 +820,25 @@ function App() {
   }
 
   async function exportSequenceClick() {
-    if (segments.length === 0) return;
+    if (exporting || fileEdit || segments.length === 0) return;
     // The same Size dropdown drives sequences: "Original quality" = CRF encode,
     // a size target = bitrate encode of the whole stitched sequence.
-    if (!isCustomSelectionValid(sizeSelection, customMb)) {
-      setStatus("Enter a valid custom size in MB first.");
-      return;
-    }
+    if (!validateExportSize()) return;
     const targetMb = resolveTargetMb(sizeSelection, customMb);
     const dest = await save({ defaultPath: "sequence.mp4" });
     if (!dest) return;
-    setExporting(true);
+    setExportJob("sequence");
+    setExportStatus(null);
     setProgress({ fraction: 0, phase: targetMb === null ? "Stitching" : "Analyzing" });
-    setStatus(
-      targetMb === null
-        ? `Stitching ${segments.length} clip${segments.length > 1 ? "s" : ""}…`
-        : `Stitching ${segments.length} clip${segments.length > 1 ? "s" : ""} into ${targetMb} MB…`
-    );
     try {
       const out = await exportSequence(toBackendSegments(segments), music, dest, targetMb);
-      setStatus(`Exported: ${out}`);
+      setExportStatus(`Exported: ${out}`);
     } catch (e) {
       const msg = String(e);
-      setStatus(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);
+      setExportStatus(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);
     } finally {
-      setExporting(false);
+      setExportJob(null);
+      setCancellingExport(false);
       setProgress(null);
     }
   }
@@ -841,6 +855,8 @@ function App() {
     setInPoint(null);
     setOutPoint(null);
     setStatus(null);
+    setExportStatus(null);
+    setShowCustomSizeError(false);
     setPlaying(false);
     setOpenRow(null);
     headerRename.cancel();
@@ -1238,6 +1254,64 @@ function App() {
     return <FirstRunWizard onComplete={handleSetupComplete} />;
   }
 
+  const exportLabel = exportJob === "sequence" ? "Sequence export" : "Trim export";
+  const progressFraction = Math.max(0, Math.min(1, progress?.fraction ?? 0));
+  const progressPercent = Math.round(progressFraction * 100);
+  const exportStatusClass = exportStatus === "Export cancelled." ? "msg-warn"
+    : exportStatus?.startsWith("Exported:") ? "msg-ok" : "msg-error";
+  const exportFooter = (
+    <footer className="clip-export-footer" aria-label="Export">
+      {exportStatus && (
+        <div
+          className={exportStatusClass}
+          role="status"
+          data-testid="export-status"
+        >
+          {exportStatus}
+        </div>
+      )}
+      <div className="trim-controls" data-testid="trim-controls">
+        {exporting ? (
+          <div className="clip-export-job">
+            <span className="clip-export-job-name">{exportLabel}</span>
+            {progress && (
+              <div className="export-progress" data-testid="export-progress">
+                <div
+                  className="export-progress-track"
+                  role="progressbar"
+                  aria-label={exportLabel}
+                  aria-valuenow={progressPercent}
+                  aria-valuetext={`${progress.phase}, ${progressPercent}%`}
+                >
+                  <div
+                    className="export-progress-fill"
+                    style={{ transform: `scaleX(${progressFraction})` }}
+                  />
+                </div>
+                <span className="export-progress-label">{progress.phase} · {progressPercent}%</span>
+              </div>
+            )}
+          </div>
+        ) : (
+          <span className="trim-readout">
+            {inPoint !== null ? inPoint.toFixed(2) + "s" : "n/a"} → {outPoint !== null ? outPoint.toFixed(2) + "s" : "n/a"}
+            {inPoint !== null && outPoint !== null ? ` · ${(outPoint - inPoint).toFixed(2)}s` : ""}
+          </span>
+        )}
+        <button
+          ref={exportActionRef}
+          className={exporting ? "btn-cancel" : "btn-export"}
+          disabled={exporting
+            ? cancellingExport
+            : fileEdit !== null || changedStreams.length > 0 || inPoint === null || outPoint === null}
+          onClick={exporting ? cancelExportClick : doExport}
+        >
+          {exporting ? (cancellingExport ? "Cancelling…" : "Cancel") : "Export trim"}
+        </button>
+      </div>
+    </footer>
+  );
+
   // The grid is the whole app; a clip opens in a floating editor popup on top of
   // it. Both the "x" in the popup header and a click on the backdrop (the empty
   // space around the card) close it — the header's mousedown is stopped so a
@@ -1319,17 +1393,19 @@ function App() {
             <div className="clip-modal-header">
               <div className="clip-info">
                 {headerRename.editing ? (
-                  <input
-                    className="clip-name-input"
-                    autoFocus
-                    value={headerRename.draft}
-                    onChange={e => headerRename.setDraft(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === "Enter") commitHeaderRename();
-                      if (e.key === "Escape") headerRename.cancel();
-                    }}
-                    onBlur={commitHeaderRename}
-                  />
+                  <span className="clip-name-field" data-draft={headerRename.draft}>
+                    <input
+                      className="clip-name-input"
+                      autoFocus
+                      value={headerRename.draft}
+                      onChange={e => headerRename.setDraft(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === "Enter") commitHeaderRename();
+                        if (e.key === "Escape") headerRename.cancel();
+                      }}
+                      onBlur={commitHeaderRename}
+                    />
+                  </span>
                 ) : (
                   <button
                     className="clip-name"
@@ -1356,7 +1432,7 @@ function App() {
               </button>
             </div>
 
-            <div className="clip-modal-body">
+            <div className="clip-modal-body" data-side-by-side={sideBySide}>
               <div className="clip-preview-pane">
                 {/* The player block: picture, then the timetable (scrub + trim
                     handles) directly under it, then the transport buttons. This
@@ -1463,125 +1539,100 @@ function App() {
                 )}
               </div>
 
-              <div className="clip-edit-pane">
-                {error && <div className="msg-error">{error}</div>}
+              <div className="clip-settings-pane">
+                <div className="clip-edit-pane">
+                  {error && <div className="msg-error">{error}</div>}
 
-                {indexedPath && (
-                  <div className="trim-controls">
-                    {meta && <button
-                      className="btn-cancel"
-                      disabled={exporting || fileEdit !== null || inPoint === null || outPoint === null
-                        || (inPoint === 0 && outPoint === meta.durationSecs)}
-                      onClick={() => {
-                        if (inPoint !== null && outPoint !== null) void changeClipFile([inPoint, outPoint]);
-                      }}
-                    >
-                      Save trim to file
-                    </button>}
-                    {originalStatus && (
-                      <button className="btn-cancel" disabled={exporting || fileEdit !== null}
-                        onClick={() => originalStatus === "restore" && meta ? void changeClipFile(null) : void recoverOriginalCopy()}>
-                        {originalStatus === "restore" && meta ? "Restore original" : "Recover original to a new file"}
-                      </button>
-                    )}
-                    {fileEdit && <span role="status">{fileEdit === "trim" ? "Saving trim…" : "Restoring original…"}</span>}
-                  </div>
-                )}
-
-                {changedStreams.length > 0 && (
-                  <div className="msg-warn" role="status">
-                    Review the mix for changed streams {changedStreams.join(", ")}. Unmatched tracks start muted.
-                    <button className="btn-sm" onClick={() => setChangedStreams([])}>Use this mix</button>
-                  </div>
-                )}
-                <ExportControls
-                  tracks={trackConfigs}
-                  inPoint={inPoint}
-                  outPoint={outPoint}
-                  size={sizeSelection}
-                  onSizeChange={setSizeSelection}
-                  customMb={customMb}
-                  onCustomMbChange={setCustomMb}
-                  mode={exportMode}
-                  onModeChange={setExportMode}
-                  exporting={exporting}
-                  editingFile={fileEdit !== null}
-                  mixNeedsReview={changedStreams.length > 0}
-                  onExport={doExport}
-                  onCancel={cancelExportClick}
-                />
-
-                {exporting && progress && (
-                  <div className="export-progress" data-testid="export-progress">
-                    <div className="export-progress-track">
-                      <div
-                        className="export-progress-fill"
-                        style={{ transform: `scaleX(${Math.max(0, Math.min(1, progress.fraction))})` }}
-                      />
+                  {indexedPath && (
+                    <div className="trim-controls">
+                      {meta && <button
+                        className="btn-cancel"
+                        disabled={exporting || fileEdit !== null || inPoint === null || outPoint === null
+                          || (inPoint === 0 && outPoint === meta.durationSecs)}
+                        onClick={() => {
+                          if (inPoint !== null && outPoint !== null) void changeClipFile([inPoint, outPoint]);
+                        }}
+                      >
+                        Save trim to file
+                      </button>}
+                      {originalStatus && (
+                        <button className="btn-cancel" disabled={exporting || fileEdit !== null}
+                          onClick={() => originalStatus === "restore" && meta ? void changeClipFile(null) : void recoverOriginalCopy()}>
+                          {originalStatus === "restore" && meta ? "Restore original" : "Recover original to a new file"}
+                        </button>
+                      )}
+                      {fileEdit && <span role="status">{fileEdit === "trim" ? "Saving trim…" : "Restoring original…"}</span>}
                     </div>
-                    <span className="export-progress-label">
-                      {progress.phase} · {Math.round(progress.fraction * 100)}%
-                    </span>
-                  </div>
-                )}
+                  )}
 
-                {status && (
-                  <div
-                    className={
-                      status.startsWith("Export failed")
-                        ? "msg-error"
-                        : /cancel/i.test(status)
-                          ? "msg-warn"
-                          : "msg-ok"
-                    }
-                    data-testid="export-status"
-                  >
-                    {status}
-                  </div>
-                )}
-
-                {Object.entries(audioFailures).filter(([i]) => {
-                  const config = trackConfigs[Number(i)];
-                  return config?.enabled && config.volume > 0;
-                }).map(([i, warning]) => (
-                  <div key={i} className="msg-warn" role="status">
-                    {warning}. This track is missing from preview and will still be included in export.
-                    <button className="btn-sm" onClick={() => updateTrackConfig(Number(i), { enabled: false })}>
-                      Mute track
-                    </button>
-                    <button className="btn-sm"
-                      disabled={rebuildingAudio.includes(Number(i)) || previewRetries.current.has(audioTrackPaths[Number(i)]?.path)}
-                      onClick={() => void retryPreviewTrack(Number(i))}>Retry preview</button>
-                  </div>
-                ))}
-                {meta && (
-                  <AudioPanel
-                    meta={meta}
-                    configs={trackConfigs}
-                    preparingMsg={audioPreparingMsg}
-                    onChange={updateTrackConfig}
+                  {changedStreams.length > 0 && (
+                    <div className="msg-warn" role="status">
+                      Review the mix for changed streams {changedStreams.join(", ")}. Unmatched tracks start muted.
+                      <button className="btn-sm" onClick={() => setChangedStreams([])}>Use this mix</button>
+                    </div>
+                  )}
+                  <ExportControls
+                    tracks={trackConfigs}
+                    size={sizeSelection}
+                    onSizeChange={size => {
+                      setSizeSelection(size);
+                      setShowCustomSizeError(false);
+                    }}
+                    customMb={customMb}
+                    onCustomMbChange={setCustomMb}
+                    mode={exportMode}
+                    onModeChange={setExportMode}
+                    customSizeRef={customSizeRef}
+                    invalidCustomSize={showCustomSizeError && !isCustomSelectionValid(sizeSelection, customMb)}
                   />
-                )}
 
-                <SequencePanel
-                  segments={segments}
-                  music={music}
-                  musicName={music ? basename(music.path) : ""}
-                  exporting={exporting}
-                  editingFile={fileEdit !== null}
-                  canAddClip={!fileEdit && changedStreams.length === 0 && inPoint !== null && outPoint !== null}
-                  onAddClip={addToSequence}
-                  onPickMusic={pickMusic}
-                  onMoveSegment={(index, direction) =>
-                    setSegments(prev => moveSegment(prev, index, direction))}
-                  onRemoveSegment={id => setSegments(prev => removeSegment(prev, id))}
-                  onMusicVolume={volume => updateMusic({ volume })}
-                  onMusicLoop={loopToLength => updateMusic({ loopToLength })}
-                  onRemoveMusic={() => setMusic(null)}
-                  onExportSequence={exportSequenceClick}
-                />
+                  {status && <div className="msg-ok" role="status">{status}</div>}
+
+                  {Object.entries(audioFailures).filter(([i]) => {
+                    const config = trackConfigs[Number(i)];
+                    return config?.enabled && config.volume > 0;
+                  }).map(([i, warning]) => (
+                    <div key={i} className="msg-warn" role="status">
+                      {warning}. This track is missing from preview and will still be included in export.
+                      <button className="btn-sm" onClick={() => updateTrackConfig(Number(i), { enabled: false })}>
+                        Mute track
+                      </button>
+                      <button className="btn-sm"
+                        disabled={rebuildingAudio.includes(Number(i)) || previewRetries.current.has(audioTrackPaths[Number(i)]?.path)}
+                        onClick={() => void retryPreviewTrack(Number(i))}>Retry preview</button>
+                    </div>
+                  ))}
+                  {meta && (
+                    <AudioPanel
+                      meta={meta}
+                      configs={trackConfigs}
+                      preparingMsg={audioPreparingMsg}
+                      onChange={updateTrackConfig}
+                    />
+                  )}
+
+                  <SequencePanel
+                    segments={segments}
+                    music={music}
+                    musicName={music ? basename(music.path) : ""}
+                    exporting={exporting}
+                    editingFile={fileEdit !== null}
+                    canAddClip={!fileEdit && changedStreams.length === 0 && inPoint !== null && outPoint !== null}
+                    onAddClip={addToSequence}
+                    onPickMusic={pickMusic}
+                    onMoveSegment={(index, direction) =>
+                      setSegments(prev => moveSegment(prev, index, direction))}
+                    onRemoveSegment={id => setSegments(prev => removeSegment(prev, id))}
+                    onMusicVolume={volume => updateMusic({ volume })}
+                    onMusicLoop={loopToLength => updateMusic({ loopToLength })}
+                    onRemoveMusic={() => setMusic(null)}
+                    onExportSequence={exportSequenceClick}
+                  />
+                </div>
+                {sideBySide && exportFooter}
               </div>
             </div>
+            {!sideBySide && exportFooter}
           </div>
         </div>
       )}
