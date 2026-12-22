@@ -404,6 +404,10 @@ fn plan_import(
         files: Vec::new(),
         renamed: 0,
     };
+    let indexed_paths: HashSet<_> = library::list_clips(dest)?
+        .into_iter()
+        .map(|clip| clip.path.to_lowercase())
+        .collect();
     let mut reserved = HashSet::new();
     let mut referenced = HashSet::new();
     for clip in clips {
@@ -476,7 +480,8 @@ fn plan_import(
             let path_key = target.to_string_lossy().to_lowercase();
             if !reserved.contains(&path_key) {
                 match (inspect_target(root, &target)?, incoming.as_deref()) {
-                    (None, _) => break (incoming.is_none(), None),
+                    (None, None) => break (true, None),
+                    (None, Some(_)) if !indexed_paths.contains(&path_key) => break (false, None),
                     (Some(meta), None) if meta.is_file() && !legacy_unportable => {
                         break (false, None)
                     }
@@ -1176,6 +1181,30 @@ mod tests {
         .restore(&dest, original, meta)
         .unwrap();
         assert_eq!(fs::read(&imported).unwrap(), b"source recording");
+
+        // A missing recording still owns its path in the destination index.
+        fs::remove_file(&existing).unwrap();
+        dest.execute(
+            "UPDATE clips SET missing = 1 WHERE path = ?1",
+            [existing.to_str().unwrap()],
+        )
+        .unwrap();
+        let stats = import_library(
+            &dest,
+            &archive,
+            &target_root,
+            false,
+            &|| false,
+            &mut |_, _| {},
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stats.renamed, 1);
+        assert!(!existing.exists());
+        assert_eq!(
+            fs::read(target_root.join("clip (3).mp4")).unwrap(),
+            b"trimmed recording"
+        );
         drop(dest);
         fs::remove_dir_all(root).unwrap();
     }
