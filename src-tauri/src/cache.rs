@@ -21,7 +21,8 @@ use std::time::{Duration, SystemTime};
 /// short enough that interrupted runs don't pile up.
 pub const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-const SCRATCH_MARKER: &str = ".snippit-scratch";
+pub(crate) const PREVIEW_STAGE_PREFIX: &str = ".snippit-preview-";
+pub(crate) const SCRATCH_MARKER: &str = ".snippit-scratch";
 
 fn decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
@@ -32,6 +33,9 @@ fn hash(s: &str) -> bool {
 }
 
 fn is_scratch_dir(name: &str) -> bool {
+    if let Some(id) = name.strip_prefix(PREVIEW_STAGE_PREFIX) {
+        return uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == id);
+    }
     name.strip_prefix("snippit_export_")
         .or_else(|| name.strip_prefix("snippit_import_"))
         .and_then(|s| s.split_once('_'))
@@ -96,7 +100,13 @@ pub fn sweep_dir(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
         let path = entry.path();
         if meta.is_file() && is_temp_artifact(name) {
             removed += usize::from(std::fs::remove_file(path).is_ok());
-        } else if meta.is_dir() && is_scratch_dir(name) && path.join(SCRATCH_MARKER).is_file() {
+        } else if meta.is_dir()
+            && is_scratch_dir(name)
+            && path
+                .join(SCRATCH_MARKER)
+                .symlink_metadata()
+                .is_ok_and(|marker| marker.is_file())
+        {
             removed += usize::from(std::fs::remove_dir_all(path).is_ok());
         }
     }
@@ -127,6 +137,33 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("test dir");
         dir
+    }
+
+    #[test]
+    fn reclaims_only_stale_marked_preview_stages() {
+        use crate::reversible_trim::StagingDir;
+
+        let dir = test_dir("preview-stages");
+        let target = dir.join("snippit-a0-deadbeef-fs.m4a");
+        let mut stale = StagingDir::preview(&target).unwrap();
+        let mut fresh = StagingDir::preview(&target).unwrap();
+        let mut trim = StagingDir::new(&target).unwrap();
+        let unmarked = dir.join(format!("{PREVIEW_STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&unmarked).unwrap();
+        for stage in [&mut stale, &mut fresh, &mut trim] {
+            fs::write(stage.output(&target), b"partial preview").unwrap();
+            stage.retain();
+        }
+
+        let now = SystemTime::now();
+        assert_eq!(sweep_dir(&dir, now, MAX_AGE), 0);
+        assert!(fresh.path().exists());
+        assert_eq!(sweep_dir(&dir, now + 2 * MAX_AGE, MAX_AGE), 2);
+        assert!(!stale.path().exists());
+        assert!(!fresh.path().exists());
+        assert!(trim.path().exists());
+        assert!(unmarked.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

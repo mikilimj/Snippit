@@ -290,7 +290,7 @@ async fn prepare_preview(
         return Err("Recording changed while checking the preview.".into());
     }
     let target = Publication::new(key, [source]).map_err(|e| e.to_string())?;
-    let stage = StagingDir::new(target.path()).map_err(|e| e.to_string())?;
+    let stage = StagingDir::preview(target.path()).map_err(|e| e.to_string())?;
     let output = stage.output(target.path());
     run_ffmpeg_plain(
         app,
@@ -4041,8 +4041,16 @@ pub fn run() {
             // Sweep leftovers from earlier runs off the UI thread. Close-to-tray
             // means most sessions never reach a clean exit, so without this /tmp
             // would keep a copy of every previewed clip's audio tracks forever.
-            std::thread::spawn(|| {
+            let config_dir = app.path().app_config_dir()?;
+            std::thread::spawn(move || {
                 cache::sweep_temp_dir();
+                if let Some(root) = setup::read_pointer_file(&config_dir) {
+                    cache::sweep_dir(
+                        &Path::new(&root).join("Cache").join("proxies"),
+                        std::time::SystemTime::now(),
+                        cache::MAX_AGE,
+                    );
+                }
             });
             app.manage(ExportJob::default());
             app.manage(RelocateJob::default());

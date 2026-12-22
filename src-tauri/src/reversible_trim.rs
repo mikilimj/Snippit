@@ -33,8 +33,10 @@ pub(crate) fn open_staged_for_sync(path: &Path) -> io::Result<File> {
 }
 
 pub fn is_staged(path: &Path) -> bool {
-    path.components()
-        .any(|part| part.as_os_str().to_string_lossy().starts_with(STAGE_PREFIX))
+    path.components().any(|part| {
+        let name = part.as_os_str().to_string_lossy();
+        name.starts_with(STAGE_PREFIX) || name.starts_with(crate::cache::PREVIEW_STAGE_PREFIX)
+    })
 }
 
 pub(crate) fn is_original_file(path: &Path) -> bool {
@@ -81,10 +83,20 @@ pub struct StagingDir {
 
 impl StagingDir {
     pub fn new(source: &Path) -> io::Result<Self> {
+        Self::with_prefix(source, STAGE_PREFIX)
+    }
+
+    pub(crate) fn preview(source: &Path) -> io::Result<Self> {
+        let stage = Self::with_prefix(source, crate::cache::PREVIEW_STAGE_PREFIX)?;
+        fs::write(stage.path().join(crate::cache::SCRATCH_MARKER), [])?;
+        Ok(stage)
+    }
+
+    fn with_prefix(source: &Path, prefix: &str) -> io::Result<Self> {
         let parent = source
             .parent()
             .ok_or_else(|| io::Error::other("Clip has no folder."))?;
-        let path = parent.join(format!("{STAGE_PREFIX}{}", uuid::Uuid::new_v4()));
+        let path = parent.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
         fs::create_dir(&path)?;
         Ok(Self {
             path,
@@ -153,6 +165,7 @@ impl Publication {
         &self.path
     }
 
+    // Journal recovery verifies ownership by comparing both names of the inode.
     pub fn publish_new(&self, staged: &Path) -> io::Result<()> {
         if self.before.is_some() {
             return Err(io::Error::new(
@@ -160,7 +173,9 @@ impl Publication {
                 "Destination is occupied.",
             ));
         }
-        self.publish(staged)
+        open_staged_for_sync(staged)?.sync_all()?;
+        fs::hard_link(staged, &self.path)?;
+        self.sync_parent()
     }
 
     pub fn publish(&self, staged: &Path) -> io::Result<()> {
@@ -173,16 +188,96 @@ impl Publication {
             return Ok(false);
         }
         match &self.before {
-            None => fs::hard_link(staged, &self.path)?,
+            None => publish_unoccupied(staged, &self.path)?,
             Some(before) => {
                 check_unchanged(&self.path, before)?;
                 fs::rename(staged, &self.path)?;
             }
         }
-        #[cfg(unix)]
-        File::open(self.path.parent().expect("destination has a parent"))?.sync_all()?;
+        self.sync_parent()?;
         Ok(true)
     }
+
+    fn sync_parent(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        File::open(self.path.parent().expect("destination has a parent"))?.sync_all()?;
+        Ok(())
+    }
+}
+
+fn publish_unoccupied(staged: &Path, target: &Path) -> io::Result<()> {
+    match fs::hard_link(staged, target) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Err(err),
+        Err(_) => rename_no_replace(staged, target),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(source.as_os_str().as_bytes())?;
+    let to = CString::new(dest.as_os_str().as_bytes())?;
+    // Both C strings remain live through renameat2, which leaves an occupied
+    // destination untouched even if it appeared after preflight.
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(source.as_os_str().as_bytes())?;
+    let to = CString::new(dest.as_os_str().as_bytes())?;
+    // Both paths are live, nul-terminated strings for the duration of the call.
+    if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    }
+
+    let source = fs::canonicalize(source)?;
+    let parent = fs::canonicalize(dest.parent().expect("destination has a parent"))?;
+    let dest = parent.join(dest.file_name().expect("destination has a name"));
+    let from: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let to: Vec<u16> = dest.as_os_str().encode_wide().chain([0]).collect();
+    // The paths are canonical absolute paths with live UTF-16 buffers. Zero
+    // flags disallow both overwriting and copying across volumes.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_env = "gnu"),
+    target_os = "macos",
+    windows
+)))]
+fn rename_no_replace(_source: &Path, _dest: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 fn canonical_target(path: &Path) -> io::Result<PathBuf> {
@@ -815,6 +910,33 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"late file");
         drop(stage);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", target_env = "gnu"),
+        target_os = "macos",
+        windows
+    ))]
+    #[test]
+    fn exclusive_rename_preserves_a_late_destination() {
+        let target =
+            std::env::temp_dir().join(format!("publication-test-{}", uuid::Uuid::new_v4()));
+        let target = canonical_target(&target).unwrap();
+        let stage = StagingDir::new(&target).unwrap();
+        let output = stage.output(&target);
+        fs::write(&output, b"export").unwrap();
+        fs::write(&target, b"late file").unwrap();
+        assert_eq!(
+            rename_no_replace(&output, &target).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"late file");
+        assert_eq!(fs::read(&output).unwrap(), b"export");
+        fs::remove_file(&target).unwrap();
+        rename_no_replace(&output, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"export");
+        assert!(!output.exists());
+        fs::remove_file(&target).unwrap();
     }
 
     #[test]

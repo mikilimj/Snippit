@@ -313,7 +313,7 @@ fn relocate_directory(
         }
         let parent = dest.parent().ok_or("Destination has no folder.")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        if let Err(err) = rename_folder_no_replace(source, dest) {
+        if let Err(err) = reversible_trim::rename_no_replace(source, dest) {
             if matches!(
                 err.raw_os_error(),
                 Some(libc::EXDEV | libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL | libc::EEXIST)
@@ -369,29 +369,6 @@ fn relocate_directory(
         progress(i + 1, total, &dest_for(&path, source, dest));
     }
     Ok(Some(Outcome::Completed))
-}
-
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-fn rename_folder_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let from = CString::new(source.as_os_str().as_bytes())?;
-    let to = CString::new(dest.as_os_str().as_bytes())?;
-    // Both C strings remain live through renameat2, which leaves an occupied
-    // destination untouched even if it appeared after preflight.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
 }
 
 fn metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
