@@ -407,6 +407,10 @@ fn open_export_owner(stage: &Path) -> io::Result<File> {
 }
 
 pub(crate) fn recover_exports(root: &Path) -> Vec<String> {
+    recover_exports_with_sync(root, sync_directory)
+}
+
+fn recover_exports_with_sync(root: &Path, sync: impl Fn(&Path) -> io::Result<()>) -> Vec<String> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
@@ -429,15 +433,15 @@ pub(crate) fn recover_exports(root: &Path) -> Vec<String> {
             match previous.symlink_metadata() {
                 Ok(_) => {
                     let parent = target.parent().expect("destination has a parent");
+                    sync(parent)?;
                     let published = target.symlink_metadata().is_ok_and(|meta| meta.is_file())
                         && fs::read_to_string(stage.join("output-digest")).is_ok_and(|digest| {
                             fingerprint(&target).is_ok_and(|actual| actual == digest)
                         });
                     if published {
-                        sync_directory(parent)?;
                         fs::remove_file(&previous)?;
                         let previous_dir = previous.parent().expect("previous has a parent");
-                        sync_directory(previous_dir)?;
+                        sync(previous_dir)?;
                         let _ = fs::remove_dir(previous_dir);
                     } else {
                         rename_no_replace(&previous, &target).map_err(|err| {
@@ -447,7 +451,7 @@ pub(crate) fn recover_exports(root: &Path) -> Vec<String> {
                                 previous.display()
                             ))
                         })?;
-                        sync_directory(parent)?;
+                        sync(parent)?;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -1294,6 +1298,29 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(target).unwrap(), b"new video");
         assert!(warning.unwrap().contains("directory sync failed"));
+    }
+
+    #[test]
+    fn restart_preserves_the_previous_export_if_the_output_changes_during_sync() {
+        let root = StagingDir::new(&std::env::temp_dir().join("export-recovery-race")).unwrap();
+        let target = root.path().join("video.mp4");
+        let previous = root.path().join("previous");
+        let journals = root.path().join("journals");
+        fs::write(&target, b"new video").unwrap();
+        fs::write(&previous, b"old video").unwrap();
+        let mut journal = ExportJournal::begin(&journals, &target, &previous).unwrap();
+        journal
+            .record_output(&fingerprint(&target).unwrap())
+            .unwrap();
+        journal.stage.retain();
+        drop(journal);
+
+        let warnings = recover_exports_with_sync(&journals, |_| fs::write(&target, b"user edit"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("displaced file is preserved"));
+        assert_eq!(fs::read(&target).unwrap(), b"user edit");
+        assert_eq!(fs::read(&previous).unwrap(), b"old video");
+        assert_eq!(fs::read_dir(journals).unwrap().count(), 1);
     }
 
     #[test]

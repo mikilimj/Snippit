@@ -44,9 +44,11 @@ function ProgressBar({ progress }: { progress: ExportProgress }) {
 export function SettingsModal({
   onClose,
   onOpenDiff,
+  onExportWarning,
 }: {
   onClose: () => void;
   onOpenDiff?: () => void;
+  onExportWarning: (warning: string) => void;
 }) {
   const dialogRef = useDialogFocus();
   const [watched, setWatched] = useState<string | null | undefined>(undefined);
@@ -126,6 +128,7 @@ export function SettingsModal({
     try {
       const out = await exportLibrary(dest, includeFiles);
       setBundleMsg(out.warning ?? `Exported bundle to ${out.path}.`);
+      if (out.warning) onExportWarning(out.warning);
     } catch (e) {
       const msg = String(e);
       setBundleMsg(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);

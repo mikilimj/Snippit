@@ -549,7 +549,11 @@ impl VideoPublication {
             .map_err(|_| "Unsupported characters in the output path.".to_string())
     }
 
-    async fn publish(&self, app: &tauri::AppHandle, outcome: RunOutcome) -> Result<Option<String>, String> {
+    async fn publish(
+        &self,
+        app: &tauri::AppHandle,
+        outcome: RunOutcome,
+    ) -> Result<Option<String>, String> {
         let job = app.state::<ExportJob>();
         if matches!(outcome, RunOutcome::Cancelled) || job.slot.cancelled() {
             return Err("Export cancelled.".to_string());
@@ -566,7 +570,10 @@ impl VideoPublication {
             .target
             .publish_export_if(
                 Path::new(&self.output),
-                &app.path().app_config_dir().map_err(|e| e.to_string())?.join("export-recovery"),
+                &app.path()
+                    .app_config_dir()
+                    .map_err(|e| e.to_string())?
+                    .join("export-recovery"),
                 || !job.slot.cancelled(),
                 |message| warning = Some(message),
             )
@@ -1127,7 +1134,7 @@ async fn export_library(
         let done = target
             .publish_export_if(
                 &scratch.path().join("bundle.zip"),
-                &app2.path().app_config_dir().map_err(|e| e.to_string())?.join("export-recovery"),
+                &config_dir.join("export-recovery"),
                 || !app2.state::<BundleJob>().0.cancelled(),
                 |message| warning = Some(message),
             )

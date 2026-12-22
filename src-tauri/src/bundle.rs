@@ -716,6 +716,7 @@ fn rollback_import(
     files: &[ImportFile],
 ) -> Result<(), String> {
     let claims = stage.join(".snippit-rollback");
+    let mut changed = None;
     for (index, file) in files.iter().enumerate().rev() {
         let claim = claims.join(index.to_string());
         match claim.symlink_metadata() {
@@ -749,15 +750,25 @@ fn rollback_import(
             )
         })?;
         if same_recording {
-            return Err(format!("An imported file changed at {}.", file.target.display()));
+            changed = Some(&file.target);
+            break;
         }
     }
-    for dir in files.iter().filter_map(|file| file.target.parent()).chain([claims.as_path()]) {
+    for dir in files
+        .iter()
+        .filter_map(|file| file.target.parent())
+        .chain([claims.as_path()])
+    {
         match crate::reversible_trim::sync_directory(dir) {
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("Could not sync {} after import rollback: {err}", dir.display())),
+            Err(err) => {
+                return Err(format!("Could not sync {} after import rollback: {err}", dir.display()));
+            }
         }
+    }
+    if let Some(path) = changed {
+        return Err(format!("An imported file changed at {}.", path.display()));
     }
     conn.execute(
         "DELETE FROM bundle_imports WHERE staging = ?1",

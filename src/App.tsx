@@ -768,6 +768,7 @@ function App() {
           ? await exportTrim(path, inPoint, outPoint, dest, trackConfigs, exportMode)
           : await exportCompressed(path, inPoint, outPoint, dest, trackConfigs, targetMb);
       setExportStatus(out.warning ?? `Exported: ${out.path}`);
+      if (out.warning) setGridNotice(out.warning);
     } catch (e) {
       setExportStatus(exportFailureMessage(e));
     } finally {
@@ -837,6 +838,7 @@ function App() {
     try {
       const out = await exportSequence(toBackendSegments(segments), music, dest, targetMb);
       setExportStatus(out.warning ?? `Exported: ${out.path}`);
+      if (out.warning) setGridNotice(out.warning);
     } catch (e) {
       setExportStatus(exportFailureMessage(e));
     } finally {
@@ -1341,6 +1343,7 @@ function App() {
     <>
       {settingsOpen && (
         <SettingsModal
+          onExportWarning={setGridNotice}
           onClose={() => setSettingsOpen(false)}
           onOpenDiff={() => {
             setSettingsOpen(false);
