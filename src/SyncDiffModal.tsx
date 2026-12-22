@@ -3,7 +3,6 @@ import { useEffect, useRef, useState } from "react";
 import {
   mediaUrl,
   storageScanDiff,
-  storageImportClips,
   storageDeleteRemote,
   storageDownloadThumb,
   storageUploadSelected,
@@ -11,6 +10,7 @@ import {
   type SyncDiffResult,
 } from "./api";
 import { formatSize, formatDate, displayNameFor } from "./syncDiff";
+import { importRemoteSelection } from "./remoteImport";
 
 // `localOnly` rel-names are `/`-separated paths relative to the watched Clips/
 // folder (same shape as `remoteOnly[].path`) — never an absolute path, so they
@@ -115,8 +115,7 @@ export function SyncDiffModal({
   const [uploading, setUploading] = useState(false);
 
   // Cancellation, and the guard against setState after unmount: the import
-  // loop below awaits one `storageImportClips` call per selected row (see the
-  // comment on `importSelected`), and checks this ref between rows.
+  // loop checks this ref between individual downloads.
   const cancelRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -127,14 +126,17 @@ export function SyncDiffModal({
     };
   }, []);
 
-  function scan() {
+  function scan(keepRemote = new Set<string>()) {
     setState({ kind: "loading" });
-    setSelectedRemote(new Set());
+    setSelectedRemote(keepRemote);
     setSelectedLocal(new Set());
     storageScanDiff()
       .then(diff => {
         if (!mountedRef.current) return;
         setState({ kind: "ready", diff });
+        setSelectedRemote(new Set(diff.remoteOnly
+          .filter(file => keepRemote.has(file.path))
+          .map(file => file.path)));
       })
       .catch(err => {
         if (!mountedRef.current) return;
@@ -211,28 +213,18 @@ export function SyncDiffModal({
     cancelRef.current = false;
     setImporting(true);
     setImportMsg(`Importing 0 of ${rels.length}…`);
-    let done = 0;
-    let imported = 0;
-    const problems = new Set<string>();
-    for (const rel of rels) {
-      if (cancelRef.current || !mountedRef.current) break;
-      try {
-        const result = await storageImportClips([rel]);
-        imported += result.imported;
-        for (const [name, reason] of result.failed) problems.add(`${name}: ${reason}`);
-        if (result.metadataWarning) problems.add(result.metadataWarning);
-      } catch (err) {
-        problems.add(`${rel}: ${err}`);
-      }
-      done++;
-      if (!mountedRef.current) return;
-      setImportMsg(`Checked ${done} of ${rels.length} · ${imported} imported…`);
-    }
+    const { imported, problems, remaining } = await importRemoteSelection(
+      rels,
+      () => cancelRef.current || !mountedRef.current,
+      (checked, count) => {
+        if (mountedRef.current) setImportMsg(`Checked ${checked} of ${rels.length} · ${count} imported…`);
+      },
+    );
     if (!mountedRef.current) return;
     setImporting(false);
     setImportMsg([`Imported ${imported} of ${rels.length}.`, ...problems].join(" "));
     onImported();
-    scan(); // refresh so imported rows drop out of "remote only"
+    scan(remaining);
   }
 
   function cancelImport() {
@@ -293,7 +285,7 @@ export function SyncDiffModal({
             <div className="diff-error">
               <div className="msg-error">{state.message}</div>
               <div className="settings-actions">
-                <button className="btn-sm" onClick={scan}>Retry</button>
+                <button className="btn-sm" onClick={() => scan(selectedRemote)}>Retry</button>
               </div>
             </div>
           )}
@@ -310,6 +302,7 @@ export function SyncDiffModal({
                         <input
                           type="checkbox"
                           checked={selectedRemote.has(f.path)}
+                          disabled={importing}
                           onChange={() => toggleRemote(f.path)}
                         />
                         <DiffThumb rel={f.path} localPath={null} mediaEndpoint={mediaEndpoint} />
