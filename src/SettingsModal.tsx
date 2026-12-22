@@ -125,7 +125,7 @@ export function SettingsModal({
     setBundleMsg(null);
     try {
       const out = await exportLibrary(dest, includeFiles);
-      setBundleMsg(`Exported bundle to ${out}.`);
+      setBundleMsg(out.warning ?? `Exported bundle to ${out.path}.`);
     } catch (e) {
       const msg = String(e);
       setBundleMsg(/cancel/i.test(msg) ? "Export cancelled." : `Export failed: ${msg}`);

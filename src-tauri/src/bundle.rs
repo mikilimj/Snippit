@@ -752,6 +752,13 @@ fn rollback_import(
             return Err(format!("An imported file changed at {}.", file.target.display()));
         }
     }
+    for dir in files.iter().filter_map(|file| file.target.parent()).chain([claims.as_path()]) {
+        match crate::reversible_trim::sync_directory(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("Could not sync {} after import rollback: {err}", dir.display())),
+        }
+    }
     conn.execute(
         "DELETE FROM bundle_imports WHERE staging = ?1",
         [stage.to_string_lossy().as_ref()],

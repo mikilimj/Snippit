@@ -511,6 +511,12 @@ impl Drop for JobLease {
     }
 }
 
+#[derive(Serialize)]
+struct ExportResult {
+    path: String,
+    warning: Option<String>,
+}
+
 struct VideoPublication {
     target: Publication,
     stage: StagingDir,
@@ -543,7 +549,7 @@ impl VideoPublication {
             .map_err(|_| "Unsupported characters in the output path.".to_string())
     }
 
-    async fn publish(&self, app: &tauri::AppHandle, outcome: RunOutcome) -> Result<(), String> {
+    async fn publish(&self, app: &tauri::AppHandle, outcome: RunOutcome) -> Result<Option<String>, String> {
         let job = app.state::<ExportJob>();
         if matches!(outcome, RunOutcome::Cancelled) || job.slot.cancelled() {
             return Err("Export cancelled.".to_string());
@@ -555,19 +561,20 @@ impl VideoPublication {
         if job.slot.cancelled() {
             return Err("Export cancelled.".to_string());
         }
+        let mut warning = None;
         if !self
             .target
             .publish_export_if(
                 Path::new(&self.output),
                 &app.path().app_config_dir().map_err(|e| e.to_string())?.join("export-recovery"),
                 || !job.slot.cancelled(),
-                |warning| { let _ = app.emit("export-warning", warning); },
+                |message| warning = Some(message),
             )
             .map_err(|e| e.to_string())?
         {
             return Err("Export cancelled.".to_string());
         }
-        Ok(())
+        Ok(warning)
     }
 }
 
@@ -688,7 +695,7 @@ async fn export_trim(
     output: String,
     track_configs: Vec<TrackConfig>,
     mode: String,
-) -> Result<String, String> {
+) -> Result<ExportResult, String> {
     validate_trim(&source, &output, in_secs, out_secs)?;
     let _job = app.state::<ExportJob>().slot.start()?;
     let staged = VideoPublication::new(&output, [Path::new(&source)])?;
@@ -710,8 +717,8 @@ async fn export_trim(
     };
 
     let outcome = run_ffmpeg_with_progress(&app, args, duration, "Exporting", 0.0, 1.0).await?;
-    staged.publish(&app, outcome).await?;
-    Ok(output)
+    let warning = staged.publish(&app, outcome).await?;
+    Ok(ExportResult { path: output, warning })
 }
 
 /// Two-pass H.264/AAC export that compresses the trimmed span to a target file
@@ -727,7 +734,7 @@ async fn export_compressed(
     output: String,
     track_configs: Vec<TrackConfig>,
     target_mb: f64,
-) -> Result<String, String> {
+) -> Result<ExportResult, String> {
     validate_trim(&source, &output, in_secs, out_secs)?;
     let (video_kbps, audio_kbps) = compute_target_bitrates(target_mb, out_secs - in_secs)?;
 
@@ -766,8 +773,8 @@ async fn export_compressed(
         }
     }
 
-    staged.publish(&app, outcome?).await?;
-    Ok(output)
+    let warning = staged.publish(&app, outcome?).await?;
+    Ok(ExportResult { path: output, warning })
 }
 
 /// Stitches an ordered list of trimmed segments into one clip, optionally mixing
@@ -782,7 +789,7 @@ async fn export_sequence(
     music: Option<MusicOverlay>,
     output: String,
     target_mb: Option<f64>,
-) -> Result<String, String> {
+) -> Result<ExportResult, String> {
     if segments.is_empty() {
         return Err("Add at least one clip to the sequence first.".to_string());
     }
@@ -848,8 +855,8 @@ async fn export_sequence(
         }
     }
 
-    staged.publish(&app, outcome?).await?;
-    Ok(output)
+    let warning = staged.publish(&app, outcome?).await?;
+    Ok(ExportResult { path: output, warning })
 }
 
 /// The watched-mode source folder (spec §4.7), or None when there's nothing
@@ -1055,7 +1062,7 @@ async fn export_library(
     app: tauri::AppHandle,
     dest: String,
     include_files: bool,
-) -> Result<String, String> {
+) -> Result<ExportResult, String> {
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
@@ -1077,7 +1084,7 @@ async fn export_library(
     let job = app.state::<BundleJob>().0.start()?;
     let app2 = app.clone();
     let dest_path = PathBuf::from(&dest);
-    let done = tauri::async_runtime::spawn_blocking(move || {
+    let (done, warning) = tauri::async_runtime::spawn_blocking(move || {
         let _job = job;
         let src_conn = open_library(&app2)?;
         let live_db = root_path.join("library.db");
@@ -1111,25 +1118,27 @@ async fn export_library(
         )?;
         let cancelled = || app2.state::<BundleJob>().0.cancelled();
         if !done || cancelled() {
-            return Ok::<bool, String>(false);
+            return Ok::<_, String>((false, None));
         }
         if include_files && !bundle::verify_export_snapshot(&bundle_db, &clip_files, &cancelled)? {
-            return Ok(false);
+            return Ok((false, None));
         }
-        target
+        let mut warning = None;
+        let done = target
             .publish_export_if(
                 &scratch.path().join("bundle.zip"),
                 &app2.path().app_config_dir().map_err(|e| e.to_string())?.join("export-recovery"),
                 || !app2.state::<BundleJob>().0.cancelled(),
-                |warning| { let _ = app2.emit("export-warning", warning); },
+                |message| warning = Some(message),
             )
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok((done, warning))
     })
     .await
     .map_err(|e| e.to_string())??;
 
     if done {
-        Ok(dest)
+        Ok(ExportResult { path: dest, warning })
     } else {
         Err("Export cancelled.".to_string())
     }

@@ -214,23 +214,40 @@ impl Publication {
         proceed: impl FnOnce() -> bool,
         warn: impl FnOnce(String),
     ) -> io::Result<bool> {
-        let Some(before) = &self.before else {
-            return self.publish_if(staged, proceed);
-        };
         open_staged_for_sync(staged)?.sync_all()?;
         if !proceed() {
             return Ok(false);
         }
+        let Some(before) = &self.before else {
+            self.publish_new_export(staged, || self.sync_export_parent(), warn)?;
+            return Ok(true);
+        };
         let expected = self.open_export_destination(before)?;
         self.replace_export_destination(
             staged,
             before,
             &expected,
             journal_root,
-            || self.sync_parent(),
+            || self.sync_export_parent(),
             warn,
         )?;
         Ok(true)
+    }
+
+    fn publish_new_export(
+        &self,
+        staged: &Path,
+        sync: impl FnOnce() -> io::Result<()>,
+        warn: impl FnOnce(String),
+    ) -> io::Result<()> {
+        publish_unoccupied(staged, &self.path)?;
+        if let Err(err) = sync() {
+            warn(format!(
+                "Export published at {}, but directory sync failed: {err}.",
+                self.path.display()
+            ));
+        }
+        Ok(())
     }
 
     fn open_export_destination(&self, before: &Metadata) -> io::Result<same_file::Handle> {
@@ -255,6 +272,7 @@ impl Publication {
         sync_published: impl FnOnce() -> io::Result<()>,
         warn: impl FnOnce(String),
     ) -> io::Result<()> {
+        let digest = fingerprint(staged)?;
         let mut recovery = StagingDir::new(&self.path)?;
         let previous = recovery.path().join("previous");
         let mut journal = ExportJournal::begin(journal_root, &self.path, &previous)?;
@@ -265,7 +283,7 @@ impl Publication {
         journal.stage.retain();
         let result = (|| {
             sync_directory(recovery.path())?;
-            self.sync_parent()?;
+            self.sync_export_parent()?;
             let metadata = previous.symlink_metadata()?;
             if !metadata.is_file()
                 || file_version(&metadata) != file_version(before)
@@ -273,6 +291,7 @@ impl Publication {
             {
                 return Err(export_destination_changed());
             }
+            journal.record_output(&digest)?;
             publish_unoccupied(staged, &self.path)
         })();
         if let Err(err) = result {
@@ -282,8 +301,9 @@ impl Publication {
                     previous.display()
                 )));
             }
-            self.sync_parent()?;
+            self.sync_export_parent()?;
             recovery.cleanup_on_drop();
+            drop(recovery);
             journal.stage.cleanup_on_drop();
             return Err(err);
         }
@@ -295,20 +315,37 @@ impl Publication {
             ));
         } else {
             recovery.cleanup_on_drop();
+            drop(recovery);
             journal.stage.cleanup_on_drop();
         }
         Ok(())
     }
 
     fn sync_parent(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        self.sync_export_parent()?;
+        Ok(())
+    }
+
+    fn sync_export_parent(&self) -> io::Result<()> {
         sync_directory(self.path.parent().expect("destination has a parent"))
     }
 }
 
-fn sync_directory(_path: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    File::open(_path)?.sync_all()?;
-    Ok(())
+pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        File::options()
+            .access_mode(GENERIC_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?
+            .sync_all()
+    }
+    #[cfg(not(windows))]
+    File::open(path)?.sync_all()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -323,6 +360,13 @@ struct ExportJournal {
 }
 
 impl ExportJournal {
+    fn record_output(&self, digest: &str) -> io::Result<()> {
+        let path = self.stage.path().join("output-digest");
+        fs::write(&path, digest)?;
+        open_staged_for_sync(&path)?.sync_all()?;
+        sync_directory(self.stage.path())
+    }
+
     fn begin(root: &Path, target: &Path, previous: &Path) -> io::Result<Self> {
         fs::create_dir_all(root)?;
         sync_directory(root.parent().expect("journal root has a parent"))?;
@@ -384,14 +428,27 @@ pub(crate) fn recover_exports(root: &Path) -> Vec<String> {
             let ExportRecovery { target, previous } = serde_json::from_reader(manifest)?;
             match previous.symlink_metadata() {
                 Ok(_) => {
-                    if let Err(err) = rename_no_replace(&previous, &target) {
-                        return Err(io::Error::other(format!(
-                            "Could not restore {}: {err}. The displaced file is preserved at {}.",
-                            target.display(),
-                            previous.display()
-                        )));
+                    let parent = target.parent().expect("destination has a parent");
+                    let published = target.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                        && fs::read_to_string(stage.join("output-digest")).is_ok_and(|digest| {
+                            fingerprint(&target).is_ok_and(|actual| actual == digest)
+                        });
+                    if published {
+                        sync_directory(parent)?;
+                        fs::remove_file(&previous)?;
+                        let previous_dir = previous.parent().expect("previous has a parent");
+                        sync_directory(previous_dir)?;
+                        let _ = fs::remove_dir(previous_dir);
+                    } else {
+                        rename_no_replace(&previous, &target).map_err(|err| {
+                            io::Error::other(format!(
+                                "Could not restore {}: {err}. The displaced file is preserved at {}.",
+                                target.display(),
+                                previous.display()
+                            ))
+                        })?;
+                        sync_directory(parent)?;
                     }
-                    sync_directory(target.parent().expect("destination has a parent"))?;
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     target.symlink_metadata()?;
@@ -471,9 +528,10 @@ pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
     };
     let from = wide(source)?;
     let to = wide(dest)?;
-    // The paths are canonical absolute paths with live UTF-16 buffers. Zero
-    // flags disallow both overwriting and copying across volumes.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    // The paths are canonical absolute paths with live UTF-16 buffers.
+    // Request persistence without allowing replacement or cross-volume copying.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -1212,7 +1270,30 @@ mod tests {
         assert!(warning
             .unwrap()
             .contains(&record.previous.display().to_string()));
-        assert_eq!(fs::read(record.previous).unwrap(), b"old video");
+        assert_eq!(fs::read(&record.previous).unwrap(), b"old video");
+        assert!(recover_exports(&journals).is_empty());
+        assert_eq!(fs::read(&target).unwrap(), b"new video");
+        assert!(!record.previous.exists());
+        assert_eq!(fs::read_dir(journals).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn published_new_export_reports_a_directory_sync_warning() {
+        let root = StagingDir::new(&std::env::temp_dir().join("export-new-sync-test")).unwrap();
+        let target = root.path().join("video.mp4");
+        let output = root.path().join("staged.mp4");
+        fs::write(&output, b"new video").unwrap();
+        let publication = Publication::new(&target, []).unwrap();
+        let mut warning = None;
+        publication
+            .publish_new_export(
+                &output,
+                || Err(io::Error::other("injected sync failure")),
+                |message| warning = Some(message),
+            )
+            .unwrap();
+        assert_eq!(fs::read(target).unwrap(), b"new video");
+        assert!(warning.unwrap().contains("directory sync failed"));
     }
 
     #[test]

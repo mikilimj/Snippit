@@ -244,6 +244,11 @@ export interface ExportProgress {
   phase: string; // "Exporting" | "Analyzing" | "Compressing"
 }
 
+export interface ExportResult {
+  path: string;
+  warning: string | null;
+}
+
 export function exportTrim(
   source: string,
   inSecs: number,
@@ -251,8 +256,8 @@ export function exportTrim(
   output: string,
   trackConfigs: TrackConfig[],
   mode: ExportMode,
-): Promise<string> {
-  return invoke<string>("export_trim", { source, inSecs, outSecs, output, trackConfigs, mode });
+): Promise<ExportResult> {
+  return invoke<ExportResult>("export_trim", { source, inSecs, outSecs, output, trackConfigs, mode });
 }
 
 /** Cancel the in-flight export (kills ffmpeg); the export promise then rejects with a cancel message. */
@@ -268,8 +273,8 @@ export function exportCompressed(
   output: string,
   trackConfigs: TrackConfig[],
   targetMb: number,
-): Promise<string> {
-  return invoke<string>("export_compressed", {
+): Promise<ExportResult> {
+  return invoke<ExportResult>("export_compressed", {
     source,
     inSecs,
     outSecs,
@@ -304,8 +309,8 @@ export function exportSequence(
   music: MusicOverlay | null,
   output: string,
   targetMb: number | null,
-): Promise<string> {
-  return invoke<string>("export_sequence", { segments, music, output, targetMb });
+): Promise<ExportResult> {
+  return invoke<ExportResult>("export_sequence", { segments, music, output, targetMb });
 }
 
 /** One export encode device (CPU or a probed hardware encoder). */
@@ -380,8 +385,8 @@ export interface ImportStats {
 }
 
 /** Export the library to a portable zip bundle; progress via `bundle-progress` (§4.6). */
-export function exportLibrary(dest: string, includeFiles: boolean): Promise<string> {
-  return invoke<string>("export_library", { dest, includeFiles });
+export function exportLibrary(dest: string, includeFiles: boolean): Promise<ExportResult> {
+  return invoke<ExportResult>("export_library", { dest, includeFiles });
 }
 
 /** Import a bundle, re-rooting clip paths under `newRoot`; merge or replace (§4.6). */

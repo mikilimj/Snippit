@@ -185,10 +185,8 @@ function App() {
   // Live export progress streamed from the Rust engine (spec §4.5).
   useEffect(() => {
     const unlisten = listen<ExportProgress>("export-progress", e => setProgress(e.payload));
-    const unlistenWarning = listen<string>("export-warning", e => setGridNotice(e.payload));
     return () => {
       unlisten.then(f => f());
-      unlistenWarning.then(f => f());
     };
   }, []);
 
@@ -769,7 +767,7 @@ function App() {
         targetMb === null
           ? await exportTrim(path, inPoint, outPoint, dest, trackConfigs, exportMode)
           : await exportCompressed(path, inPoint, outPoint, dest, trackConfigs, targetMb);
-      setExportStatus(`Exported: ${out}`);
+      setExportStatus(out.warning ?? `Exported: ${out.path}`);
     } catch (e) {
       setExportStatus(exportFailureMessage(e));
     } finally {
@@ -838,7 +836,7 @@ function App() {
     setProgress({ fraction: 0, phase: targetMb === null ? "Stitching" : "Analyzing" });
     try {
       const out = await exportSequence(toBackendSegments(segments), music, dest, targetMb);
-      setExportStatus(`Exported: ${out}`);
+      setExportStatus(out.warning ?? `Exported: ${out.path}`);
     } catch (e) {
       setExportStatus(exportFailureMessage(e));
     } finally {
