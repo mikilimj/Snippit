@@ -1,5 +1,5 @@
 import { useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
-import { clamp, parseStoredSize } from "./resizable";
+import { clamp, parseStoredSize, resizeFromKey } from "./resizable";
 
 export interface UseResizableOptions {
   axis: "x" | "y";
@@ -78,16 +78,9 @@ export function useResizable({
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLElement>) {
-    const smaller = axis === "y" ? "ArrowDown" : "ArrowLeft";
-    const larger = axis === "y" ? "ArrowUp" : "ArrowRight";
-    const step = axis === "y" ? 5 : 20;
-    switch (e.key) {
-      case smaller: commitSize(size - step); break;
-      case larger: commitSize(size + step); break;
-      case "Home": commitSize(min); break;
-      case "End": commitSize(max); break;
-      default: return;
-    }
+    const next = resizeFromKey(e.key, axis, size, min, max);
+    if (next === undefined) return;
+    commitSize(next);
     e.preventDefault();
   }
 
