@@ -430,19 +430,26 @@ fn recover_exports_with_sync(root: &Path, sync: impl Fn(&Path) -> io::Result<()>
                 Err(err) => return Err(err),
             };
             let ExportRecovery { target, previous } = serde_json::from_reader(manifest)?;
+            let parent = target.parent().expect("destination has a parent");
+            let previous_dir = previous.parent().expect("previous has a parent");
             match previous.symlink_metadata() {
                 Ok(_) => {
-                    let parent = target.parent().expect("destination has a parent");
-                    sync(parent)?;
-                    let published = target.symlink_metadata().is_ok_and(|meta| meta.is_file())
-                        && fs::read_to_string(stage.join("output-digest")).is_ok_and(|digest| {
-                            fingerprint(&target).is_ok_and(|actual| actual == digest)
-                        });
+                    let occupied = match target.symlink_metadata() {
+                        Ok(_) => true,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                        Err(err) => return Err(err),
+                    };
+                    let published = if occupied {
+                        sync(parent)?;
+                        target.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                            && fs::read_to_string(stage.join("output-digest")).is_ok_and(|digest| {
+                                fingerprint(&target).is_ok_and(|actual| actual == digest)
+                            })
+                    } else {
+                        false
+                    };
                     if published {
                         fs::remove_file(&previous)?;
-                        let previous_dir = previous.parent().expect("previous has a parent");
-                        sync(previous_dir)?;
-                        let _ = fs::remove_dir(previous_dir);
                     } else {
                         rename_no_replace(&previous, &target).map_err(|err| {
                             io::Error::other(format!(
@@ -456,7 +463,15 @@ fn recover_exports_with_sync(root: &Path, sync: impl Fn(&Path) -> io::Result<()>
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     target.symlink_metadata()?;
+                    sync(parent)?;
                 }
+                Err(err) => return Err(err),
+            }
+            match sync(previous_dir) {
+                Ok(()) => {
+                    let _ = fs::remove_dir(previous_dir);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
             }
             drop(owner);
@@ -1336,6 +1351,14 @@ mod tests {
         assert!(recover_exports(&journals).is_empty());
         assert!(!target.exists());
         drop(journal);
+
+        let sync_error = || io::Error::other("injected restart sync failure");
+        let warnings = recover_exports_with_sync(&journals, |_| Err(sync_error()));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("injected restart sync failure"));
+        assert_eq!(fs::read(&target).unwrap(), b"old video");
+        assert_eq!(fs::read_dir(&journals).unwrap().count(), 1);
+
         assert!(recover_exports(&journals).is_empty());
         assert_eq!(fs::read(&target).unwrap(), b"old video");
         assert_eq!(fs::read_dir(journals).unwrap().count(), 0);
