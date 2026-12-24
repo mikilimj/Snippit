@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clamp, parseStoredSize, resizeFromKey } from "./resizable";
+import { clamp, fitPreviewHeightVh, parseStoredSize, resizeFromKey } from "./resizable";
 
 describe("clamp", () => {
   it("passes through a value within range", () => {
@@ -31,6 +31,21 @@ describe("parseStoredSize", () => {
   });
   it("clamps the fallback itself when the fallback is out of range", () => {
     expect(parseStoredSize(null, 999, 184, 480)).toBe(480);
+  });
+});
+
+describe("fitPreviewHeightVh", () => {
+  it("converts the editor's pixel budget to vh", () => {
+    expect(fitPreviewHeightVh(420, 600, 16, 100)).toBe(70);
+  });
+  it("clamps to the configured range when the editor is tiny or huge", () => {
+    expect(fitPreviewHeightVh(40, 600, 16, 100)).toBe(16);
+    expect(fitPreviewHeightVh(2000, 600, 16, 100)).toBe(100);
+  });
+  it("falls back to the ceiling before layout can be measured", () => {
+    expect(fitPreviewHeightVh(0, 600, 16, 100)).toBe(16);
+    expect(fitPreviewHeightVh(300, 0, 16, 100)).toBe(100);
+    expect(fitPreviewHeightVh(Number.NaN, 600, 16, 100)).toBe(100);
   });
 });
 

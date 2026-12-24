@@ -286,10 +286,12 @@ video {
 /* ─── Video player ──────────────────────────────────────────────────────────── */
 .video-player {
   width: 100%;
-  max-height: var(--video-max-height, 34vh);
+  /* The handle chooses the player box height directly; the persisted vh value
+     scales with the window and the inline editor caps it to its viewport. */
+  height: var(--video-height, 34vh);
   background: var(--stage);
-  /* Contain, not cover: if the reserved ratio is ever clamped by max-height the
-     picture letterboxes instead of stretching. */
+  /* Contain, not cover: the chosen preview box keeps each clip's real shape
+     and letterboxes instead of stretching. */
   object-fit: contain;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
@@ -327,6 +329,7 @@ video {
 
 .player-shell:fullscreen .video-player,
 .player-shell.player-shell-expanded .video-player {
+  height: auto;
   max-height: none;
   flex: 1;
   min-height: 0;

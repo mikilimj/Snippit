@@ -15,6 +15,21 @@ export function parseStoredSize(
   return clamp(parsed, min, max);
 }
 
+// Largest preview height (in the persisted vh unit) that fits `availablePx`
+// inside the inline editor. Falls back to the current ceiling before layout
+// has a measurable viewport.
+export function fitPreviewHeightVh(
+  availablePx: number,
+  viewportPx: number,
+  min: number,
+  max: number,
+): number {
+  if (!Number.isFinite(availablePx) || !Number.isFinite(viewportPx) || viewportPx <= 0) {
+    return max;
+  }
+  return clamp((availablePx / viewportPx) * 100, min, max);
+}
+
 export function resizeFromKey(
   key: string,
   axis: "x" | "y",

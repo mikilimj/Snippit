@@ -123,6 +123,16 @@ export function pickImportPaths(folders: boolean): Promise<string[]> {
   return invoke<string[]>("pick_import_paths", { folders });
 }
 
+/**
+ * Native window drop forwarded by Rust (`import-drop` event). `paths` are
+ * already canonicalized and authorized through the same picker boundary; the
+ * frontend never supplies paths for authorization.
+ */
+export interface ImportDrop {
+  paths: string[];
+  rejected: string[];
+}
+
 /** What a one-shot bulk import will do: files to ingest and picks already indexed. */
 export interface ImportBatch {
   total: number;
