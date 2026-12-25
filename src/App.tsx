@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictPreview, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
@@ -29,6 +30,16 @@ import "./App.css";
 
 function basename(p: string) {
   return p.split(/[\\/]/).pop() ?? p;
+}
+
+const isMacOS = /Macintosh|Mac OS X/i.test(navigator.userAgent);
+
+function setWindowFullscreen(fullscreen: boolean): Promise<void> {
+  return invoke<void>("set_window_fullscreen", { fullscreen });
+}
+
+function isWindowFullscreen(): Promise<boolean> {
+  return invoke<boolean>("is_window_fullscreen");
 }
 
 function audioPreviewRetryKey(streamIndex: number) {
@@ -66,6 +77,11 @@ function App() {
   const previewGeneration = useRef(0);
   // The player block (picture + timetable + transport) — the fullscreen target.
   const playerShellRef = useRef<HTMLDivElement>(null);
+  // True while the macOS window fullscreen request is active, so a resize event
+  // can tell a native fullscreen exit from ordinary window resizing.
+  const macWindowFullscreenRef = useRef(false);
+  // Guards the keydown that may arrive just after macOS already exited fullscreen.
+  const lastFullscreenExitRef = useRef(0);
   const [inPoint, setInPoint] = useState<number | null>(null);
   const [outPoint, setOutPoint] = useState<number | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -674,20 +690,65 @@ function App() {
   }
 
   // ── Fullscreen ────────────────────────────────────────────────────────────────
-  // Tracks the browser's own fullscreen state so the button's icon flips and
-  // Escape (which the WebView consumes to leave fullscreen) doesn't also close
-  // the popup.
+  // Non-macOS uses DOM fullscreen on the player block. macOS uses the native
+  // window fullscreen Space with the existing expanded-player CSS so the video,
+  // timeline and transport stay inside Snippit, like Linux.
   useEffect(() => {
     const onChange = () => setIsFullscreen(document.fullscreenElement === playerShellRef.current);
     document.addEventListener("fullscreenchange", onChange);
     return () => document.removeEventListener("fullscreenchange", onChange);
   }, []);
 
+  // Leaving the macOS fullscreen Space via the window controls or system
+  // shortcut must collapse the expanded player so inline layout returns.
+  useEffect(() => {
+    if (!isMacOS) return;
+    const unlisten = listen("tauri://resize", () => {
+      if (!macWindowFullscreenRef.current) return;
+      void isWindowFullscreen()
+        .then(full => {
+          if (full || !macWindowFullscreenRef.current) return;
+          macWindowFullscreenRef.current = false;
+          lastFullscreenExitRef.current = performance.now();
+          setPlayerExpanded(false);
+        })
+        .catch(err => console.error("Failed to read window fullscreen state:", err));
+    });
+    return () => {
+      unlisten.then(f => f());
+    };
+  }, []);
+
+  function collapseExpandedPlayer() {
+    setPlayerExpanded(false);
+    if (isMacOS) {
+      macWindowFullscreenRef.current = false;
+      lastFullscreenExitRef.current = performance.now();
+      void setWindowFullscreen(false).catch(err =>
+        console.error("Could not leave window fullscreen:", err)
+      );
+    }
+  }
+
   async function toggleFullscreen() {
     const shell = playerShellRef.current;
     if (!shell) return;
     if (playerExpanded) {
-      setPlayerExpanded(false);
+      collapseExpandedPlayer();
+      return;
+    }
+    if (isMacOS) {
+      // Expand immediately so the player fills the window while macOS switches
+      // Spaces; if window fullscreen fails, the expanded player remains as the
+      // in-window fallback.
+      setPlayerExpanded(true);
+      macWindowFullscreenRef.current = true;
+      try {
+        await setWindowFullscreen(true);
+      } catch (err) {
+        macWindowFullscreenRef.current = false;
+        console.error("Window fullscreen unavailable, expanding in-window instead:", err);
+      }
       return;
     }
     try {
@@ -706,6 +767,13 @@ function App() {
 
   function leaveFullscreen() {
     setPlayerExpanded(false);
+    if (isMacOS) {
+      macWindowFullscreenRef.current = false;
+      lastFullscreenExitRef.current = performance.now();
+      void setWindowFullscreen(false).catch(err =>
+        console.error("Could not leave window fullscreen:", err)
+      );
+    }
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
@@ -720,9 +788,10 @@ function App() {
         // popup on that same keypress.
         if (document.fullscreenElement) return;
         if (playerExpanded) {
-          setPlayerExpanded(false);
+          collapseExpandedPlayer();
           return;
         }
+        if (isMacOS && performance.now() - lastFullscreenExitRef.current < 500) return;
         if (path) closeEditor();
         return;
       }

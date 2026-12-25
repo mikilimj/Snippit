@@ -40,6 +40,16 @@ fn get_media_endpoint(state: tauri::State<MediaEndpoint>) -> String {
     state.0.clone()
 }
 
+#[tauri::command]
+fn set_window_fullscreen(window: tauri::WebviewWindow, fullscreen: bool) -> Result<(), String> {
+    window.set_fullscreen(fullscreen).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn is_window_fullscreen(window: tauri::WebviewWindow) -> Result<bool, String> {
+    window.is_fullscreen().map_err(|e| e.to_string())
+}
+
 const MEDIA_ACCESS_DENIED: &str = "Open this clip or add it to the library first.";
 
 #[tauri::command]
@@ -4154,6 +4164,8 @@ pub fn run() {
             export_sequence,
             cancel_export,
             get_media_endpoint,
+            set_window_fullscreen,
+            is_window_fullscreen,
             pick_video_file,
             prepare_audio_tracks,
             evict_preview,
