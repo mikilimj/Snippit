@@ -19,10 +19,14 @@ mkdir -p "$repo/src-tauri/binaries"
 verify_arm64_and_system_libs() {
   local binary="$1"
   local name="$2"
-  if ! lipo -verify_arch arm64 "$binary" >/dev/null 2>&1; then
-    echo "Not an ARM64 executable: $binary" >&2
-    exit 1
-  fi
+  case "$(file -b "$binary")" in
+    *"Mach-O 64-bit executable arm64"*) ;;
+    *)
+      echo "Not an ARM64 executable: $binary" >&2
+      file "$binary" >&2 || true
+      exit 1
+      ;;
+  esac
   local deps
   deps=$(otool -L "$binary" | awk 'NR > 1 { print $1 }')
   local unbundled

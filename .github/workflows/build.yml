@@ -150,7 +150,14 @@ jobs:
           bundle="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Snippit.app"
           verify_macos_sidecar() {
             local binary="$1"
-            lipo -verify_arch arm64 "$binary"
+            case "$(file -b "$binary")" in
+              *"Mach-O 64-bit executable arm64"*) ;;
+              *)
+                echo "$binary is not an arm64 executable" >&2
+                file "$binary" >&2 || true
+                exit 1
+                ;;
+            esac
             otool -L "$binary"
             if otool -L "$binary" | awk 'NR > 1 { print $1 }' \
               | grep -Ev '^(/System/Library/|/usr/lib/)' | grep -q .; then
