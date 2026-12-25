@@ -79,12 +79,26 @@ Arch Linux users can install from the **AUR** instead — see
 git clone https://github.com/mikilimj/Snippit.git
 cd Snippit
 npm install
-bash scripts/rclone/build.sh
 ```
 
-On Windows, run the sidecar script from Git Bash with the
+On Linux, build the private sync binary with `bash scripts/rclone/build.sh`.
+On Windows, run the same script from Git Bash with the
 `x86_64-pc-windows-msvc` argument. The script verifies the pinned rclone source
 and runs both account API fixture tests before staging the binary for Tauri.
+
+On Apple Silicon Macs, install the Xcode Command Line Tools and use the native
+ARM64 Node.js and Rust toolchains. After `npm install`, run these commands from
+the repository root to stage the sidecars and build a local app.
+
+```bash
+brew install ffmpeg go
+bash scripts/macos-sidecars.sh
+npm run tauri build -- --target aarch64-apple-darwin --bundles app
+open src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Snippit.app
+```
+
+The local build uses Homebrew's FFmpeg libraries. If Homebrew upgrades FFmpeg
+and removes the previous version, rerun the staging script and rebuild.
 
 Run in development mode (hot reload for both the React frontend and Rust backend):
 
