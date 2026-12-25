@@ -821,7 +821,6 @@ function App() {
     setPlayerExpanded(false);
     if (isMacOS) {
       macWindowFullscreenRef.current = false;
-      lastFullscreenExitRef.current = performance.now();
       void setWindowFullscreen(false).catch(err =>
         console.error("Could not leave window fullscreen:", err)
       );
@@ -867,7 +866,6 @@ function App() {
     setPlayerExpanded(false);
     if (isMacOS) {
       macWindowFullscreenRef.current = false;
-      lastFullscreenExitRef.current = performance.now();
       void setWindowFullscreen(false).catch(err =>
         console.error("Could not leave window fullscreen:", err)
       );
@@ -886,6 +884,7 @@ function App() {
         // popup on that same keypress.
         if (document.fullscreenElement) return;
         if (playerExpanded) {
+          if (isMacOS) lastFullscreenExitRef.current = performance.now();
           collapseExpandedPlayer();
           return;
         }
