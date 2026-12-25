@@ -30,6 +30,20 @@ export function fitPreviewHeightVh(
   return clamp((availablePx / viewportPx) * 100, min, max);
 }
 
+// Pixel budget left for the inline preview after the modal chrome — including
+// an export footer nested inside a side-by-side pane — takes its share.
+export function previewHeightBudgetPx(
+  viewportHeight: number,
+  backdropPadding: number,
+  modalBorder: number,
+  headerHeight: number,
+  footerHeight: number,
+  bodyPadding: number,
+): number {
+  return viewportHeight - backdropPadding - modalBorder
+    - headerHeight - footerHeight - bodyPadding;
+}
+
 const PREVIEW_SNAP_DISTANCE_PX = 12;
 
 export function snapPreviewHeightVh(

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clamp, fitPreviewHeightVh, parseStoredSize, resizeFromKey, snapPreviewHeightVh } from "./resizable";
+import { clamp, fitPreviewHeightVh, parseStoredSize, previewHeightBudgetPx, resizeFromKey, snapPreviewHeightVh } from "./resizable";
 
 describe("clamp", () => {
   it("passes through a value within range", () => {
@@ -46,6 +46,15 @@ describe("fitPreviewHeightVh", () => {
     expect(fitPreviewHeightVh(0, 600, 16, 100)).toBe(16);
     expect(fitPreviewHeightVh(300, 0, 16, 100)).toBe(100);
     expect(fitPreviewHeightVh(Number.NaN, 600, 16, 100)).toBe(100);
+  });
+});
+
+describe("previewHeightBudgetPx", () => {
+  it("reserves the nested side-by-side export footer in the preview budget", () => {
+    expect(previewHeightBudgetPx(800, 32, 2, 56, 72, 24)).toBe(614);
+    expect(previewHeightBudgetPx(800, 32, 2, 56, 72, 24)).toBeLessThan(
+      previewHeightBudgetPx(800, 32, 2, 56, 0, 24),
+    );
   });
 });
 
