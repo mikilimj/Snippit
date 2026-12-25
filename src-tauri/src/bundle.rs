@@ -1186,7 +1186,8 @@ mod tests {
     #[test]
     fn bundle_merge_preserves_conflicting_recording_and_imports_its_verified_undo() {
         use crate::{library, probe::ClipMeta, reversible_trim};
-        let root = std::env::temp_dir().join(format!("bundle-merge-{}", uuid::Uuid::new_v4()));
+        let parent = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let root = parent.join(format!("bundle-merge-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         let source_root = root.join("original-root");
         let target_root = root.join("new-root");

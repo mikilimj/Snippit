@@ -656,7 +656,8 @@ mod tests {
     use crate::probe::ClipMeta;
 
     fn temp_subdir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let parent = dunce::canonicalize(std::env::temp_dir()).unwrap();
+        let dir = parent.join(format!(
             "snippit_relocate_{name}_{}_{}",
             std::process::id(),
             name.len()
