@@ -1930,10 +1930,49 @@ fn rescan_library(app: tauri::AppHandle) {
 }
 
 /// Bulk import can grant player access by adding new rows. Accept only paths
-/// returned by the native picker or a native window drop, even when the dialog
-/// makes several picks.
+/// returned by the native picker or a native window drop the frontend claimed,
+/// even when the dialog makes several picks. Native drops stay staged until a
+/// claim arrives, so drops the UI ignores never grant access.
 #[derive(Default)]
-struct ImportPicks(Mutex<HashSet<PathBuf>>);
+struct ImportPickState {
+    authorized: HashSet<PathBuf>,
+    pending_drop: Option<PendingImportDrop>,
+    next_drop_id: u64,
+}
+
+struct PendingImportDrop {
+    id: u64,
+    paths: Vec<String>,
+}
+
+impl ImportPickState {
+    fn authorize(&mut self, paths: &[String]) {
+        self.authorized.extend(paths.iter().map(PathBuf::from));
+    }
+
+    fn stage_drop(&mut self, paths: Vec<String>) -> u64 {
+        self.next_drop_id = self.next_drop_id.wrapping_add(1).max(1);
+        let id = self.next_drop_id;
+        self.pending_drop = Some(PendingImportDrop { id, paths });
+        id
+    }
+
+    fn claim_drop(&mut self, id: u64) -> bool {
+        match self.pending_drop.take() {
+            Some(pending) if pending.id == id => {
+                self.authorize(&pending.paths);
+                true
+            }
+            other => {
+                self.pending_drop = other;
+                false
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ImportPicks(Mutex<ImportPickState>);
 
 /// One native picker / drag-drop path through the Add dialog's authorization
 /// boundary: canonicalize it, then keep only a folder or a regular video file
@@ -1961,14 +2000,16 @@ fn authorize_import_picks(app: &tauri::AppHandle, paths: &[String]) {
         .0
         .lock()
         .unwrap()
-        .extend(paths.iter().map(PathBuf::from));
+        .authorize(paths);
 }
 
-/// What a native window drop handed to the Add dialog: canonical authorized
-/// picks plus the raw paths that were skipped as unsupported.
+/// What a native window drop handed to the Add dialog: an opaque id for the
+/// staged picks, the canonical candidate paths plus the raw paths that were
+/// skipped as unsupported.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportDrop {
+    id: u64,
     paths: Vec<String>,
     rejected: Vec<String>,
 }
@@ -1985,19 +2026,49 @@ fn resolve_import_drop(raw_paths: Vec<PathBuf>) -> ImportDrop {
             Ok(None) | Err(_) => rejected.push(raw.to_string_lossy().into_owned()),
         }
     }
-    ImportDrop { paths, rejected }
+    ImportDrop {
+        id: 0,
+        paths,
+        rejected,
+    }
 }
 
 /// Native OS drag-and-drop feeds the Add dialog through the same boundary as
-/// the native picker: validate + canonicalize, authorize in `ImportPicks`, then
-/// emit the safe picks to the frontend. The frontend never supplies paths here.
+/// the native picker: validate + canonicalize and stage the picks, then emit
+/// them to the frontend. `ImportPicks` is only granted once the frontend claims
+/// the opaque drop id, so drops ignored by the UI grant nothing. The frontend
+/// never supplies paths here.
 fn handle_import_drop(app: &tauri::AppHandle, raw_paths: Vec<PathBuf>) {
-    let drop = resolve_import_drop(raw_paths);
+    let mut drop = resolve_import_drop(raw_paths);
     if drop.paths.is_empty() && drop.rejected.is_empty() {
         return;
     }
-    authorize_import_picks(app, &drop.paths);
+    if !drop.paths.is_empty() {
+        drop.id = app
+            .state::<ImportPicks>()
+            .0
+            .lock()
+            .unwrap()
+            .stage_drop(drop.paths.clone());
+    }
     let _ = app.emit("import-drop", drop);
+}
+
+/// The Add dialog accepts a native drop by claiming its staged id; authorization
+/// then happens in Rust with the native paths, never with frontend-supplied ones.
+#[tauri::command]
+fn claim_import_drop(app: tauri::AppHandle, drop_id: u64) -> Result<(), String> {
+    if app
+        .state::<ImportPicks>()
+        .0
+        .lock()
+        .unwrap()
+        .claim_drop(drop_id)
+    {
+        Ok(())
+    } else {
+        Err("Drop is no longer available.".to_string())
+    }
 }
 
 #[tauri::command]
@@ -2090,10 +2161,9 @@ async fn import_paths(
     {
         let allowed = app.state::<ImportPicks>();
         let allowed = allowed.0.lock().unwrap();
-        if picks
-            .iter()
-            .any(|p| !allowed.contains(p) || dunce::canonicalize(p).ok().as_ref() != Some(p))
-        {
+        if picks.iter().any(|p| {
+            !allowed.authorized.contains(p) || dunce::canonicalize(p).ok().as_ref() != Some(p)
+        }) {
             return Err("Select the files or folders again.".into());
         }
     }
@@ -4221,6 +4291,7 @@ pub fn run() {
             cancel_export,
             get_media_endpoint,
             pick_video_file,
+            claim_import_drop,
             prepare_audio_tracks,
             evict_preview,
             audio_chunk,
@@ -4795,6 +4866,29 @@ mod import_pick_tests {
         assert_eq!(validate_import_pick(&notes, true, true).unwrap(), None);
         assert!(validate_import_pick(&root.join("missing.mp4"), true, true).is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unclaimed_drops_never_grant_import_picks() {
+        let mut state = ImportPickState::default();
+        let id = state.stage_drop(vec!["/clips/a.mp4".to_string()]);
+        assert!(state.authorized.is_empty());
+        assert!(!state.claim_drop(id + 1));
+        assert!(state.authorized.is_empty());
+
+        let newer = state.stage_drop(vec!["/clips/b.mp4".to_string()]);
+        assert!(!state.claim_drop(id));
+        assert!(state.authorized.is_empty());
+        assert!(state.claim_drop(newer));
+        assert!(state.authorized.contains(Path::new("/clips/b.mp4")));
+        assert!(!state.authorized.contains(Path::new("/clips/a.mp4")));
+    }
+
+    #[test]
+    fn picker_authorization_still_grants_picks_directly() {
+        let mut state = ImportPickState::default();
+        state.authorize(&["/clips/picked.mp4".to_string()]);
+        assert!(state.authorized.contains(Path::new("/clips/picked.mp4")));
     }
 
     #[test]
