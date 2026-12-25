@@ -4,13 +4,13 @@ set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 target=aarch64-apple-darwin
 
-# Checksum-pinned standalone ARM64 FFmpeg/ffprobe builds from
-# aagedal/ffmpeg-apple-silicon (FFmpeg 9.0.2 full). Unlike Homebrew's ffmpeg,
-# these link only macOS system libraries so the app bundle is self-contained.
-ffmpeg_static_release=v9.0.2-1
-ffmpeg_static_url="https://github.com/aagedal/ffmpeg-apple-silicon/releases/download/$ffmpeg_static_release"
-ffmpeg_static_zip=ffmpeg-9.0.2-full-macos-arm64.zip
-ffmpeg_static_sha256=004ed3719259c9ce973b82ae399ada187bba62b2eba0c09e7751524b15cbaec3
+# Checksum-pinned standalone ARM64 FFmpeg/ffprobe 9.1 builds from
+# ffmpeg.martin-riedl.de (built against the macOS 12.3 SDK so otool/lipo on
+# older Xcode runners can inspect them). Unlike Homebrew's ffmpeg, these link
+# only macOS system libraries so the app bundle is self-contained.
+ffmpeg_build_url="https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
+ffmpeg_sha256=1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1
+ffprobe_sha256=6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
@@ -34,14 +34,18 @@ verify_arm64_and_system_libs() {
   fi
 }
 
-archive="$work/$ffmpeg_static_zip"
-curl --fail --location --retry 3 --silent --show-error \
-  "$ffmpeg_static_url/$ffmpeg_static_zip" --output "$archive"
-printf '%s  %s\n' "$ffmpeg_static_sha256" "$archive" | shasum -a 256 -c -
-unzip -q "$archive" -d "$work/extract"
-bundle="$work/extract/ffmpeg-9.0.2-full-macos-arm64"
 for tool in ffmpeg ffprobe; do
-  binary="$bundle/$tool"
+  if [ "$tool" = ffmpeg ]; then
+    sha256=$ffmpeg_sha256
+  else
+    sha256=$ffprobe_sha256
+  fi
+  archive="$work/$tool.zip"
+  curl --fail --location --retry 3 --silent --show-error \
+    "$ffmpeg_build_url/$tool.zip" --output "$archive"
+  printf '%s  %s\n' "$sha256" "$archive" | shasum -a 256 -c -
+  unzip -q "$archive" -d "$work/extract"
+  binary="$work/extract/$tool"
   chmod 755 "$binary"
   verify_arm64_and_system_libs "$binary" "$tool"
   "$binary" -version >/dev/null 2>&1 || {
