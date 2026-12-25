@@ -14,6 +14,7 @@ import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
 import { useResizable } from "./useResizable";
+import { fitPreviewHeightVh, snapPreviewHeightVh } from "./resizable";
 import { unsupportedDropNotice } from "./importDrop";
 import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
@@ -48,7 +49,9 @@ function audioPreviewRetryKey(streamIndex: number) {
 }
 
 const MIN_PREVIEW_HEIGHT = 16;
-const MAX_PREVIEW_HEIGHT = 42;
+const DEFAULT_PREVIEW_HEIGHT = 34;
+// Storage ceiling only; the inline editor viewport caps the visible height.
+const MAX_PREVIEW_HEIGHT = 100;
 const wideEditor = window.matchMedia("(min-width: 760px)");
 
 function subscribeWideEditor(onChange: () => void) {
@@ -83,6 +86,7 @@ function App() {
   const macWindowFullscreenRef = useRef(false);
   // Guards the keydown that may arrive just after macOS already exited fullscreen.
   const lastFullscreenExitRef = useRef(0);
+  const modalBodyRef = useRef<HTMLDivElement>(null);
   const [inPoint, setInPoint] = useState<number | null>(null);
   const [outPoint, setOutPoint] = useState<number | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -128,12 +132,23 @@ function App() {
   // the in-window fallback for WebViews that refuse the request.
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [playerExpanded, setPlayerExpanded] = useState(false);
+  // Initialized to the storage ceiling so the persisted vh preference survives
+  // until the inline editor viewport is measured.
+  const [previewMaxVh, setPreviewMaxVh] = useState(MAX_PREVIEW_HEIGHT);
   const videoHeight = useResizable({
     axis: "y",
-    defaultSize: 34,
+    defaultSize: DEFAULT_PREVIEW_HEIGHT,
     min: MIN_PREVIEW_HEIGHT,
-    max: MAX_PREVIEW_HEIGHT,
+    max: previewMaxVh,
     storageKey: "snippit:videoMaxHeightVh",
+    snapSize: size => {
+      const video = videoRef.current;
+      const shell = playerShellRef.current;
+      if (!video?.videoWidth || !shell) return size;
+      const contentWidth = shell.getBoundingClientRect().width - 2 * video.clientLeft;
+      const fullWidthHeight = contentWidth * (video.videoHeight / video.videoWidth) + 2 * video.clientTop;
+      return snapPreviewHeightVh(size, fullWidthHeight, window.innerHeight, MIN_PREVIEW_HEIGHT, previewMaxVh);
+    },
   });
   // `undefined` = still checking, `null` = needs first-run setup, string = configured root
   const [appRoot, setAppRoot] = useState<string | null | undefined>(undefined);
@@ -390,6 +405,52 @@ function App() {
       unlisten.then(f => f());
     };
   }, []);
+
+  // Keep the preview's maximum height inside the inline editor viewport; the
+  // existing pane/body overflow scrolling then keeps the timeline and controls
+  // reachable at the maximum size.
+  useLayoutEffect(() => {
+    if (!path || isFullscreen || playerExpanded) return;
+    const body = modalBodyRef.current;
+    const modal = body?.closest<HTMLElement>(".clip-modal");
+    const backdrop = modal?.parentElement;
+    if (!body || !modal || !backdrop) return;
+    const bodyEl = body;
+    const modalEl = modal;
+    const backdropEl = backdrop;
+    const header = Array.from(modalEl.children).find(
+      (el): el is HTMLElement => el instanceof HTMLElement && el.classList.contains("clip-modal-header"),
+    );
+    function footer() {
+      return Array.from(modalEl.children).find(
+        (el): el is HTMLElement => el instanceof HTMLElement && el.classList.contains("clip-export-footer"),
+      );
+    }
+    function updateMax() {
+      const backdropStyle = getComputedStyle(backdropEl);
+      const modalStyle = getComputedStyle(modalEl);
+      const bodyStyle = getComputedStyle(bodyEl);
+      const px = (value: string) => parseFloat(value) || 0;
+      const backdropPadding = px(backdropStyle.paddingTop) + px(backdropStyle.paddingBottom);
+      const modalBorder = px(modalStyle.borderTopWidth) + px(modalStyle.borderBottomWidth);
+      const bodyPadding = px(bodyStyle.paddingTop) + px(bodyStyle.paddingBottom);
+      const available =
+        window.innerHeight - backdropPadding - modalBorder
+        - (header?.offsetHeight ?? 0) - (footer()?.offsetHeight ?? 0) - bodyPadding;
+      setPreviewMaxVh(fitPreviewHeightVh(available, window.innerHeight, MIN_PREVIEW_HEIGHT, MAX_PREVIEW_HEIGHT));
+    }
+    updateMax();
+    const observer = new ResizeObserver(updateMax);
+    observer.observe(backdropEl);
+    if (header) observer.observe(header);
+    const currentFooter = footer();
+    if (currentFooter) observer.observe(currentFooter);
+    window.addEventListener("resize", updateMax);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", updateMax);
+    };
+  }, [path, sideBySide, isFullscreen, playerExpanded]);
 
   // Until Web Audio takes over, apply the transport to the element itself.
   // Source swaps remount it even if neither volume nor mute changed.
@@ -1568,7 +1629,7 @@ function App() {
               </button>
             </div>
 
-            <div className="clip-modal-body" data-side-by-side={sideBySide}>
+            <div ref={modalBodyRef} className="clip-modal-body" data-side-by-side={sideBySide}>
               <div className="clip-preview-pane">
                 {/* The player block: picture, then the timetable (scrub + trim
                     handles) directly under it, then the transport buttons. This
@@ -1591,10 +1652,7 @@ function App() {
                     draggable={false}
                     style={
                       {
-                        "--video-max-height": `${videoHeight.size}vh`,
-                        /* Reserve the clip's real shape from the probe, so opening
-                           the popup does not reflow the stage or the panels below it. */
-                        ...(meta ? { aspectRatio: `${meta.width} / ${meta.height}` } : {}),
+                        "--video-height": `${videoHeight.size}vh`,
                       } as React.CSSProperties
                     }
                     onClick={togglePlay}
@@ -1617,7 +1675,7 @@ function App() {
                     aria-label="Preview height"
                     aria-orientation="vertical"
                     aria-valuemin={MIN_PREVIEW_HEIGHT}
-                    aria-valuemax={MAX_PREVIEW_HEIGHT}
+                    aria-valuemax={Math.round(previewMaxVh)}
                     aria-valuenow={videoHeight.size}
                     aria-valuetext={`${Math.round(videoHeight.size)}% of window height`}
                     title="Drag to resize the preview"
