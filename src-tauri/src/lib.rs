@@ -1940,9 +1940,75 @@ fn rescan_library(app: tauri::AppHandle) {
 }
 
 /// Bulk import can grant player access by adding new rows. Accept only paths
-/// returned by the native picker, even when the dialog makes several picks.
+/// returned by the native picker or a native window drop, even when the dialog
+/// makes several picks.
 #[derive(Default)]
 struct ImportPicks(Mutex<HashSet<PathBuf>>);
+
+/// One native picker / drag-drop path through the Add dialog's authorization
+/// boundary: canonicalize it, then keep only a folder or a regular video file
+/// as allowed by the pick mode. `Ok(None)` means the path is well-formed but
+/// unsupported (the picker filters those silently; drag-drop reports them).
+fn validate_import_pick(
+    path: &Path,
+    allow_folders: bool,
+    allow_files: bool,
+) -> Result<Option<String>, String> {
+    let canonical = dunce::canonicalize(path).map_err(|e| e.to_string())?;
+    let accepted = (allow_folders && canonical.is_dir())
+        || (allow_files && setup::is_video_extension(&canonical) && canonical.is_file());
+    if !accepted {
+        return Ok(None);
+    }
+    canonical
+        .to_str()
+        .map(|p| Some(p.to_owned()))
+        .ok_or_else(|| "Unsupported file name.".to_string())
+}
+
+fn authorize_import_picks(app: &tauri::AppHandle, paths: &[String]) {
+    app.state::<ImportPicks>()
+        .0
+        .lock()
+        .unwrap()
+        .extend(paths.iter().map(PathBuf::from));
+}
+
+/// What a native window drop handed to the Add dialog: canonical authorized
+/// picks plus the raw paths that were skipped as unsupported.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportDrop {
+    paths: Vec<String>,
+    rejected: Vec<String>,
+}
+
+fn resolve_import_drop(raw_paths: Vec<PathBuf>) -> ImportDrop {
+    let mut paths = Vec::new();
+    let mut rejected = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in raw_paths {
+        match validate_import_pick(&raw, true, true) {
+            Ok(Some(path)) if seen.insert(path.clone()) => paths.push(path),
+            // Repeated drop path: the same one-shot pick, already listed.
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => rejected.push(raw.to_string_lossy().into_owned()),
+        }
+    }
+    ImportDrop { paths, rejected }
+}
+
+/// Native OS drag-and-drop feeds the Add dialog through the same boundary as
+/// the native picker: validate + canonicalize, authorize in `ImportPicks`, then
+/// emit the safe picks to the frontend. The frontend never supplies paths here.
+fn handle_import_drop(app: &tauri::AppHandle, raw_paths: Vec<PathBuf>) {
+    let drop = resolve_import_drop(raw_paths);
+    if drop.paths.is_empty() && drop.rejected.is_empty() {
+        return;
+    }
+    authorize_import_picks(app, &drop.paths);
+    let _ = app.emit("import-drop", drop);
+}
 
 #[tauri::command]
 async fn pick_import_paths(app: tauri::AppHandle, folders: bool) -> Result<Vec<String>, String> {
@@ -1965,18 +2031,11 @@ async fn pick_import_paths(app: tauri::AppHandle, folders: bool) -> Result<Vec<S
     let mut paths = Vec::new();
     for picked in selected.unwrap_or_default() {
         let path = picked.into_path().map_err(|e| e.to_string())?;
-        let path = dunce::canonicalize(path).map_err(|e| e.to_string())?;
-        if (folders && path.is_dir())
-            || (!folders && setup::is_video_extension(&path) && path.is_file())
-        {
-            paths.push(path.to_str().ok_or("Unsupported file name.")?.to_owned());
+        if let Some(path) = validate_import_pick(&path, folders, !folders)? {
+            paths.push(path);
         }
     }
-    app.state::<ImportPicks>()
-        .0
-        .lock()
-        .unwrap()
-        .extend(paths.iter().map(PathBuf::from));
+    authorize_import_picks(&app, &paths);
     Ok(paths)
 }
 
@@ -4142,6 +4201,13 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Native OS drop over the window: validate in Rust before the Add
+            // dialog can preselect anything (the frontend never supplies paths).
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                if window.label() == "main" {
+                    handle_import_drop(window.app_handle(), paths.clone());
+                }
+            }
             // Close-to-tray (default on): hide instead of exiting so background
             // sync keeps running; the tray menu restores or quits.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -4701,5 +4767,75 @@ mod job_tests {
         drop(job);
         let _next = slot.start().unwrap();
         assert!(!slot.cancelled());
+    }
+}
+
+#[cfg(test)]
+mod import_pick_tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "snippit_import_pick_{name}_{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn picker_validation_accepts_folders_and_videos_only_in_their_mode() {
+        let root = temp_dir("modes");
+        let folder = root.join("recordings");
+        fs::create_dir(&folder).unwrap();
+        let video = root.join("clip.MP4");
+        fs::write(&video, b"v").unwrap();
+        let notes = root.join("notes.txt");
+        fs::write(&notes, b"t").unwrap();
+
+        let video_canonical = dunce::canonicalize(&video).unwrap().to_string_lossy().into_owned();
+        let folder_canonical = dunce::canonicalize(&folder).unwrap().to_string_lossy().into_owned();
+
+        assert_eq!(
+            validate_import_pick(&video, false, true).unwrap(),
+            Some(video_canonical)
+        );
+        assert_eq!(validate_import_pick(&folder, true, false).unwrap(), Some(folder_canonical));
+        assert_eq!(validate_import_pick(&folder, false, true).unwrap(), None);
+        assert_eq!(validate_import_pick(&video, true, false).unwrap(), None);
+        assert_eq!(validate_import_pick(&notes, true, true).unwrap(), None);
+        assert!(validate_import_pick(&root.join("missing.mp4"), true, true).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn dropped_paths_keep_valid_picks_and_report_unsupported_ones() {
+        let root = temp_dir("mixed");
+        let folder = root.join("recording-folder");
+        fs::create_dir(&folder).unwrap();
+        let video = root.join("clip.mov");
+        fs::write(&video, b"v").unwrap();
+        let notes = root.join("notes.txt");
+        fs::write(&notes, b"t").unwrap();
+        let missing = root.join("gone.mp4");
+
+        let drop = resolve_import_drop(vec![
+            video.clone(),
+            notes.clone(),
+            video.clone(),
+            folder.clone(),
+            missing.clone(),
+        ]);
+        let canonical = |p: &PathBuf| dunce::canonicalize(p).unwrap().to_string_lossy().into_owned();
+        assert_eq!(drop.paths, vec![canonical(&video), canonical(&folder)]);
+        assert_eq!(
+            drop.rejected,
+            vec![
+                notes.to_string_lossy().into_owned(),
+                missing.to_string_lossy().into_owned()
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }

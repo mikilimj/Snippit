@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictPreview, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
-import { editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove } from "./api";
+import { editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove, type ImportDrop } from "./api";
 import { createLibraryRequestGate, newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
 import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 import { claimPreviewRetry, previewPath, shouldTryProxy } from "./preview";
@@ -14,6 +14,7 @@ import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
 import { useResizable } from "./useResizable";
+import { unsupportedDropNotice } from "./importDrop";
 import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
 import { SyncDiffModal } from "./SyncDiffModal";
@@ -114,7 +115,7 @@ function App() {
   const [music, setMusic] = useState<MusicOverlay | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
-  const [addOpen, setAddOpen] = useState(false);
+  const [addDialog, setAddDialog] = useState<{ paths: string[]; notice: string | null } | null>(null);
   const [storageProvider, setStorageProvider] = useState<string | null>(null);
   const [syncedRels, setSyncedRels] = useState<Set<string>>(new Set());
   // Playback state for the transport bar. Toggled on play/pause only, so
@@ -353,6 +354,42 @@ function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appRoot]);
+
+  // Native window drops open the Add dialog with Rust-authorized picks, but only
+  // on the plain library view — never over onboarding, the clip editor or another
+  // modal. The ref lets the listener stay mounted while reading current UI state.
+  const dropScope = useRef({ appRoot, path, settingsOpen, diffOpen, deleteTarget, addDialog });
+  useLayoutEffect(() => {
+    dropScope.current = { appRoot, path, settingsOpen, diffOpen, deleteTarget, addDialog };
+  });
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen<ImportDrop>("import-drop", event => {
+      if (!active) return;
+      const scope = dropScope.current;
+      if (
+        typeof scope.appRoot !== "string" ||
+        scope.path !== null ||
+        scope.settingsOpen ||
+        scope.diffOpen ||
+        scope.deleteTarget ||
+        scope.addDialog
+      ) {
+        return;
+      }
+      const notice = unsupportedDropNotice(event.payload.rejected);
+      if (event.payload.paths.length === 0) {
+        if (notice) setGridNotice(notice);
+        return;
+      }
+      setGridNotice(null);
+      setAddDialog({ paths: event.payload.paths, notice });
+    });
+    return () => {
+      active = false;
+      unlisten.then(f => f());
+    };
+  }, []);
 
   // Until Web Audio takes over, apply the transport to the element itself.
   // Source swaps remount it even if neither volume nor mute changed.
@@ -1428,7 +1465,13 @@ function App() {
           mediaEndpoint={mediaEndpoint}
         />
       )}
-      {addOpen && <AddClipsDialog onClose={() => setAddOpen(false)} />}
+      {addDialog && (
+        <AddClipsDialog
+          initialPaths={addDialog.paths}
+          initialNotice={addDialog.notice}
+          onClose={() => setAddDialog(null)}
+        />
+      )}
       <LibraryGrid
         library={library}
         loading={libraryState === "loading"}
@@ -1459,7 +1502,7 @@ function App() {
         onRescan={() => rescanLibrary().catch(err => console.error("Rescan failed:", err))}
         onSettings={() => setSettingsOpen(true)}
         onPickClip={pickClip}
-        onAddClips={() => setAddOpen(true)}
+        onAddClips={() => setAddDialog({ paths: [], notice: null })}
       />
 
       {!path && gridNotice && (
