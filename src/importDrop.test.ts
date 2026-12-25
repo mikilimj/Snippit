@@ -1,5 +1,25 @@
 import { expect, it } from "vitest";
-import { unsupportedDropNotice } from "./importDrop";
+import { canAcceptImportDrop, unsupportedDropNotice, type ImportDropScope } from "./importDrop";
+
+const plainLibrary: ImportDropScope = {
+  appRoot: "/library",
+  path: null,
+  settingsOpen: false,
+  diffOpen: false,
+  deleteTarget: null,
+  addDialog: null,
+};
+
+it("accepts drops only on the plain library view", () => {
+  expect(canAcceptImportDrop(plainLibrary)).toBe(true);
+  expect(canAcceptImportDrop({ ...plainLibrary, appRoot: undefined })).toBe(false);
+  expect(canAcceptImportDrop({ ...plainLibrary, appRoot: null })).toBe(false);
+  expect(canAcceptImportDrop({ ...plainLibrary, path: "/library/clip.mp4" })).toBe(false);
+  expect(canAcceptImportDrop({ ...plainLibrary, settingsOpen: true })).toBe(false);
+  expect(canAcceptImportDrop({ ...plainLibrary, diffOpen: true })).toBe(false);
+  expect(canAcceptImportDrop({ ...plainLibrary, deleteTarget: {} })).toBe(false);
+  expect(canAcceptImportDrop({ ...plainLibrary, addDialog: {} })).toBe(false);
+});
 
 it("returns null when every dropped pick was accepted", () => {
   expect(unsupportedDropNotice([])).toBeNull();

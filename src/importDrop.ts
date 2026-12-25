@@ -2,6 +2,27 @@ import { basename } from "./libraryPaths";
 
 const MAX_LISTED_REJECTIONS = 3;
 
+export interface ImportDropScope {
+  appRoot: string | null | undefined;
+  path: string | null;
+  settingsOpen: boolean;
+  diffOpen: boolean;
+  deleteTarget: unknown;
+  addDialog: unknown;
+}
+
+/** Native drops only open the Add dialog on the plain library view. */
+export function canAcceptImportDrop(scope: ImportDropScope): boolean {
+  return (
+    typeof scope.appRoot === "string" &&
+    scope.path === null &&
+    !scope.settingsOpen &&
+    !scope.diffOpen &&
+    !scope.deleteTarget &&
+    !scope.addDialog
+  );
+}
+
 /** Human notice for dropped picks the Add dialog could not accept. */
 export function unsupportedDropNotice(rejected: string[]): string | null {
   if (rejected.length === 0) return null;

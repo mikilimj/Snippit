@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictPreview, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
-import { editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove, type ImportDrop } from "./api";
+import { claimImportDrop, editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove, type ImportDrop } from "./api";
 import { createLibraryRequestGate, newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
 import { canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 import { claimPreviewRetry, previewPath, shouldTryProxy } from "./preview";
@@ -15,7 +15,7 @@ import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
 import { useResizable } from "./useResizable";
 import { fitPreviewHeightVh, snapPreviewHeightVh } from "./resizable";
-import { unsupportedDropNotice } from "./importDrop";
+import { canAcceptImportDrop, unsupportedDropNotice } from "./importDrop";
 import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
 import { SyncDiffModal } from "./SyncDiffModal";
@@ -372,7 +372,9 @@ function App() {
 
   // Native window drops open the Add dialog with Rust-authorized picks, but only
   // on the plain library view — never over onboarding, the clip editor or another
-  // modal. The ref lets the listener stay mounted while reading current UI state.
+  // modal. Rust stages the drop without authorizing it; only an accepted drop is
+  // claimed here (by opaque id), so ignored drops never enter ImportPicks. The
+  // ref lets the listener stay mounted while reading current UI state.
   const dropScope = useRef({ appRoot, path, settingsOpen, diffOpen, deleteTarget, addDialog });
   useLayoutEffect(() => {
     dropScope.current = { appRoot, path, settingsOpen, diffOpen, deleteTarget, addDialog };
@@ -382,23 +384,19 @@ function App() {
     const unlisten = listen<ImportDrop>("import-drop", event => {
       if (!active) return;
       const scope = dropScope.current;
-      if (
-        typeof scope.appRoot !== "string" ||
-        scope.path !== null ||
-        scope.settingsOpen ||
-        scope.diffOpen ||
-        scope.deleteTarget ||
-        scope.addDialog
-      ) {
-        return;
-      }
+      if (!canAcceptImportDrop(scope)) return;
       const notice = unsupportedDropNotice(event.payload.rejected);
       if (event.payload.paths.length === 0) {
         if (notice) setGridNotice(notice);
         return;
       }
-      setGridNotice(null);
-      setAddDialog({ paths: event.payload.paths, notice });
+      void claimImportDrop(event.payload.id)
+        .then(() => {
+          if (!active || !canAcceptImportDrop(dropScope.current)) return;
+          setGridNotice(null);
+          setAddDialog({ paths: event.payload.paths, notice });
+        })
+        .catch(() => {});
     });
     return () => {
       active = false;
