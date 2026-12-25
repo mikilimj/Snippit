@@ -7,6 +7,7 @@ export interface UseResizableOptions {
   min: number;
   max: number;
   storageKey: string;
+  snapSize?: (size: number) => number;
 }
 
 export interface UseResizableResult {
@@ -33,26 +34,31 @@ export function useResizable({
   min,
   max,
   storageKey,
+  snapSize,
 }: UseResizableOptions): UseResizableResult {
   const [size, setSize] = useState(() =>
     parseStoredSize(localStorage.getItem(storageKey), defaultSize, min, max)
   );
+  // `max` can shrink with the editor viewport while the stored preference stays
+  // intact, so render and gestures track the currently visible clamped size.
+  const visibleSize = clamp(size, min, max);
   const dragState = useRef<DragState | null>(null);
 
   function sizeFromEvent(e: ReactPointerEvent<HTMLElement>): number {
     const drag = dragState.current;
-    if (!drag) return size;
+    if (!drag) return visibleSize;
     const pos = axis === "x" ? e.clientX : e.clientY;
     const deltaPx = pos - drag.startPos;
     const delta = axis === "x" ? deltaPx : (deltaPx / window.innerHeight) * 100;
-    return clamp(drag.startSize + delta, min, max);
+    const next = clamp(drag.startSize + delta, min, max);
+    return deltaPx === 0 ? next : (snapSize?.(next) ?? next);
   }
 
   function onPointerDown(e: ReactPointerEvent<HTMLElement>) {
     e.currentTarget.setPointerCapture(e.pointerId);
     dragState.current = {
       startPos: axis === "x" ? e.clientX : e.clientY,
-      startSize: size,
+      startSize: visibleSize,
     };
     document.body.style.cursor = axis === "x" ? "col-resize" : "row-resize";
     document.body.style.userSelect = "none";
@@ -78,11 +84,11 @@ export function useResizable({
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLElement>) {
-    const next = resizeFromKey(e.key, axis, size, min, max);
+    const next = resizeFromKey(e.key, axis, visibleSize, min, max);
     if (next === undefined) return;
-    commitSize(next);
+    commitSize(e.key === "Home" || e.key === "End" ? next : (snapSize?.(next) ?? next));
     e.preventDefault();
   }
 
-  return { size, onPointerDown, onPointerMove, onPointerUp, onKeyDown };
+  return { size: visibleSize, onPointerDown, onPointerMove, onPointerUp, onKeyDown };
 }

@@ -14,10 +14,20 @@ let nextImportId = 0;
  * watched-folder list — which sources the grid *shows* is a separate filter in
  * the grid header.
  */
-export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
+export default function AddClipsDialog({
+  onClose,
+  initialPaths = [],
+  initialNotice = null,
+}: {
+  onClose: () => void;
+  /** Native drop picks, already validated and authorized in Rust. */
+  initialPaths?: string[];
+  /** Notice about dropped items the picker could not accept. */
+  initialNotice?: string | null;
+}) {
   const dialogRef = useDialogFocus();
   const activeImport = useRef<number | null>(null);
-  const [picked, setPicked] = useState<string[]>([]);
+  const [picked, setPicked] = useState<string[]>(() => [...new Set(initialPaths)]);
   const [importing, setImporting] = useState(false);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [result, setResult] = useState<ImportResult | null>(null);
@@ -112,6 +122,11 @@ export default function AddClipsDialog({ onClose }: { onClose: () => void }) {
             <p className="settings-hint">
               Folders are scanned for videos. Nothing is copied or moved.
             </p>
+            {initialNotice && (
+              <div className="msg-warn" role="status">
+                {initialNotice}
+              </div>
+            )}
             <div className="settings-actions">
               <button className="btn-sm" onClick={() => pick(false)} disabled={importing || !!result}>
                 <Icon name="plus" size={14} />
