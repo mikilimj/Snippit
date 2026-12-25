@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clamp, fitPreviewHeightVh, parseStoredSize, resizeFromKey } from "./resizable";
+import { clamp, fitPreviewHeightVh, parseStoredSize, resizeFromKey, snapPreviewHeightVh } from "./resizable";
 
 describe("clamp", () => {
   it("passes through a value within range", () => {
@@ -46,6 +46,27 @@ describe("fitPreviewHeightVh", () => {
     expect(fitPreviewHeightVh(0, 600, 16, 100)).toBe(16);
     expect(fitPreviewHeightVh(300, 0, 16, 100)).toBe(100);
     expect(fitPreviewHeightVh(Number.NaN, 600, 16, 100)).toBe(100);
+  });
+});
+
+describe("snapPreviewHeightVh", () => {
+  it("snaps near the aspect-ratio height from either direction", () => {
+    expect(snapPreviewHeightVh(48, 300, 600, 16, 80)).toBe(50);
+    expect(snapPreviewHeightVh(51, 300, 600, 16, 80)).toBe(50);
+  });
+
+  it("leaves heights outside the magnetic range alone", () => {
+    expect(snapPreviewHeightVh(47, 300, 600, 16, 80)).toBe(47);
+    expect(snapPreviewHeightVh(53, 300, 600, 16, 80)).toBe(53);
+  });
+
+  it("snaps tall videos at the largest height the editor can show", () => {
+    expect(snapPreviewHeightVh(79, 720, 600, 16, 80)).toBe(80);
+  });
+
+  it("leaves the height alone if the target is too small or the viewport is unmeasured", () => {
+    expect(snapPreviewHeightVh(16, 90, 600, 16, 80)).toBe(16);
+    expect(snapPreviewHeightVh(34, 300, 0, 16, 80)).toBe(34);
   });
 });
 

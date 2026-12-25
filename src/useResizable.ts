@@ -7,6 +7,7 @@ export interface UseResizableOptions {
   min: number;
   max: number;
   storageKey: string;
+  snapSize?: (size: number) => number;
 }
 
 export interface UseResizableResult {
@@ -33,6 +34,7 @@ export function useResizable({
   min,
   max,
   storageKey,
+  snapSize,
 }: UseResizableOptions): UseResizableResult {
   const [size, setSize] = useState(() =>
     parseStoredSize(localStorage.getItem(storageKey), defaultSize, min, max)
@@ -48,7 +50,8 @@ export function useResizable({
     const pos = axis === "x" ? e.clientX : e.clientY;
     const deltaPx = pos - drag.startPos;
     const delta = axis === "x" ? deltaPx : (deltaPx / window.innerHeight) * 100;
-    return clamp(drag.startSize + delta, min, max);
+    const next = clamp(drag.startSize + delta, min, max);
+    return deltaPx === 0 ? next : (snapSize?.(next) ?? next);
   }
 
   function onPointerDown(e: ReactPointerEvent<HTMLElement>) {
@@ -83,7 +86,7 @@ export function useResizable({
   function onKeyDown(e: KeyboardEvent<HTMLElement>) {
     const next = resizeFromKey(e.key, axis, visibleSize, min, max);
     if (next === undefined) return;
-    commitSize(next);
+    commitSize(e.key === "Home" || e.key === "End" ? next : (snapSize?.(next) ?? next));
     e.preventDefault();
   }
 

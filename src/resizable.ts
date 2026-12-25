@@ -30,6 +30,21 @@ export function fitPreviewHeightVh(
   return clamp((availablePx / viewportPx) * 100, min, max);
 }
 
+const PREVIEW_SNAP_DISTANCE_PX = 12;
+
+export function snapPreviewHeightVh(
+  size: number,
+  fullWidthHeightPx: number,
+  viewportPx: number,
+  min: number,
+  max: number
+): number {
+  if (viewportPx <= 0 || !Number.isFinite(fullWidthHeightPx)) return size;
+  const target = Math.min(max, (fullWidthHeightPx / viewportPx) * 100);
+  const distancePx = (Math.abs(size - target) * viewportPx) / 100;
+  return target >= min && distancePx <= PREVIEW_SNAP_DISTANCE_PX ? target : size;
+}
+
 export function resizeFromKey(
   key: string,
   axis: "x" | "y",

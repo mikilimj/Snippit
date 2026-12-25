@@ -13,7 +13,7 @@ import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
 import { useResizable } from "./useResizable";
-import { fitPreviewHeightVh } from "./resizable";
+import { fitPreviewHeightVh, snapPreviewHeightVh } from "./resizable";
 import { unsupportedDropNotice } from "./importDrop";
 import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
@@ -125,6 +125,14 @@ function App() {
     min: MIN_PREVIEW_HEIGHT,
     max: previewMaxVh,
     storageKey: "snippit:videoMaxHeightVh",
+    snapSize: size => {
+      const video = videoRef.current;
+      const shell = playerShellRef.current;
+      if (!video?.videoWidth || !shell) return size;
+      const contentWidth = shell.getBoundingClientRect().width - 2 * video.clientLeft;
+      const fullWidthHeight = contentWidth * (video.videoHeight / video.videoWidth) + 2 * video.clientTop;
+      return snapPreviewHeightVh(size, fullWidthHeight, window.innerHeight, MIN_PREVIEW_HEIGHT, previewMaxVh);
+    },
   });
   // `undefined` = still checking, `null` = needs first-run setup, string = configured root
   const [appRoot, setAppRoot] = useState<string | null | undefined>(undefined);
