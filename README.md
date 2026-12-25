@@ -91,14 +91,16 @@ ARM64 Node.js and Rust toolchains. After `npm install`, run these commands from
 the repository root to stage the sidecars and build a local app.
 
 ```bash
-brew install ffmpeg go
+brew install go
 bash scripts/macos-sidecars.sh
 npm run tauri build -- --target aarch64-apple-darwin --bundles app
 open src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Snippit.app
 ```
 
-The local build uses Homebrew's FFmpeg libraries. If Homebrew upgrades FFmpeg
-and removes the previous version, rerun the staging script and rebuild.
+The staging script downloads checksum-pinned standalone ARM64 FFmpeg/ffprobe
+builds and verifies they link only macOS system libraries, so the resulting app
+bundle does not depend on Homebrew dylibs. It also builds the private
+`snippit-rclone` sidecar.
 
 Run in development mode (hot reload for both the React frontend and Rust backend):
 

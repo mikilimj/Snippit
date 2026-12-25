@@ -18,6 +18,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
+          - platform: macos-15
+            target: aarch64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
 
@@ -100,7 +102,12 @@ jobs:
           go-version: '1.26.3'
           cache: false
 
+      - name: Stage standalone macOS sidecars
+        if: matrix.platform == 'macos-15'
+        run: bash scripts/macos-sidecars.sh
+
       - name: Build private rclone sidecar
+        if: matrix.platform != 'macos-15'
         shell: bash
         run: bash scripts/rclone/build.sh "${{ matrix.target }}"
 
@@ -135,6 +142,35 @@ jobs:
       - name: Build (manual test run)
         if: github.event_name != 'release'
         run: npm run tauri build -- --target ${{ matrix.target }}
+
+      - name: Verify bundled macOS sidecars
+        if: matrix.platform == 'macos-15' && github.event_name != 'release'
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/${{ matrix.target }}/release/bundle/macos/Snippit.app"
+          verify_macos_sidecar() {
+            local binary="$1"
+            lipo -verify_arch arm64 "$binary"
+            otool -L "$binary"
+            if otool -L "$binary" | awk 'NR > 1 { print $1 }' \
+              | grep -Ev '^(/System/Library/|/usr/lib/)' | grep -q .; then
+              echo "$binary links unbundled libraries" >&2
+              exit 1
+            fi
+          }
+          for tool in ffmpeg ffprobe; do
+            binary="$bundle/Contents/MacOS/$tool"
+            verify_macos_sidecar "$binary"
+            "$binary" -version | sed -n '1p'
+          done
+          rclone="$bundle/Contents/MacOS/snippit-rclone"
+          verify_macos_sidecar "$rclone"
+          rclone_version=$("$rclone" version | sed -n '1p')
+          echo "$rclone_version"
+          case "$rclone_version" in
+            *snippit.1*) ;;
+            *) echo "snippit-rclone is not the private Snippit build" >&2; exit 1 ;;
+          esac
 
       - name: Upload artifacts (manual test run)
         if: github.event_name != 'release'
