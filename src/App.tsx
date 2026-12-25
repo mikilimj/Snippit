@@ -13,7 +13,7 @@ import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
 import { useResizable } from "./useResizable";
-import { fitPreviewHeightVh, snapPreviewHeightVh } from "./resizable";
+import { fitPreviewHeightVh, previewHeightBudgetPx, snapPreviewHeightVh } from "./resizable";
 import { canAcceptImportDrop, unsupportedDropNotice } from "./importDrop";
 import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
@@ -404,9 +404,9 @@ function App() {
       (el): el is HTMLElement => el instanceof HTMLElement && el.classList.contains("clip-modal-header"),
     );
     function footer() {
-      return Array.from(modalEl.children).find(
-        (el): el is HTMLElement => el instanceof HTMLElement && el.classList.contains("clip-export-footer"),
-      );
+      // In side-by-side layout the footer lives inside the settings pane, so
+      // look through the whole modal tree rather than only its direct children.
+      return modalEl.querySelector<HTMLElement>(".clip-export-footer");
     }
     function updateMax() {
       const backdropStyle = getComputedStyle(backdropEl);
@@ -416,9 +416,14 @@ function App() {
       const backdropPadding = px(backdropStyle.paddingTop) + px(backdropStyle.paddingBottom);
       const modalBorder = px(modalStyle.borderTopWidth) + px(modalStyle.borderBottomWidth);
       const bodyPadding = px(bodyStyle.paddingTop) + px(bodyStyle.paddingBottom);
-      const available =
-        window.innerHeight - backdropPadding - modalBorder
-        - (header?.offsetHeight ?? 0) - (footer()?.offsetHeight ?? 0) - bodyPadding;
+      const available = previewHeightBudgetPx(
+        window.innerHeight,
+        backdropPadding,
+        modalBorder,
+        header?.offsetHeight ?? 0,
+        footer()?.offsetHeight ?? 0,
+        bodyPadding,
+      );
       setPreviewMaxVh(fitPreviewHeightVh(available, window.innerHeight, MIN_PREVIEW_HEIGHT, MAX_PREVIEW_HEIGHT));
     }
     updateMax();
