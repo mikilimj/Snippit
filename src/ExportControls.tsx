@@ -87,7 +87,7 @@ export default function ExportControls({
             className="export-size-select"
           >
             <option value="original">Original dimensions</option>
-            <option value="half">Half width and height</option>
+            <option value="half">half the resolution</option>
           </select>
         </label>
       )}
