@@ -48,8 +48,8 @@ export function mediaUrl(endpoint: string | null, path: string): string | undefi
  * natively, returning its file path (spec §4.4). Cached by source + mtime; the
  * original is always used for export.
  */
-export function ensureProxy(path: string, generation: number): Promise<string> {
-  return invoke<string>("ensure_proxy", { path, generation });
+export function ensureProxy(path: string, generation: number, rebuild = false): Promise<string> {
+  return invoke<string>("ensure_proxy", { path, generation, rebuild });
 }
 
 export function advancePreviewSession(generation: number): Promise<void> {
@@ -226,7 +226,7 @@ export function prepareAudioTracks(path: string, streamIndices: number[]): Promi
   return invoke("prepare_audio_tracks", { path, streamIndices });
 }
 
-export function evictPreview(path: string, generation: number): Promise<void> {
+export function evictAudioPreview(path: string, generation: number): Promise<void> {
   return invoke("evict_preview", { path, generation });
 }
 
@@ -244,8 +244,8 @@ export function audioChunk(path: string, start: number, dur: number): Promise<Ar
  * the <video> once Web Audio owns playback so the element's pipeline stops
  * registering its own (muted) audio stream with the OS mixer.
  */
-export function prepareVideoOnly(path: string, generation: number): Promise<string> {
-  return invoke<string>("prepare_video_only", { path, generation });
+export function prepareVideoOnly(path: string, generation: number, rebuild = false): Promise<string> {
+  return invoke<string>("prepare_video_only", { path, generation, rebuild });
 }
 
 /** Fast = stream-copy (near-instant); Compatible = H.264/AAC re-encode (universal). */
@@ -464,6 +464,7 @@ export interface RemoteFile {
 }
 
 export interface SyncDiffResult {
+  restoreBinding: string;
   remoteOnly: RemoteFile[];
   localOnly: string[];
   conflicts: string[];
@@ -515,19 +516,20 @@ function storageSelection(
   relNames: string[],
   jobId: string,
   onProgress: (progress: StorageSelectionProgress) => void,
-  replaceNames: string[] = [],
+  selection: { replaceNames?: string[]; restoreBinding?: string },
 ): Promise<StorageSelectionReport> {
   const progress = new Channel<StorageSelectionProgress>();
   progress.onmessage = onProgress;
-  return invoke<StorageSelectionReport>(command, { relNames, jobId, progress, replaceNames });
+  return invoke<StorageSelectionReport>(command, { relNames, jobId, progress, ...selection });
 }
 
 export function storageImportClips(
   relNames: string[],
   jobId: string,
   onProgress: (progress: StorageSelectionProgress) => void,
+  restoreBinding: string,
 ): Promise<StorageSelectionReport> {
-  return storageSelection("storage_import_clips", relNames, jobId, onProgress);
+  return storageSelection("storage_import_clips", relNames, jobId, onProgress, { restoreBinding });
 }
 
 export function storageCancelSelection(jobId: string): Promise<void> {
@@ -552,7 +554,7 @@ export function storageUploadSelected(
   onProgress: (progress: StorageSelectionProgress) => void,
   replaceNames: string[],
 ): Promise<StorageSelectionReport> {
-  return storageSelection("storage_upload_selected", relNames, jobId, onProgress, replaceNames);
+  return storageSelection("storage_upload_selected", relNames, jobId, onProgress, { replaceNames });
 }
 
 export function syncNow(): Promise<void> {

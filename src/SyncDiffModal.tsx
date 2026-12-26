@@ -190,13 +190,14 @@ export function SyncDiffModal({
 
   async function importSelected() {
     const rels = Array.from(selectedRemote);
-    if (rels.length === 0 || jobRef.current) return;
+    if (rels.length === 0 || jobRef.current || state.kind !== "ready") return;
     const job = new AbortController();
     jobRef.current = job;
     setImporting(true);
     setImportMsg(`Importing 0 of ${rels.length}…`);
     const { completedCount, problems, remaining } = await importRemoteSelection(
       rels,
+      state.diff.restoreBinding,
       job.signal,
       (checked, count) => {
         if (mountedRef.current) setImportMsg(`Checked ${checked} of ${rels.length} · ${count} imported…`);

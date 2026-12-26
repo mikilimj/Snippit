@@ -182,6 +182,16 @@ impl CompletedPreviews {
     }
 }
 
+/// A failed video can still be leased by a player. Build a fresh cache entry
+/// and leave the old file for lease-aware pruning.
+pub(crate) fn video_cache_version(source_version: i64, rebuild: bool) -> i64 {
+    if !rebuild {
+        return source_version;
+    }
+    let retry = uuid::Uuid::new_v4().as_u128() as i64 | 1;
+    source_version ^ retry
+}
+
 fn completed_preview_key(path: &Path) -> Option<u64> {
     // Older versions used bare hex names. Recognize them only inside the
     // app-owned proxies directory, never in the OS temp directory itself.
@@ -284,6 +294,20 @@ pub fn remove_paths(paths: &[PathBuf]) -> usize {
 mod tests {
     use super::*;
     use std::fs::{self, FileTimes};
+
+    #[test]
+    fn video_rebuild_uses_a_distinct_budgeted_cache_key() {
+        let version = 42;
+        assert_eq!(video_cache_version(version, false), version);
+        let rebuilt = video_cache_version(version, true);
+        let dir = Path::new("proxies");
+        for key in [crate::media::proxy_path, crate::media::video_only_path] {
+            let original = key(dir, "clip.mp4", version);
+            let retry = key(dir, "clip.mp4", rebuilt);
+            assert_ne!(original, retry);
+            assert!(completed_preview_key(&retry).is_some());
+        }
+    }
 
     #[test]
     fn preview_budget_prunes_inactive_files_without_touching_leases_or_unrelated_files() {

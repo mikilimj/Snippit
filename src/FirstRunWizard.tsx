@@ -127,7 +127,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
   }
 
   async function finishRestore() {
-    if (!setupResult || importing) return;
+    if (!setupResult || importing || !remoteDiff) return;
     const paths = [...restoreSelected];
     if (paths.length === 0) {
       onComplete(setupResult);
@@ -140,6 +140,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
     setError(null);
     const { completedCount, problems, remaining } = await importRemoteSelection(
       paths,
+      remoteDiff.restoreBinding,
       job.signal,
       checked => setImportProgress(`Checked ${checked} of ${paths.length}`),
     );

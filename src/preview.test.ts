@@ -3,6 +3,7 @@ import { nativePreviewAudio, PreviewSession } from "./preview";
 
 const parked = () => ({ time: 4, paused: true });
 const playing = () => ({ time: 6, paused: false });
+const extracted = [{ path: "audio.m4a", durationSecs: 2 }];
 
 it("discards a proxy completion after a different clip opens", () => {
   const preview = new PreviewSession();
@@ -21,7 +22,7 @@ it("waits for Web Audio ownership and restores a paused playhead", () => {
   const remux = preview.startRemux()!;
   preview.complete(remux, "A-video", parked);
   expect(preview.getSnapshot()).toMatchObject({ remux: null, audioReady: false });
-  preview.audioStarted(generation, parked);
+  preview.audioStarted(generation, parked, extracted);
   const { revision, remux: source } = preview.getSnapshot();
   expect(source).toBe("A-video");
   expect(preview.restorePlayback(revision, 9)).toEqual({ time: 4, paused: true });
@@ -31,11 +32,11 @@ it("waits for Web Audio ownership and restores a paused playhead", () => {
 it("preserves a playing position across remux fallback and fences late resume errors", () => {
   const preview = new PreviewSession();
   const generation = preview.reset("A");
-  preview.audioStarted(generation, playing);
+  preview.audioStarted(generation, playing, extracted);
   preview.complete(preview.startRemux()!, "A-video", playing);
   const oldRevision = preview.getSnapshot().revision;
   const failure = preview.playbackError(oldRevision, () => ({ time: 0, paused: true }));
-  expect(failure).toMatchObject({ kind: "build", request: { kind: "remux", evict: "A-video" } });
+  expect(failure).toMatchObject({ kind: "build", request: { kind: "remux", rebuild: true } });
   const restored = preview.getSnapshot();
   expect(restored.remux).toBeNull();
   expect(preview.isCurrentSource(oldRevision)).toBe(false);
@@ -64,8 +65,8 @@ it("deduplicates proxy work and limits rebuilding a generated preview", () => {
   preview.complete(failure.request, "proxy-A", parked);
   const rebuild = preview.playbackError(revision(), parked);
   if (rebuild.kind !== "build") throw new Error("Expected a rebuild request");
-  expect(rebuild.request.evict).toBe("proxy-A");
-  preview.complete(rebuild.request, "proxy-A", parked);
+  expect(rebuild.request.rebuild).toBe(true);
+  preview.complete(rebuild.request, "proxy-A-replacement", parked);
   expect(preview.playbackError(revision(), parked)).toEqual({ kind: "report" });
   expect(preview.claimRetry("audio-1")).toBe(true);
   expect(preview.claimRetry("audio-1")).toBe(false);
@@ -82,4 +83,14 @@ it("applies mute and attenuation immediately during native audio fallback", () =
   expect(nativePreviewAudio([{ ...track, volume: 1.5 }], 1, false, false, false).muted).toBe(true);
   expect(nativePreviewAudio([{ ...track, enabled: true }], 0.8, false, false, false).muted).toBe(false);
   expect(nativePreviewAudio([track, { ...track, streamIndex: 2, volume: 1 }], 1, false, false, false).muted).toBe(true);
+});
+
+it("keeps the original source and native audio when every extraction fails", () => {
+  const preview = new PreviewSession();
+  const generation = preview.reset("A");
+  preview.complete(preview.startRemux()!, "video-only", parked);
+  preview.audioStarted(generation, parked, [null]);
+  expect(preview.getSnapshot()).toMatchObject({ remux: null, audioReady: false });
+  preview.audioStarted(generation, parked, extracted);
+  expect(preview.getSnapshot()).toMatchObject({ remux: "video-only", audioReady: true });
 });

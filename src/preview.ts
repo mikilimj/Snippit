@@ -1,4 +1,4 @@
-import type { TrackConfig } from "./api";
+import type { PreviewAudioTrack, TrackConfig } from "./api";
 
 interface Playback {
   time: number;
@@ -20,7 +20,7 @@ export interface PreviewRequest {
   kind: "proxy" | "remux";
   path: string;
   generation: number;
-  evict?: string;
+  rebuild: boolean;
 }
 
 type PreviewError = { kind: "build"; request: PreviewRequest } | { kind: "ignore" | "report" };
@@ -90,7 +90,7 @@ export class PreviewSession {
     const path = this.snapshot.proxy ?? this.snapshot.original;
     if (!path || this.proxyRequest || this.remuxStarted) return null;
     this.remuxStarted = true;
-    return this.remuxRequest = { kind: "remux", path, generation: this.snapshot.generation };
+    return this.remuxRequest = { kind: "remux", path, generation: this.snapshot.generation, rebuild: false };
   }
 
   playbackError(revision: number, capture: CapturePlayback): PreviewError {
@@ -102,15 +102,15 @@ export class PreviewSession {
       this.preparedRemux = null;
       this.swap({ remux: null }, capture);
       if (!this.claimRetry(`remux:${proxy ?? original}`)) return { kind: "ignore" };
-      const request: PreviewRequest = { kind: "remux", path: proxy ?? original, generation, evict: remux };
+      const request: PreviewRequest = { kind: "remux", path: proxy ?? original, generation, rebuild: true };
       this.remuxRequest = request;
       return { kind: "build", request };
     }
 
-    if (!this.claimRetry(proxy ? `proxy:${proxy}` : "proxy:original")) return { kind: "report" };
+    if (!this.claimRetry(proxy ? "proxy:rebuild" : "proxy:original")) return { kind: "report" };
     this.remuxRequest = null;
     this.preparedRemux = null;
-    const request: PreviewRequest = { kind: "proxy", path: original, generation, evict: proxy ?? undefined };
+    const request: PreviewRequest = { kind: "proxy", path: original, generation, rebuild: proxy !== null };
     this.proxyRequest = request;
     return { kind: "build", request };
   }
@@ -144,8 +144,12 @@ export class PreviewSession {
     return true;
   }
 
-  audioStarted(generation: number, capture: CapturePlayback) {
-    if (!this.isCurrent(generation) || this.snapshot.audioReady) return;
+  audioStarted(
+    generation: number,
+    capture: CapturePlayback,
+    sources: readonly (PreviewAudioTrack | null)[],
+  ) {
+    if (!this.isCurrent(generation) || this.snapshot.audioReady || !hasPreviewAudio(sources)) return;
     if (this.preparedRemux) {
       this.swap({ audioReady: true, remux: this.preparedRemux }, capture);
     } else {
@@ -166,6 +170,10 @@ export class PreviewSession {
     if (!position || position.paused) return position;
     return { ...position, time: engineTime ?? position.time };
   }
+}
+
+export function hasPreviewAudio(sources: readonly (PreviewAudioTrack | null)[]) {
+  return sources.some(source => source !== null);
 }
 
 export function nativePreviewAudio(

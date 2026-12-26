@@ -22,9 +22,9 @@ describe("storage selections", () => {
         stopped: null,
       };
     });
-    const result = await importRemoteSelection(["a.mp4", "b.mp4", "c.mp4"], new AbortController().signal, progress);
+    const result = await importRemoteSelection(["a.mp4", "b.mp4", "c.mp4"], "scan-binding", new AbortController().signal, progress);
     expect(storageImportClips).toHaveBeenCalledOnce();
-    expect(vi.mocked(storageImportClips).mock.calls[0][0]).toEqual(["a.mp4", "b.mp4", "c.mp4"]);
+    expect(storageImportClips).toHaveBeenCalledWith(["a.mp4", "b.mp4", "c.mp4"], expect.any(String), expect.any(Function), "scan-binding");
     expect(progress).toHaveBeenCalledWith(1, 1);
     expect(result.completedCount).toBe(1);
     expect(result.remaining).toEqual(new Set(["b.mp4", "c.mp4"]));

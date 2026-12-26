@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
-import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictPreview, advancePreviewSession, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, type ClipDeleteCheck, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
+import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictAudioPreview, advancePreviewSession, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, type ClipDeleteCheck, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
 import { editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove } from "./api";
 import { createLibraryRequestGate, createLibraryRefresh, newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
 import { basename, canRemoveIndexOnly, clipRelName } from "./libraryPaths";
-import { nativePreviewAudio, PreviewSession, type PreviewRequest } from "./preview";
+import { hasPreviewAudio, nativePreviewAudio, PreviewSession, type PreviewRequest } from "./preview";
 import { ChunkedAudioEngine } from "./audioEngine";
 import { moveSegment, remapSegments, removeSegment, toBackendSegments, type SequenceSegment } from "./sequence";
 import { exportFailureMessage, isCustomSelectionValid, resolveTargetMb, type ExportResolution } from "./exportOptions";
@@ -352,7 +352,7 @@ function App() {
   // mixer. The engine schedules ffmpeg-decoded PCM chunks on the shared
   // AudioContext instead.
   useEffect(() => {
-    if (audioTrackPaths.length === 0) return;
+    if (!hasPreviewAudio(audioTrackPaths)) return;
 
     teardownAudio();
 
@@ -390,7 +390,7 @@ function App() {
       v.muted = true;
       if (!v.paused) engine.play(v.currentTime);
     }
-    previewSession.audioStarted(generation, capturePreviewPlayback);
+    previewSession.audioStarted(generation, capturePreviewPlayback, audioTrackPaths);
 
     return teardownAudio;
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -463,17 +463,18 @@ function App() {
   }
 
   async function buildPreview(request: PreviewRequest) {
-    const { evict, generation, kind, path } = request;
+    const { rebuild, generation, kind, path } = request;
     if (kind === "proxy") {
       setVideoError(null);
-      setProxyStatus(evict
+      setProxyStatus(rebuild
         ? "Rebuilding the compatible preview…"
         : "This format won't play natively. Building a compatible preview…");
     }
     try {
-      if (evict) await evictPreview(evict, generation);
       if (!previewSession.isPending(request)) return;
-      const generated = kind === "proxy" ? await ensureProxy(path, generation) : await prepareVideoOnly(path, generation);
+      const generated = kind === "proxy"
+        ? await ensureProxy(path, generation, rebuild)
+        : await prepareVideoOnly(path, generation, rebuild);
       if (previewSession.complete(request, generated, capturePreviewPlayback) && kind === "proxy") {
         setProxyStatus(null);
       }
@@ -481,7 +482,7 @@ function App() {
       if (!previewSession.buildFailed(request)) return;
       if (kind === "proxy") {
         setProxyStatus(null);
-        setVideoError(evict ? "Couldn't rebuild the preview: " + error : "Couldn't build a preview: " + error);
+        setVideoError(rebuild ? "Couldn't rebuild the preview: " + error : "Couldn't build a preview: " + error);
       } else {
         console.error("Video-only remux failed:", error);
       }
@@ -509,12 +510,21 @@ function App() {
     const generation = previewSession.getSnapshot().generation;
     setRebuildingAudio(prev => [...prev, track]);
     try {
-      if (source) await evictPreview(source.path, generation);
+      if (source) await evictAudioPreview(source.path, generation);
       if (!previewSession.isCurrent(generation)) return;
       const [replacement] = await prepareAudioTracks(path, [stream.index]);
       if (!replacement) throw new Error("Audio preview was not generated.");
-      if (previewSession.isCurrent(generation) && engine === engineRef.current) {
-        engine?.retryTrack(track, replacement);
+      if (!previewSession.isCurrent(generation)) return;
+      const activeEngine = engineRef.current;
+      if (activeEngine) {
+        activeEngine.retryTrack(track, replacement);
+      } else {
+        setAudioTrackPaths(previous => previous.map((entry, index) => index === track ? replacement : entry));
+        setAudioFailures(previous => {
+          const next = { ...previous };
+          delete next[track];
+          return next;
+        });
       }
     } catch (error) {
       if (previewSession.isCurrent(generation)) {
@@ -1529,7 +1539,9 @@ function App() {
                     return config?.enabled && config.volume > 0;
                   }).map(([i, warning]) => (
                     <div key={i} className="msg-warn" role="status">
-                      {warning}. This track is missing from preview and will still be included in export.
+                      {warning}. {preview.audioReady
+                        ? "This track is missing from preview and will still be included in export."
+                        : "Native preview audio is used where supported. Export can still use this track."}
                       <button className="btn-sm" onClick={() => updateTrackConfig(Number(i), { enabled: false })}>
                         Mute track
                       </button>

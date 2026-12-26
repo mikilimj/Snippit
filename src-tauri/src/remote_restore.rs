@@ -3,7 +3,7 @@
 use super::{
     apply_index_clip, current_identity, download_remote_index, emit_status, file_mtime_unix,
     open_library, probe_path, rclone_config_path, refresh_connection, remember_index_baseline,
-    resolve_root, run_rclone, IndexClip, SyncEngine, VerifiedConnection,
+    resolve_root, run_rclone, verified_connection, IndexClip, SyncEngine, VerifiedConnection,
 };
 use crate::{
     bundle, library, remote,
@@ -38,6 +38,10 @@ async fn restore_selection(
 ) -> Result<sync::SelectionReport, String> {
     let mut report = sync::SelectionReport::default();
     if rel_names.is_empty() || should_stop() {
+        return Ok(report);
+    }
+    if !store.is_current() {
+        report.stopped = Some(CONNECTION_CHANGED.into());
         return Ok(report);
     }
     let mut files = HashMap::new();
@@ -104,15 +108,23 @@ async fn restore_selection(
 pub(crate) async fn run(
     app: &tauri::AppHandle,
     rel_names: Vec<String>,
+    binding: &str,
     job: &sync::SelectionJob<'_>,
     progress: impl Fn(sync::SelectionProgress),
 ) -> Result<sync::SelectionReport, String> {
-    let engine = app.state::<SyncEngine>();
-    let _gate = engine.remote_gate.lock().await;
     if job.should_stop() || rel_names.is_empty() {
         return Ok(sync::SelectionReport::default());
     }
-    let verified = refresh_connection(app).await?;
+    check_restore_binding(verified_connection(app), binding)?;
+    let engine = app.state::<SyncEngine>();
+    let _gate = engine.remote_gate.lock().await;
+    if job.should_stop() {
+        return Ok(sync::SelectionReport::default());
+    }
+    // A reconnect may have won the gate. Check before refreshing since that
+    // helper can reconcile the current store's inventory.
+    check_restore_binding(verified_connection(app), binding)?;
+    let verified = check_restore_binding(Some(refresh_connection(app).await?), binding)?;
     let cfg = rclone_config_path(app)?;
     let store = RcloneRestore { app, verified, cfg };
     let report = restore_selection(&store, rel_names, || job.should_stop(), progress).await?;
@@ -121,6 +133,15 @@ pub(crate) async fn run(
     }
     emit_status(app);
     Ok(report)
+}
+
+fn check_restore_binding(
+    connection: Option<VerifiedConnection>,
+    binding: &str,
+) -> Result<VerifiedConnection, String> {
+    connection
+        .filter(|connection| connection.restore_binding() == binding)
+        .ok_or_else(|| CONNECTION_CHANGED.to_owned())
 }
 
 struct RcloneRestore<'a> {
@@ -368,6 +389,26 @@ mod tests {
     }
 
     #[test]
+    fn queued_restore_rejects_reconnect_before_listing() {
+        let selected = VerifiedConnection {
+            root: PathBuf::from("fixture-library"),
+            provider: "sftp".into(),
+            base: None,
+            identity: "selected-account".into(),
+            generation: 1,
+        };
+        let binding = selected.restore_binding();
+        assert!(check_restore_binding(Some(selected.clone()), &binding).is_ok());
+
+        let mut reconnected = selected;
+        reconnected.generation += 1;
+        assert!(check_restore_binding(Some(reconnected.clone()), &binding).is_err());
+        reconnected.generation -= 1;
+        reconnected.identity = "other-account".into();
+        assert!(check_restore_binding(Some(reconnected), &binding).is_err());
+    }
+
+    #[test]
     fn restore_uses_one_inventory_and_index_per_job_and_can_retry_unfinished_files() {
         let fixture = StagingDir::new(&std::env::temp_dir().join("remote-restore-test")).unwrap();
         let cfg = fixture.path().join("rclone.conf");
@@ -395,6 +436,18 @@ mod tests {
             current: AtomicBool::new(true),
             switch_during_download: false,
         };
+        store.current.store(false, Ordering::SeqCst);
+        let stale = tauri::async_runtime::block_on(restore_selection(
+            &store,
+            names.map(str::to_owned).to_vec(),
+            || false,
+            |_| {},
+        ))
+        .unwrap();
+        assert_eq!(stale.stopped.as_deref(), Some(CONNECTION_CHANGED));
+        assert_eq!(store.listings.load(Ordering::SeqCst), 0);
+        assert_eq!(store.indexes.load(Ordering::SeqCst), 0);
+        store.current.store(true, Ordering::SeqCst);
         let cancelled = AtomicBool::new(false);
         let report = tauri::async_runtime::block_on(restore_selection(
             &store,

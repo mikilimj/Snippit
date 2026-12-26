@@ -1,11 +1,17 @@
-import { storageCancelSelection, storageImportClips, storageUploadSelected } from "./api";
+import { storageCancelSelection, storageImportClips, storageUploadSelected, type StorageSelectionProgress, type StorageSelectionReport } from "./api";
 
 export function importRemoteSelection(
   paths: string[],
+  restoreBinding: string,
   signal: AbortSignal,
   onProgress: (checked: number, completed: number) => void,
 ) {
-  return runSelection(storageImportClips, paths, signal, onProgress);
+  return runSelection(
+    (names, id, progress) => storageImportClips(names, id, progress, restoreBinding),
+    paths,
+    signal,
+    onProgress,
+  );
 }
 
 export function uploadRemoteSelection(
@@ -22,7 +28,7 @@ export function uploadRemoteSelection(
 }
 
 async function runSelection(
-  run: typeof storageImportClips,
+  run: (names: string[], id: string, progress: (value: StorageSelectionProgress) => void) => Promise<StorageSelectionReport>,
   paths: string[],
   signal: AbortSignal,
   onProgress: (checked: number, completed: number) => void,
