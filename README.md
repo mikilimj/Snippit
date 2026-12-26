@@ -60,6 +60,19 @@ nothing to install separately.
   ship with the app; playback goes through a local HTTP server instead of a
   custom URI scheme, so media works reliably on Linux, Windows, and macOS.
 
+### Storage backup compatibility
+
+Update every Snippit installation that uses the same backup before uploading
+with this version. Snippit can restore existing recordings from the server’s
+`Snippit/Clips/` folder. New uploads use individually addressed recordings
+under `Snippit/RecordingObjects/v1/`, which older builds cannot discover.
+Interrupted uploads stay hidden until a verified upload completes. Retrying
+starts a fresh upload.
+
+If two devices upload different recordings with the same relative name, both
+server files are retained and Snippit holds that name for review. Rename one
+recording on the server to restore it under a distinct name.
+
 ## Getting started
 
 ### Prebuilt packages (recommended for most users)

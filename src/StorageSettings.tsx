@@ -86,6 +86,9 @@ export function StorageConnectForm({ onConnected }: { onConnected: () => void })
 
   return (
     <div className="storage-connect">
+      <p className="settings-hint">
+        Update Snippit on every device using this backup. Older versions can only restore recordings saved in the earlier format.
+      </p>
       <div className="storage-provider-picker">
         <button
           type="button"

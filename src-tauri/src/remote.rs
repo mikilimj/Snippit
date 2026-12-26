@@ -16,6 +16,7 @@ pub struct RemoteFile {
     pub path: String,
     pub size: u64,
     pub mod_time: i64,
+    pub recording_object: Option<String>,
 }
 
 pub fn config_path(config_dir: &Path) -> std::path::PathBuf {
@@ -345,6 +346,98 @@ pub fn copyto_args(config_path: &Path, local: &str, remote: &str) -> Vec<String>
     args
 }
 
+pub(crate) const RECORDING_OBJECTS: &str = "RecordingObjects/v1";
+
+/// One write attempt owns one random object directory. The logical name is
+/// metadata carried in the payload path, never a copy destination.
+pub(crate) struct RecordingObject {
+    pub(crate) id: uuid::Uuid,
+}
+
+impl RecordingObject {
+    pub(crate) fn new() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+        }
+    }
+
+    pub(crate) fn payload(&self, name: &str) -> String {
+        format!("{RECORDING_OBJECTS}/{}/payload/{name}", self.id)
+    }
+
+    pub(crate) fn thumbnail(&self) -> String {
+        format!("{RECORDING_OBJECTS}/{}/thumbnail.jpg", self.id)
+    }
+
+    pub(crate) fn marker(&self, size: u64, revision: &RecordingRevision) -> String {
+        format!(
+            "{RECORDING_OBJECTS}/{}/complete.{size}.{}.{}",
+            self.id, revision.kind, revision.digest
+        )
+    }
+}
+
+/// Existing backups in Clips and published immutable recordings share the same
+/// logical name space. Incomplete transfers have no completion marker.
+pub(crate) fn recording_inventory(legacy: &str, objects: &str) -> Result<Vec<LsJsonEntry>, String> {
+    let mut entries = file_listing(legacy)?;
+    entries.retain(|entry| {
+        crate::bundle::safe_relative(&entry.path).ok().as_deref() == Some(&entry.path)
+            && crate::setup::is_video_extension(Path::new(&entry.path))
+    });
+    let mut directories = std::collections::HashMap::<_, (Vec<_>, Vec<_>)>::new();
+    for entry in file_listing(objects)? {
+        let Some((id, child)) = entry.path.split_once('/') else {
+            continue;
+        };
+        let Ok(id) = uuid::Uuid::parse_str(id) else {
+            continue;
+        };
+        if !entry.path.starts_with(&format!("{id}/")) {
+            continue;
+        }
+        let (payloads, markers) = directories.entry(id).or_default();
+        if let Some(name) = child.strip_prefix("payload/") {
+            if crate::bundle::safe_relative(name).ok().as_deref() == Some(name)
+                && crate::setup::is_video_extension(Path::new(name))
+            {
+                let name = name.to_owned();
+                payloads.push((name, entry));
+            }
+        } else if let Some(signature) = child.strip_prefix("complete.") {
+            if entry.size == 0 {
+                let mut fields = signature.split('.');
+                if let (Some(size), Some(kind), Some(digest), None) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                {
+                    if let (Ok(size), Some(revision)) =
+                        (size.parse::<i64>(), RecordingRevision::parse(kind, digest))
+                    {
+                        if size > 0 {
+                            markers.push((size, revision));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (id, (mut payloads, mut markers)) in directories {
+        if payloads.len() != 1 || markers.len() != 1 {
+            continue;
+        }
+        let (name, mut entry) = payloads.pop().unwrap();
+        let (size, revision) = markers.pop().unwrap();
+        if entry.size != size {
+            continue;
+        }
+        entry.path = name;
+        entry.object_id = Some(id);
+        entry.expected_revision = Some(revision);
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
 pub(crate) fn new_recording_args(config_path: &Path, local: &str, remote: &str) -> Vec<String> {
     let mut args = copyto_args(config_path, local, remote);
     args.push("--ignore-existing".into());
@@ -397,6 +490,12 @@ pub(crate) struct LsJsonEntry {
     is_dir: bool,
     #[serde(rename = "Hashes", default)]
     pub(crate) hashes: std::collections::HashMap<String, String>,
+    #[serde(skip)]
+    pub(crate) object_id: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub(crate) expected_revision: Option<RecordingRevision>,
+    #[serde(skip)]
+    pub(crate) verified_revision: Option<RecordingRevision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,6 +505,22 @@ pub(crate) struct RecordingRevision {
 }
 
 impl RecordingRevision {
+    pub(crate) fn parse(kind: &str, digest: &str) -> Option<Self> {
+        let (kind, length) = match kind {
+            "sha1" => ("sha1", 40),
+            "md5" => ("md5", 32),
+            "dropbox" => ("dropbox", 64),
+            "sha256" => ("sha256", 64),
+            _ => return None,
+        };
+        (digest.len() == length && digest.bytes().all(|byte| byte.is_ascii_hexdigit())).then(|| {
+            Self {
+                kind,
+                digest: digest.to_ascii_lowercase(),
+            }
+        })
+    }
+
     pub(crate) fn key(&self) -> String {
         format!("{}:{}", self.kind, self.digest)
     }
@@ -419,7 +534,31 @@ impl RecordingRevision {
 }
 
 impl LsJsonEntry {
+    pub(crate) fn storage_path(&self) -> String {
+        match self.object_id {
+            Some(id) => RecordingObject { id }.payload(&self.path),
+            None => format!("Clips/{}", self.path),
+        }
+    }
+
+    pub(crate) fn deletion_paths(&self) -> Vec<String> {
+        let file = self.storage_path();
+        if let (Some(id), Some(revision), Ok(size)) = (
+            self.object_id,
+            &self.expected_revision,
+            u64::try_from(self.size),
+        ) {
+            let object = RecordingObject { id };
+            vec![file, object.marker(size, revision), object.thumbnail()]
+        } else {
+            vec![file, thumbnail_path(&self.path)]
+        }
+    }
+
     pub(crate) fn revision(&self, provider: &str) -> Option<RecordingRevision> {
+        if let Some(revision) = &self.verified_revision {
+            return Some(revision.clone());
+        }
         let (kind, digest) = self.checksum(provider)?;
         Some(RecordingRevision {
             kind,
@@ -432,6 +571,7 @@ impl LsJsonEntry {
             path: self.path.clone(),
             size: self.size.max(0) as u64,
             mod_time: rfc3339_to_unix(&self.mod_time),
+            recording_object: self.object_id.map(|id| id.to_string()),
         }
     }
 
@@ -467,6 +607,7 @@ pub(crate) fn recording_stat(json: &str) -> Result<LsJsonEntry, String> {
     Ok(entry)
 }
 
+#[cfg(test)]
 pub(crate) fn reconciliation_checksum<'a>(
     provider: &str,
     rel: &str,

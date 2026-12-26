@@ -461,6 +461,7 @@ export interface RemoteFile {
   path: string;
   size: number;
   modTime: number;
+  recordingObject?: string | null;
 }
 
 export interface SyncDiffResult {
@@ -540,8 +541,8 @@ export function storageDeleteRemote(relName: string): Promise<void> {
   return invoke<void>("storage_delete_remote", { relName });
 }
 
-export function storageDownloadThumb(relName: string): Promise<string> {
-  return invoke<string>("storage_download_thumb", { relName });
+export function storageDownloadThumb(relName: string, recordingObject?: string | null): Promise<string> {
+  return invoke<string>("storage_download_thumb", { relName, recordingObject });
 }
 
 export function storageSyncedRelNames(): Promise<string[]> {

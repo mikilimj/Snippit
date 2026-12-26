@@ -3,10 +3,11 @@
 use super::{
     apply_index_clip, current_identity, download_remote_index, emit_status, file_mtime_unix,
     open_library, probe_path, rclone_config_path, refresh_connection, remember_index_baseline,
-    resolve_root, run_rclone, verified_connection, IndexClip, SyncEngine, VerifiedConnection,
+    resolve_root, run_rclone, run_rclone_checked, verified_connection, IndexClip, SyncEngine,
+    VerifiedConnection,
 };
 use crate::{
-    bundle, library, remote,
+    bundle, library, remote, remote_recordings,
     reversible_trim::{self, Publication, StagingDir},
     setup, sync,
 };
@@ -23,6 +24,9 @@ trait RestoreStore {
     fn inventory(&self) -> impl Future<Output = Result<Vec<remote::LsJsonEntry>, String>> + Send;
     fn metadata(&self) -> impl Future<Output = Result<Vec<IndexClip>, String>> + Send;
     fn is_current(&self) -> bool;
+    fn name_key(&self, name: &str) -> String {
+        name.to_owned()
+    }
     fn restore_file(
         &self,
         entry: &remote::LsJsonEntry,
@@ -48,7 +52,7 @@ async fn restore_selection(
     for entry in store.inventory().await? {
         // A provider can expose duplicate names. A listing cannot identify
         // which duplicate a path-based download would select.
-        let name = entry.path.clone();
+        let name = store.name_key(&entry.path);
         files
             .entry(name)
             .and_modify(|slot| *slot = None)
@@ -90,9 +94,13 @@ async fn restore_selection(
         {
             Err("Invalid remote recording name.".into())
         } else {
-            match files.get(&name) {
-                Some(Some(entry)) => store.restore_file(entry, metadata.get(&name)).await,
-                Some(None) => Err("Multiple recordings have this name on the server.".into()),
+            match files.get(&store.name_key(&name)) {
+                Some(Some(entry)) if entry.path == name => {
+                    store.restore_file(entry, metadata.get(&name)).await
+                }
+                Some(_) => {
+                    Err("The recording name is ambiguous or has changed on the server.".into())
+                }
                 None => Err("The recording is missing on the server.".into()),
             }
         };
@@ -152,16 +160,14 @@ struct RcloneRestore<'a> {
 
 impl RestoreStore for RcloneRestore<'_> {
     async fn inventory(&self) -> Result<Vec<remote::LsJsonEntry>, String> {
-        let directory = remote::remote_dir(self.verified.base.as_deref(), "Clips");
-        // SFTP calculates hashes by reading whole recordings on the host. Ask
-        // for hashes only for the selected files, not for the entire store.
-        let args = if self.verified.provider == "sftp" {
-            remote::lsjson_args(&self.cfg, &directory)
-        } else {
-            remote::reconciliation_listing_args(&self.cfg, &directory, &self.verified.provider)
-        };
-        let json = run_rclone(self.app, args).await?;
-        remote::file_listing(&json)
+        remote_recordings::inventory(
+            &self.cfg,
+            self.verified.base.as_deref(),
+            &self.verified.provider,
+            self.verified.provider != "sftp",
+            |args| run_rclone_checked(self.app, args),
+        )
+        .await
     }
 
     async fn metadata(&self) -> Result<Vec<IndexClip>, String> {
@@ -173,6 +179,10 @@ impl RestoreStore for RcloneRestore<'_> {
         )
         .await?;
         Ok(index.map(|index| index.clips).unwrap_or_default())
+    }
+
+    fn name_key(&self, name: &str) -> String {
+        super::remote_name_key(&self.verified.provider, name)
     }
 
     fn is_current(&self) -> bool {
@@ -205,47 +215,15 @@ impl RestoreStore for RcloneRestore<'_> {
         let mut stage = StagingDir::new(&local).map_err(|error| error.to_string())?;
         let staged = stage.output(&local);
         let staged_path = staged.to_string_lossy();
-        let remote_file =
-            remote::remote_dir(self.verified.base.as_deref(), &format!("Clips/{rel}"));
-        run_rclone(
-            self.app,
-            remote::download_args(&self.cfg, &remote_file, &staged_path),
+        let revision = remote_recordings::restore(
+            &self.cfg,
+            self.verified.base.as_deref(),
+            &self.verified.provider,
+            entry,
+            &staged_path,
+            |args| run_rclone(self.app, args),
         )
         .await?;
-        let size = staged.metadata().map_err(|error| error.to_string())?.len();
-        if size == 0 || size != expected {
-            return Err("Downloaded size does not match the server listing.".into());
-        }
-        let revision = if self.verified.provider == "sftp" {
-            let json = run_rclone(
-                self.app,
-                remote::recording_stat_args(&self.cfg, &remote_file, "sftp"),
-            )
-            .await?;
-            let current = remote::recording_stat(&json)?;
-            if rel.rsplit('/').next() != Some(current.path.as_str()) || current.size != entry.size {
-                return Err(
-                    "The server recording changed during restore. Scan again before retrying."
-                        .into(),
-                );
-            }
-            current.revision("sftp")
-        } else {
-            entry.revision(&self.verified.provider)
-        };
-        if let Some(revision) = &revision {
-            let checksum = run_rclone(
-                self.app,
-                remote::checksum_args(&self.cfg, &staged_path, revision.kind),
-            )
-            .await?;
-            if !revision.matches_checksum(&checksum) {
-                return Err(
-                    "The server recording changed during restore. Scan again before retrying."
-                        .into(),
-                );
-            }
-        }
         let current = refresh_connection(self.app).await?;
         if current.identity != *identity || current.generation != self.verified.generation {
             return Err(CONNECTION_CHANGED.into());
@@ -275,8 +253,15 @@ impl RestoreStore for RcloneRestore<'_> {
             if let Some(entry) = metadata {
                 apply_index_clip(tx, row.id, entry)?;
             }
-            library::sync_state_upsert(tx, identity, &path, size, file_mtime_unix(&staged), rel)?;
-            sync::record_revision(tx, identity, rel, revision.as_ref())?;
+            library::sync_state_upsert(
+                tx,
+                identity,
+                &path,
+                expected,
+                file_mtime_unix(&staged),
+                rel,
+            )?;
+            sync::record_revision(tx, identity, rel, Some(&revision))?;
             remember_index_baseline(tx, identity, &[(path.to_string(), rel.clone())])?;
             library::clear_sync_conflict(tx, identity, rel)
         })

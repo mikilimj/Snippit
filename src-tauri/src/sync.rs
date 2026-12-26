@@ -181,6 +181,12 @@ pub(crate) fn init_storage_schema(conn: &Connection) -> Result<(), String> {
             revision TEXT NOT NULL,
             PRIMARY KEY (identity, name)
         );
+        CREATE TABLE IF NOT EXISTS sync_delete_targets (
+            identity TEXT NOT NULL,
+            name TEXT NOT NULL,
+            paths TEXT NOT NULL,
+            PRIMARY KEY (identity, name)
+        );
         CREATE TABLE IF NOT EXISTS local_shrink_policy (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
             percent INTEGER NOT NULL,
@@ -192,6 +198,52 @@ pub(crate) fn init_storage_schema(conn: &Connection) -> Result<(), String> {
             enabled_at INTEGER NOT NULL
         );",
     )
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn record_delete_target(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+    paths: &[String],
+) -> Result<(), String> {
+    let json = serde_json::to_string(paths).map_err(|error| error.to_string())?;
+    conn.execute(
+        "INSERT INTO sync_delete_targets VALUES (?1, ?2, ?3)
+         ON CONFLICT(identity, name) DO UPDATE SET paths = excluded.paths",
+        params![identity, name, json],
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+pub(crate) fn delete_target(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT paths FROM sync_delete_targets WHERE identity = ?1 AND name = ?2",
+            params![identity, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    json.map(|json| serde_json::from_str(&json).map_err(|error| error.to_string()))
+        .transpose()
+}
+
+pub(crate) fn clear_delete_target(
+    conn: &Connection,
+    identity: &str,
+    name: &str,
+) -> Result<(), String> {
+    conn.execute(
+        "DELETE FROM sync_delete_targets WHERE identity = ?1 AND name = ?2",
+        params![identity, name],
+    )
+    .map(|_| ())
     .map_err(|error| error.to_string())
 }
 
@@ -307,8 +359,16 @@ pub(crate) fn storage_diff(
         }
     }
     for entry in entries {
-        if !matched.contains(&lookup(provider, &entry.path)) && shown.insert(entry.path.as_str()) {
+        let key = lookup(provider, &entry.path);
+        if !matched.contains(&key) && shown.insert(entry.path.as_str()) {
             result.remote_only.push(entry.as_remote_file());
+            if by_remote_name
+                .get(&key)
+                .is_some_and(|group| group.len() > 1)
+                && conflicts.insert(entry.path.as_str())
+            {
+                result.conflicts.push(entry.path.clone());
+            }
         }
     }
     result
@@ -704,11 +764,13 @@ mod tests {
                 path: "both.mp4".into(),
                 size: 1,
                 mod_time: 1,
+                recording_object: None,
             },
             RemoteFile {
                 path: "sub/remoteonly.mp4".into(),
                 size: 3,
                 mod_time: 3,
+                recording_object: None,
             },
         ];
         let d = diff(&local, &remote);

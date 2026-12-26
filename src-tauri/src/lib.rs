@@ -7,6 +7,7 @@ mod media_server;
 pub mod probe;
 pub mod relocate;
 pub mod remote;
+mod remote_recordings;
 mod remote_restore;
 mod reversible_trim;
 pub mod setup;
@@ -22,6 +23,7 @@ use export::{
 use media::PreviewKind;
 use media_server::{GeneratedKind, MediaAccess};
 use probe::{parse_ffprobe_json, ClipMeta};
+use remote_recordings::RcloneFailure;
 use reversible_trim::{Publication, StagingDir};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
@@ -2354,17 +2356,6 @@ struct LibraryIndex {
     clips: Vec<IndexClip>,
 }
 
-struct RcloneFailure {
-    code: Option<i32>,
-    message: String,
-}
-
-impl RcloneFailure {
-    fn is_missing(&self) -> bool {
-        matches!(self.code, Some(3 | 4))
-    }
-}
-
 async fn run_rclone_checked(
     app: &tauri::AppHandle,
     args: Vec<String>,
@@ -3191,6 +3182,38 @@ fn commit_upload_ledger(
     tx.commit().map_err(|error| error.to_string())
 }
 
+async fn finish_verified_upload(
+    app: &tauri::AppHandle,
+    work: &UploadWork,
+    size: u64,
+    mtime: i64,
+    revision: &remote::RecordingRevision,
+) -> Result<(), String> {
+    let result = async {
+        let current = refresh_connection(app).await?;
+        let _edit = reversible_trim::FILE_EDIT.lock().await;
+        if !upload_allowed(app, work)? {
+            return Err("The recording or storage selection changed.".into());
+        }
+        let engine = app.state::<SyncEngine>();
+        let live = engine.verified.lock().unwrap();
+        if !live.as_ref().is_some_and(|connection| {
+            connection.generation == work.generation && connection.identity == work.identity
+        }) || resolve_root(app)? != current.root
+        {
+            return Err("The storage connection changed.".into());
+        }
+        let conn = library::open_db(&current.root.join("library.db"))?;
+        commit_upload_ledger(&conn, work, size, mtime, revision)
+    }
+    .await;
+    result.map_err(|error| {
+        format!("The server recording was verified, but could not be recorded as synced: {error} Scan again before retrying.")
+    })?;
+    enqueue_index_sync(app);
+    Ok(())
+}
+
 /// Reports success only after the actual remote bytes are verified and the
 /// local sync ledger has committed. Thumbnails and local shrink are best-effort.
 async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<UploadOutcome, String> {
@@ -3266,7 +3289,7 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<UploadO
         }
     }
 
-    // 5. Upload the video. sync_state is only recorded after this succeeds.
+    // Check the logical name before staging a new physical object.
     if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
         return Ok(UploadOutcome::Skipped);
     }
@@ -3275,36 +3298,43 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<UploadO
         return Ok(UploadOutcome::Skipped);
     }
     let provider = settings.remote_provider.as_deref().unwrap_or_default();
-    let listing = remote::remote_dir(base, "Clips");
-    let json = run_rclone(
-        app,
-        remote::reconciliation_listing_args(&cfg, &listing, provider),
-    )
-    .await?;
+    let mut inventory = list_recordings(app, &cfg, base, provider, false).await?;
     if !upload_allowed(app, work)? {
         return Ok(UploadOutcome::Skipped);
     }
-    let entries = remote::file_listing(&json)?;
-    let mut matching = entries
-        .iter()
-        .filter(|entry| remote_names_match(provider, &entry.path, rel));
-    if let Some(entry) = matching.next() {
-        let conn = open_library(app)?;
-        let revisions = sync::recorded_revisions(&conn, &work.identity)?;
-        if entry.path == *rel
-            && matching.next().is_none()
-            && same_recording_revision(entry, provider, revisions.get(rel))
-            && library::sync_version_matches(
-                &conn,
-                &work.identity,
-                &path_str,
-                orig_size,
-                orig_mtime,
-            )?
-        {
-            return Ok(UploadOutcome::Uploaded(None));
+    let key = remote_name_key(provider, rel);
+    if let Some(entries) = inventory.remove(&key) {
+        let saved = sync::recorded_revisions(&open_library(app)?, &work.identity)?;
+        if let [entry] = entries.as_slice() {
+            if entry.path == *rel
+                && library::sync_version_matches(
+                    &open_library(app)?,
+                    &work.identity,
+                    &path_str,
+                    orig_size,
+                    orig_mtime,
+                )?
+            {
+                if let Some(prior) = saved.get(rel) {
+                    let observed = remote_recordings::observe_revision(
+                        &cfg,
+                        base,
+                        provider,
+                        entry,
+                        Some(prior),
+                        |args| run_rclone(app, args),
+                    )
+                    .await?;
+                    if let Some(observed) = observed
+                        .filter(|revision| sync::revision_matches(Some(prior), Some(revision)))
+                    {
+                        finish_verified_upload(app, work, orig_size, orig_mtime, &observed).await?;
+                        return Ok(UploadOutcome::Uploaded(None));
+                    }
+                }
+            }
         }
-        library::record_sync_conflict(&conn, &work.identity, rel)?;
+        library::record_sync_conflict(&open_library(app)?, &work.identity, rel)?;
         return Err(format!("A server recording occupies {rel}. Rename the local or server recording before retrying."));
     }
     if !work.explicit
@@ -3316,83 +3346,59 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<UploadO
         ));
     }
 
-    let remote_video = remote::remote_dir(base, &format!("Clips/{rel}"));
-    let sent_size = Path::new(&upload_path)
-        .metadata()
-        .map_err(|error| error.to_string())?
-        .len();
-    let mut args = remote::new_recording_args(&cfg, &upload_path, &remote_video);
-    args.push("--retries=1".into());
-    run_rclone(app, args).await?;
-    refresh_connection(app).await?;
-    if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
-        return Err("The transfer finished, but the recording or storage connection changed before verification. Scan again before retrying.".into());
-    }
-    let json = run_rclone(
-        app,
-        remote::recording_stat_args(&cfg, &remote_video, provider),
-    )
-    .await?;
-    let remote_entry = remote::recording_stat(&json)?;
-    let revision = if let Some(revision) = remote_entry.revision(provider) {
-        revision
-    } else {
-        let mut args = remote::checksum_args(&cfg, &remote_video, "sha256");
-        args.push("--download".into());
-        let hash = run_rclone(app, args).await?;
-        let checksum = hash
-            .split_whitespace()
-            .next()
-            .filter(|checksum| {
-                checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-            .ok_or("The server recording did not return a valid checksum.")?;
-        remote::RecordingRevision {
-            kind: "sha256",
-            digest: checksum.to_ascii_lowercase(),
-        }
-    };
-    let checksum = run_rclone(
-        app,
-        remote::checksum_args(&cfg, &upload_path, revision.kind),
-    )
+    let staged = remote_recordings::stage(&cfg, base, provider, rel, &upload_path, |args| {
+        run_rclone(app, args)
+    })
     .await?;
     drop(upload_stage);
-    if u64::try_from(remote_entry.size).ok() != Some(sent_size)
-        || !revision.matches_checksum(&checksum)
-    {
-        library::record_sync_conflict(&open_library(app)?, &work.identity, rel)?;
-        return Err(
-            "The remote bytes could not be verified after upload. Review both copies.".into(),
-        );
+    refresh_connection(app).await?;
+    if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
+        return Err("The transfer finished, but the recording or storage connection changed before publication. Scan again before retrying.".into());
     }
 
-    let ledger = async {
-        refresh_connection(app).await?;
-        if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
-            return Err("The recording or storage selection changed.".into());
-        }
-        let engine = app.state::<SyncEngine>();
-        let live = engine.verified.lock().unwrap();
-        if !live.as_ref().is_some_and(|connection| {
-            connection.generation == work.generation && connection.identity == work.identity
-        }) {
-            return Err("The storage connection changed.".into());
-        }
-        commit_upload_ledger(&open_library(app)?, work, orig_size, orig_mtime, &revision)
+    let marker_stage = StagingDir::new(path).map_err(|error| error.to_string())?;
+    let marker = marker_stage.path().join("complete");
+    std::fs::File::create_new(&marker).map_err(|error| error.to_string())?;
+    if !upload_allowed(app, work)? {
+        return Ok(UploadOutcome::Skipped);
     }
-    .await;
-    ledger.map_err(|error| {
-        format!("The server recording was verified, but could not be recorded as synced: {error} Scan again before retrying.")
-    })?;
-    enqueue_index_sync(app);
+    run_rclone(
+        app,
+        staged.publish_args(&cfg, base, &marker.to_string_lossy()),
+    )
+    .await?;
+
+    // A competing publication never shares a physical path. If it claimed the
+    // same logical name, preserve both copies and block local shrink.
+    let inventory = list_recordings(app, &cfg, base, provider, false).await?;
+    if !upload_allowed(app, work)? {
+        return Err("The server recording was published, but the recording or storage selection changed. Scan again before retrying.".into());
+    }
+    match inventory.get(&key).map(Vec::as_slice) {
+        Some([entry])
+            if entry.object_id == Some(staged.object.id)
+                && entry.path == *rel
+                && entry.expected_revision.as_ref() == Some(&staged.revision) => {}
+        Some(_) => {
+            library::record_sync_conflict(&open_library(app)?, &work.identity, rel)?;
+            return Err(format!("Both server recordings for {rel} were preserved. Review the competing copies before retrying."));
+        }
+        None => {
+            return Err(format!(
+                "Could not confirm publication of {rel}. Scan again before retrying."
+            ))
+        }
+    }
+    finish_verified_upload(app, work, orig_size, orig_mtime, &staged.revision).await?;
 
     if let Some(tp) = thumb_path
         .as_ref()
         .filter(|_| upload_allowed(app, work).unwrap_or(false))
     {
-        let remote_thumb = remote::remote_dir(base, &remote::thumbnail_path(rel));
-        if let Err(error) = run_rclone(app, remote::copyto_args(&cfg, tp, &remote_thumb)).await {
+        let remote_thumb = remote::remote_dir(base, &staged.object.thumbnail());
+        if let Err(error) =
+            run_rclone(app, remote::new_recording_args(&cfg, tp, &remote_thumb)).await
+        {
             note = Some(append_note(
                 note,
                 format!("thumbnail upload failed: {error}"),
@@ -3676,24 +3682,19 @@ fn remote_name_key(provider: &str, name: &str) -> String {
     }
 }
 
-fn remote_names_match(provider: &str, first: &str, second: &str) -> bool {
-    first == second || (provider == "dropbox" && first.to_lowercase() == second.to_lowercase())
-}
-
-fn same_recording_revision(
-    entry: &remote::LsJsonEntry,
+async fn list_recordings(
+    app: &tauri::AppHandle,
+    cfg: &Path,
+    base: Option<&str>,
     provider: &str,
-    saved: Option<&String>,
-) -> bool {
-    sync::revision_matches(saved, entry.revision(provider).as_ref())
-}
-
-fn remote_inventory(
-    provider: &str,
-    json: &str,
+    hashes: bool,
 ) -> Result<HashMap<String, Vec<remote::LsJsonEntry>>, String> {
-    let mut inventory: HashMap<_, Vec<_>> = HashMap::new();
-    for entry in remote::file_listing(json)? {
+    let entries = remote_recordings::inventory(cfg, base, provider, hashes, |args| {
+        run_rclone_checked(app, args)
+    })
+    .await?;
+    let mut inventory = HashMap::<_, Vec<_>>::new();
+    for entry in entries {
         inventory
             .entry(remote_name_key(provider, &entry.path))
             .or_default()
@@ -3707,21 +3708,21 @@ async fn reconcile_remote(
     verified: &VerifiedConnection,
 ) -> Result<(), String> {
     let cfg = rclone_config_path(app)?;
-    let dir = remote::remote_dir(verified.base.as_deref(), "Clips");
-    let args = remote::reconciliation_listing_args(&cfg, &dir, &verified.provider);
-    let output = run_rclone(app, args).await?;
-    reconcile_inventory(
+    let mut inventory = list_recordings(
         app,
-        verified,
-        &remote_inventory(&verified.provider, &output)?,
+        &cfg,
+        verified.base.as_deref(),
+        &verified.provider,
+        true,
     )
-    .await
+    .await?;
+    reconcile_inventory(app, verified, &mut inventory).await
 }
 
 async fn reconcile_inventory(
     app: &tauri::AppHandle,
     verified: &VerifiedConnection,
-    inventory: &HashMap<String, Vec<remote::LsJsonEntry>>,
+    inventory: &mut HashMap<String, Vec<remote::LsJsonEntry>>,
 ) -> Result<(), String> {
     let cfg = rclone_config_path(app)?;
     let clips = verified.root.join("Clips");
@@ -3755,50 +3756,63 @@ async fn reconcile_inventory(
         if bundle::safe_relative(&rel).ok().as_deref() != Some(&rel) {
             continue;
         }
-        let entries = inventory.get(&remote_name_key(&verified.provider, &rel));
         if held.contains(&rel) {
             conflicts.push(rel);
             continue;
         }
-        if let Some(saved) = revisions.get(&rel) {
-            if let Some([entry]) = entries.map(Vec::as_slice) {
-                if entry.path == rel
-                    && same_recording_revision(entry, &verified.provider, Some(saved))
-                    && tracked
-                        .get(&rel)
-                        .is_some_and(|row| row.size_bytes == size && row.mtime == mtime)
-                {
-                    verified_names.push(rel);
-                    continue;
-                }
-            }
-            conflicts.push(rel);
-            continue;
-        }
-        let Some(entries) = entries else {
-            if tracked.contains_key(&rel) {
+        let entries = inventory.get_mut(&remote_name_key(&verified.provider, &rel));
+        let Some([entry]) = entries.map(Vec::as_mut_slice) else {
+            if tracked.contains_key(&rel)
+                || inventory.contains_key(&remote_name_key(&verified.provider, &rel))
+            {
                 conflicts.push(rel);
             }
             continue;
         };
-        if let Some(checksum) =
-            remote::reconciliation_checksum(&verified.provider, &rel, size, entries)
-        {
-            if let Some(before) =
-                verify_reconciliation_file(&cfg, &path, size, mtime, checksum, |args| {
-                    run_rclone(app, args)
-                })
-                .await
+        if entry.path != rel {
+            conflicts.push(rel);
+            continue;
+        }
+        let saved = revisions.get(&rel);
+        let observed = remote_recordings::observe_revision(
+            &cfg,
+            verified.base.as_deref(),
+            &verified.provider,
+            entry,
+            saved.map(String::as_str),
+            |args| run_rclone(app, args),
+        )
+        .await?;
+        entry.verified_revision = observed.clone();
+        if let Some(saved) = saved {
+            if sync::revision_matches(Some(saved), observed.as_ref())
+                && tracked
+                    .get(&rel)
+                    .is_some_and(|row| row.size_bytes == size && row.mtime == mtime)
             {
-                matches.push((
-                    path,
-                    rel,
+                verified_names.push(rel);
+                continue;
+            }
+        } else if let Some(revision) = &observed {
+            if u64::try_from(entry.size).ok() == Some(size)
+                && entry
+                    .expected_revision
+                    .as_ref()
+                    .is_none_or(|expected| expected == revision)
+            {
+                if let Some(before) = verify_reconciliation_file(
+                    &cfg,
+                    &path,
                     size,
                     mtime,
-                    before,
-                    entries[0].revision(&verified.provider),
-                ));
-                continue;
+                    (revision.kind, &revision.digest),
+                    |args| run_rclone(app, args),
+                )
+                .await
+                {
+                    matches.push((path, rel, size, mtime, before, observed));
+                    continue;
+                }
             }
         }
         conflicts.push(rel);
@@ -4179,14 +4193,15 @@ async fn storage_scan_diff(app: tauri::AppHandle) -> Result<StorageDiff, String>
     let _gate = engine.remote_gate.lock().await;
     let verified = refresh_connection(&app).await?;
     let cfg = rclone_config_path(&app)?;
-    let directory = remote::remote_dir(verified.base.as_deref(), "Clips");
-    let json = run_rclone(
+    let mut inventory = list_recordings(
         &app,
-        remote::reconciliation_listing_args(&cfg, &directory, &verified.provider),
+        &cfg,
+        verified.base.as_deref(),
+        &verified.provider,
+        true,
     )
     .await?;
-    let inventory = remote_inventory(&verified.provider, &json)?;
-    reconcile_inventory(&app, &verified, &inventory).await?;
+    reconcile_inventory(&app, &verified, &mut inventory).await?;
     let clips = verified.root.join("Clips");
     let local: Vec<_> = scan_local_files(&clips)
         .into_iter()
@@ -4250,21 +4265,48 @@ async fn storage_delete_remote(app: tauri::AppHandle, rel_name: String) -> Resul
     if bundle::safe_relative(&rel_name)? != rel_name {
         return Err("Invalid remote clip name.".into());
     }
-    let identity = current_identity(&app).ok_or("Reconnect the storage account first.")?;
     let engine = app.state::<SyncEngine>();
-    let generation = engine.generation.load(Ordering::SeqCst);
-    library::set_exclusion(&open_library(&app)?, &identity, &rel_name, true)?;
+    let selected = verified_connection(&app).ok_or("Reconnect the storage account first.")?;
+    let _gate = engine.remote_gate.lock().await;
+    let verified = refresh_connection(&app).await?;
+    if selected.identity != verified.identity || selected.generation != verified.generation {
+        return Err("The connection changed. Scan again before deleting.".into());
+    }
+    let identity = verified.identity;
+    let cfg = rclone_config_path(&app)?;
+    let inventory = list_recordings(
+        &app,
+        &cfg,
+        verified.base.as_deref(),
+        &verified.provider,
+        false,
+    )
+    .await?;
+    let key = remote_name_key(&verified.provider, &rel_name);
+    let paths = match inventory.get(&key).map(Vec::as_slice) {
+        Some([entry]) if entry.path == rel_name => entry.deletion_paths(),
+        None => Vec::new(),
+        _ => return Err("This name identifies competing server recordings. Resolve the name conflict before deleting.".into()),
+    };
+    if engine.generation.load(Ordering::SeqCst) != verified.generation {
+        return Err("The connection changed. Scan again before deleting.".into());
+    }
+    {
+        let conn = open_library(&app)?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|error| error.to_string())?;
+        if library::exclusion(&tx, &identity, &rel_name)? != Some(true) {
+            sync::record_delete_target(&tx, &identity, &rel_name, &paths)?;
+            library::set_exclusion(&tx, &identity, &rel_name, true)?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+    }
     engine
         .queue
         .lock()
         .unwrap()
         .retain(|work| work.identity != identity || work.rel != rel_name);
-    let _gate = engine.remote_gate.lock().await;
-    if current_identity(&app).as_deref() != Some(&identity)
-        || engine.generation.load(Ordering::SeqCst) != generation
-    {
-        return Err("Storage connection changed. Reconnect and retry the pending deletion.".into());
-    }
     finish_remote_deletion(&app, &identity, &rel_name).await?;
     enqueue_index_sync(&app);
     emit_status(&app);
@@ -4296,33 +4338,28 @@ async fn finish_remote_deletion(
     }
     let base = verified.base;
     let cfg = rclone_config_path(app)?;
-    let remote_file = remote::remote_dir(base.as_deref(), &format!("Clips/{rel_name}"));
-    if let Err(failure) = run_rclone(app, remote::deletefile_args(&cfg, &remote_file)).await {
-        let listing = remote::remote_dir(base.as_deref(), "Clips");
-        let absent = match run_rclone(app, remote::lsjson_args(&cfg, &listing)).await {
-            Ok(json) => !remote::parse_lsjson(&json)?
-                .iter()
-                .any(|file| file.path == rel_name),
-            Err(_) => false,
-        };
-        if !absent {
-            return Err(failure);
+    let stored = sync::delete_target(&open_library(app)?, identity, rel_name)?;
+    let paths = stored.unwrap_or_else(|| {
+        // An older pending deletion only ever targeted a legacy Clips file.
+        vec![
+            format!("Clips/{rel_name}"),
+            remote::thumbnail_path(rel_name),
+        ]
+    });
+    for path in paths {
+        if current_identity(app).as_deref() != Some(identity)
+            || app.state::<SyncEngine>().generation.load(Ordering::SeqCst) != verified.generation
+        {
+            return Err("The connection changed during the pending deletion.".into());
+        }
+        let target = remote::remote_dir(base.as_deref(), &path);
+        if let Err(failure) = run_rclone_checked(app, remote::deletefile_args(&cfg, &target)).await
+        {
+            if !failure.is_missing() {
+                return Err(failure.message);
+            }
         }
     }
-    refresh_connection(app).await?;
-    if current_identity(app).as_deref() != Some(identity)
-        || app.state::<SyncEngine>().generation.load(Ordering::SeqCst) != verified.generation
-    {
-        return Err("The connection changed during the pending deletion.".into());
-    }
-    let _ = run_rclone(
-        app,
-        remote::deletefile_args(
-            &cfg,
-            &remote::remote_dir(base.as_deref(), &remote::thumbnail_path(rel_name)),
-        ),
-    )
-    .await;
     if current_identity(app).as_deref() != Some(identity)
         || app.state::<SyncEngine>().generation.load(Ordering::SeqCst) != verified.generation
     {
@@ -4334,6 +4371,7 @@ async fn finish_remote_deletion(
         library::set_exclusion(&tx, identity, rel_name, false)?;
         library::sync_state_remove_by_remote_name(&tx, identity, rel_name)?;
         sync::record_revision(&tx, identity, rel_name, None)?;
+        sync::clear_delete_target(&tx, identity, rel_name)?;
         library::mark_index_dirty(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
     }
@@ -4343,7 +4381,11 @@ async fn finish_remote_deletion(
 /// Fetches a remote clip's thumbnail into `Cache/remote-thumbs/` and returns the
 /// local path (served lazily in the diff window via the media server).
 #[tauri::command]
-async fn storage_download_thumb(app: tauri::AppHandle, rel_name: String) -> Result<String, String> {
+async fn storage_download_thumb(
+    app: tauri::AppHandle,
+    rel_name: String,
+    recording_object: Option<String>,
+) -> Result<String, String> {
     let engine = app.state::<SyncEngine>();
     let _gate = engine.remote_gate.lock().await;
     let verified = refresh_connection(&app).await?;
@@ -4353,17 +4395,26 @@ async fn storage_download_thumb(app: tauri::AppHandle, rel_name: String) -> Resu
     let cfg = rclone_config_path(&app)?;
     let dir = verified.root.join("Cache").join("remote-thumbs");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let local = dir.join(remote::thumbnail_cache_name(&verified.identity, &rel_name));
+    let object = recording_object
+        .as_deref()
+        .map(uuid::Uuid::parse_str)
+        .transpose()
+        .map_err(|_| "Invalid recording object.")?;
+    let cache_key = object.map_or_else(|| rel_name.clone(), |id| format!("{rel_name}/{id}"));
+    let local = dir.join(remote::thumbnail_cache_name(&verified.identity, &cache_key));
     let local_str = local.to_string_lossy().into_owned();
     let stage = StagingDir::new(&local).map_err(|e| e.to_string())?;
     let staged = stage.output(&local);
     let staged_str = staged.to_string_lossy();
     let target = Publication::new(&local, []).map_err(|e| e.to_string())?;
-    let canonical =
-        remote::remote_dir(verified.base.as_deref(), &remote::thumbnail_path(&rel_name));
+    let path = object.map_or_else(
+        || remote::thumbnail_path(&rel_name),
+        |id| remote::RecordingObject { id }.thumbnail(),
+    );
+    let canonical = remote::remote_dir(verified.base.as_deref(), &path);
     match run_rclone_checked(&app, remote::download_args(&cfg, &canonical, &staged_str)).await {
         Ok(_) => {}
-        Err(error) if error.is_missing() => {
+        Err(error) if error.is_missing() && object.is_none() => {
             let legacy = remote::remote_dir(
                 verified.base.as_deref(),
                 &remote::legacy_thumbnail_path(&rel_name),

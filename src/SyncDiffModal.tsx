@@ -26,10 +26,12 @@ type LoadState =
  */
 function DiffThumb({
   rel,
+  recordingObject,
   localPath,
   mediaEndpoint,
 }: {
   rel: string | null; // set => lazily fetch this remote thumb when visible
+  recordingObject?: string | null;
   localPath: string | null; // pre-known local thumbnail, if any
   mediaEndpoint: string | null;
 }) {
@@ -46,7 +48,7 @@ function DiffThumb({
       (entries, obs) => {
         if (!entries.some(e => e.isIntersecting)) return;
         obs.disconnect();
-        storageDownloadThumb(rel)
+        storageDownloadThumb(rel, recordingObject)
           .then(p => {
             if (!cancelled) setResolved(p);
           })
@@ -61,7 +63,7 @@ function DiffThumb({
       cancelled = true;
       io.disconnect();
     };
-  }, [rel, resolved, failed]);
+  }, [rel, recordingObject, resolved, failed]);
 
   const url = resolved ? mediaUrl(mediaEndpoint, resolved) : undefined;
   if (url) {
@@ -292,14 +294,14 @@ export function SyncDiffModal({
                           disabled={importing || uploading}
                           onChange={() => toggleRemote(f.path)}
                         />
-                        <DiffThumb rel={f.path} localPath={null} mediaEndpoint={mediaEndpoint} />
+                        <DiffThumb key={f.recordingObject ?? f.path} rel={f.path} recordingObject={f.recordingObject} localPath={null} mediaEndpoint={mediaEndpoint} />
                         <div className="diff-row-text">
                           <span className="diff-row-name" title={f.path}>
                             {displayNameFor(f.path, null)}
                           </span>
                           <span className="diff-row-meta">
                             {formatDate(f.modTime)} · {formatSize(f.size)}
-                            {state.diff.conflicts.includes(f.path) && " · A local file occupies this path"}
+                            {state.diff.conflicts.includes(f.path) && " · This recording needs review"}
                           </span>
                         </div>
                         <button
