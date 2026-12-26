@@ -1017,7 +1017,7 @@ async fn relocate_watched_folder(
         .ok_or("There is no watched folder to move.")?;
     let _edit = reversible_trim::FILE_EDIT.lock().await;
     let app2 = app.clone();
-    let mut result = tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let conn = open_library(&app2)?;
         let from = Path::new(&source);
         let to = Path::new(&dest);
@@ -1073,15 +1073,14 @@ async fn relocate_watched_folder(
         }
         Ok::<FolderMove, String>(result)
     })
-    .await
-    .map_err(|e| e.to_string())??;
-    if result.completed {
-        app.state::<watcher::LiveWatchers>().clear();
-        app.state::<WatchStarted>().0.store(false, Ordering::SeqCst);
-        let errors = start_watching(&app);
-        if !errors.is_empty() {
-            result.watcher_warning = Some(errors.join("\n"));
-        }
+    .await;
+    // A native rename may have completed even if a late recording or a
+    // recovery error left settings pointing to the old path.
+    app.state::<WatchStarted>().0.store(false, Ordering::SeqCst);
+    let errors = start_watching(&app);
+    let mut result = result.map_err(|e| e.to_string())??;
+    if !errors.is_empty() {
+        result.watcher_warning = Some(errors.join("\n"));
     }
     let _ = app.emit("folder-moved", &result);
     Ok(result)
@@ -1966,19 +1965,16 @@ fn start_watching(app: &tauri::AppHandle) -> Vec<String> {
     };
 
     let generation = started.1.fetch_add(1, Ordering::SeqCst) + 1;
-    scan_folders_now(app);
 
     let root = PathBuf::from(root);
     let app_for_thread = app.clone();
     let watchers = app.state::<watcher::LiveWatchers>();
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut errors = Vec::new();
-    for folder in &folders {
-        let _ = std::fs::create_dir_all(folder);
-        if let Err(err) = watchers.watch(folder, &tx) {
-            errors.push(format!("Could not watch {}: {err}", folder.display()));
-        }
-    }
+    // Never create a watch directory on the backing filesystem of a missing
+    // drive. Only the application's managed Clips directory is provisioned.
+    let _ = std::fs::create_dir_all(root.join("Clips"));
+    let errors = watchers.replace_watches(&folders, &tx);
+    scan_folders_now(app);
 
     std::thread::spawn(move || {
         for (folder, path) in rx {

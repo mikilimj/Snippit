@@ -141,6 +141,10 @@ fn init_schema(conn: &Connection, read_local_mtime: bool) -> Result<(), String> 
         CREATE TABLE IF NOT EXISTS move_directories (
             source_root TEXT PRIMARY KEY, target_root TEXT NOT NULL, marker TEXT NOT NULL, files TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS move_markers (
+            source_root TEXT PRIMARY KEY, target_root TEXT NOT NULL,
+            marker TEXT NOT NULL, phase TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS move_files (
             source_root TEXT NOT NULL,
             target_root TEXT NOT NULL,

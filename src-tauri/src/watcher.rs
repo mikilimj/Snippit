@@ -113,6 +113,22 @@ impl ScanRequests {
 pub(crate) struct LiveWatchers(Mutex<HashMap<PathBuf, RecommendedWatcher>>);
 
 impl LiveWatchers {
+    pub(crate) fn replace_watches(
+        &self,
+        folders: &[PathBuf],
+        events: &Sender<(PathBuf, PathBuf)>,
+    ) -> Vec<String> {
+        self.clear();
+        folders
+            .iter()
+            .filter_map(|folder| {
+                self.watch(folder, events)
+                    .err()
+                    .map(|err| format!("Could not watch {}: {err}", folder.display()))
+            })
+            .collect()
+    }
+
     pub(crate) fn watch(
         &self,
         folder: &Path,

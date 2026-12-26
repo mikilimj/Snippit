@@ -152,6 +152,13 @@ fn relocate_with_storage(
     if paths_overlap(src_root, dest_root) {
         return Err("The move folders overlap.".into());
     }
+    if let Some(marker) = move_marker(conn, source_root)? {
+        if marker.phase == "destination_cleanup" {
+            clean_destination_marker(conn, source_root, &marker)?;
+        } else if marker.phase == "destination_ready" {
+            require_destination(Path::new(&marker.target), &marker.name)?;
+        }
+    }
     let existing: Option<(String, bool)> = conn
         .query_row(
             "SELECT target_root, complete FROM folder_moves WHERE source_root = ?1",
@@ -166,6 +173,9 @@ fn relocate_with_storage(
                 return Err(format!("Resume the current move to {target} first."));
             }
         } else if *complete {
+            let marker = move_marker(conn, source_root)?
+                .ok_or("The completed move has no recorded destination identity.")?;
+            require_destination(dest_root, &marker.name)?;
             if ensure_source_empty(src_root).is_ok() {
                 return Ok(Outcome::Completed);
             }
@@ -185,6 +195,10 @@ fn relocate_with_storage(
         on_progress,
     )? {
         return Ok(outcome);
+    }
+    for (from, stage, digest) in unpublished_entries(conn, source_root, dest_root)? {
+        let target = dest_for(Path::new(&from), src_root, dest_root);
+        retire_stale_stage(conn, &from, &target, Path::new(&stage), &digest)?;
     }
     let pending = {
         let mut stmt = conn.prepare(
@@ -253,14 +267,11 @@ fn relocate_with_storage(
             )?;
         }
     }
-    conn.execute(
-        "INSERT OR IGNORE INTO folder_moves (source_root, target_root) VALUES (?1, ?2)",
-        params![source_root, target_root],
-    )
-    .map_err(|e| e.to_string())?;
+    let marker = prepare_copy_destination(conn, source_root, target_root, dest_root)?;
     let total = pending.len() + files.len();
     let mut done = 0;
     for (from, stage, digest, indexed) in pending {
+        require_destination(dest_root, &marker)?;
         if should_cancel() {
             return Ok(Outcome::Cancelled);
         }
@@ -280,6 +291,7 @@ fn relocate_with_storage(
         on_progress(done, total, &to);
     }
     for from in files {
+        require_destination(dest_root, &marker)?;
         if should_cancel() {
             return Ok(Outcome::Cancelled);
         }
@@ -301,6 +313,7 @@ fn relocate_with_storage(
                 staged_file.to_str().ok_or("Unsupported staging path.")?, digest],
         ).map_err(|e| e.to_string())?;
         stage.retain();
+        require_destination(dest_root, &marker)?;
         finish_move(
             conn,
             src_root,
@@ -314,7 +327,7 @@ fn relocate_with_storage(
         done += 1;
         on_progress(done, total, &to);
     }
-    fs::create_dir_all(dest_root).map_err(|e| e.to_string())?;
+    require_destination(dest_root, &marker)?;
     remove_empty_dirs(src_root);
     ensure_source_empty(src_root)?;
     conn.execute(
@@ -340,6 +353,181 @@ fn ensure_source_empty(source: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+const MOVE_MARKER_PREFIX: &str = ".snippit-trim-move-";
+
+struct MoveMarker {
+    target: String,
+    name: String,
+    phase: String,
+}
+
+fn new_marker() -> String {
+    format!("{MOVE_MARKER_PREFIX}{}", uuid::Uuid::new_v4())
+}
+
+fn move_marker(conn: &Connection, source: &str) -> Result<Option<MoveMarker>, String> {
+    conn.query_row(
+        "SELECT target_root, marker, phase FROM move_markers WHERE source_root = ?1",
+        [source],
+        |row| {
+            Ok(MoveMarker {
+                target: row.get(0)?,
+                name: row.get(1)?,
+                phase: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|err| err.to_string())
+}
+
+fn set_marker_phase(conn: &Connection, source: &str, phase: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE move_markers SET phase = ?2 WHERE source_root = ?1",
+        params![source, phase],
+    )
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+fn owns_marker(root: &Path, marker: &str) -> Result<bool, String> {
+    // Older journals used a marker whose contents matched its name.
+    let prefix = if marker.starts_with(MOVE_MARKER_PREFIX) {
+        MOVE_MARKER_PREFIX
+    } else {
+        reversible_trim::STAGE_PREFIX
+    };
+    if marker
+        .strip_prefix(prefix)
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .is_none()
+    {
+        return Err("Invalid folder move marker.".into());
+    }
+    let file = root.join(marker);
+    Ok(match metadata(&file)? {
+        Some(meta) if meta.is_file() && prefix == MOVE_MARKER_PREFIX => meta.len() == 0,
+        Some(meta) if meta.is_file() && meta.len() == marker.len() as u64 => {
+            fs::read(file).map_err(|err| err.to_string())? == marker.as_bytes()
+        }
+        _ => false,
+    })
+}
+
+fn initialize_marker(root: &Path, marker: &str) -> Result<(), String> {
+    if !owns_marker(root, marker)? {
+        // The journaled UUID filename is the identity. An empty file needs no
+        // subsequent content write to become valid.
+        fs::File::create_new(root.join(marker))
+            .and_then(|file| file.sync_all())
+            .map_err(|err| err.to_string())?;
+    }
+    sync_directory(root).map_err(|err| err.to_string())
+}
+
+fn require_destination(dest: &Path, marker: &str) -> Result<(), String> {
+    validate_move_path(dest)?;
+    if owns_marker(dest, marker)? {
+        Ok(())
+    } else {
+        Err(format!(
+            "The move destination {} is unavailable or has changed. Reconnect it to resume.",
+            dest.display()
+        ))
+    }
+}
+
+fn remove_marker(root: &Path, marker: &str) -> Result<(), String> {
+    validate_move_path(root)?;
+    if owns_marker(root, marker)? {
+        fs::remove_file(root.join(marker)).map_err(|err| err.to_string())?;
+    } else if metadata(&root.join(marker))?.is_some() {
+        return Err(format!(
+            "The folder move marker in {} was replaced.",
+            root.display()
+        ));
+    }
+    if root.is_dir() {
+        sync_directory(root).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn clean_destination_marker(
+    conn: &Connection,
+    source: &str,
+    marker: &MoveMarker,
+) -> Result<(), String> {
+    let target = Path::new(&marker.target);
+    if metadata(target)?.is_none() {
+        return Err(format!(
+            "The move destination {} is unavailable for cleanup.",
+            target.display()
+        ));
+    }
+    remove_marker(target, &marker.name)?;
+    conn.execute(
+        "DELETE FROM move_markers WHERE source_root = ?1 AND phase = 'destination_cleanup'",
+        [source],
+    )
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+fn prepare_copy_destination(
+    conn: &Connection,
+    source: &str,
+    target: &str,
+    dest: &Path,
+) -> Result<String, String> {
+    let (marker, pending) = match move_marker(conn, source)? {
+        Some(entry) if entry.target == target && entry.phase == "destination_ready" => {
+            (entry.name, false)
+        }
+        Some(entry) if entry.target == target && entry.phase == "destination_pending" => {
+            (entry.name, true)
+        }
+        Some(_) => return Err("The existing move must be recovered first.".into()),
+        None => {
+            let has_relinks: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM move_relinks WHERE source_root = ?1)",
+                    [source],
+                    |row| row.get(0),
+                )
+                .map_err(|err| err.to_string())?;
+            if has_relinks {
+                return Err("The interrupted move has no recorded destination identity.".into());
+            }
+            let marker = new_marker();
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|err| err.to_string())?;
+            tx.execute(
+                "INSERT OR IGNORE INTO folder_moves (source_root, target_root) VALUES (?1, ?2)",
+                params![source, target],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.execute(
+                "INSERT INTO move_markers VALUES (?1, ?2, ?3, 'destination_pending')",
+                params![source, target, marker],
+            )
+            .map_err(|err| err.to_string())?;
+            tx.commit().map_err(|err| err.to_string())?;
+            (marker, true)
+        }
+    };
+    if pending {
+        fs::create_dir_all(dest).map_err(|err| err.to_string())?;
+        sync_directory(dest.parent().ok_or("Destination has no parent.")?)
+            .map_err(|err| err.to_string())?;
+        initialize_marker(dest, &marker)?;
+        set_marker_phase(conn, source, "destination_ready")?;
+    }
+    require_destination(dest, &marker)?;
+    Ok(marker)
 }
 
 fn relocate_directory(
@@ -386,31 +574,37 @@ fn relocate_directory(
                     return Err(format!("The library already indexes {}.", to.display()));
                 }
             }
-            let marker = format!("{}{}", reversible_trim::STAGE_PREFIX, uuid::Uuid::new_v4());
-            let mut file = fs::File::create_new(source.join(&marker)).map_err(|e| e.to_string())?;
-            file.write_all(marker.as_bytes())
-                .and_then(|_| file.sync_all())
-                .map_err(|e| e.to_string())?;
-            sync_directory(source).map_err(|e| e.to_string())?;
+            let marker = new_marker();
             let journal = serde_json::to_string(&files).map_err(|e| e.to_string())?;
-            if let Err(err) = conn.execute(
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute(
                 "INSERT INTO move_directories VALUES (?1, ?2, ?3, ?4)",
                 params![source_key, target_key, marker, journal],
-            ) {
-                let _ = fs::remove_file(source.join(&marker));
-                return Err(err.to_string());
-            }
+            )
+            .map_err(|e| e.to_string())?;
+            tx.execute(
+                "INSERT INTO move_markers VALUES (?1, ?2, ?3, 'source_pending')",
+                params![source_key, target_key, marker],
+            )
+            .map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
             (marker, files)
         }
         None => return Ok(None),
     };
-    let owns = |dir: &Path| {
-        let path = dir.join(&marker);
-        path.symlink_metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() == marker.len() as u64)
-            && fs::read(&path).is_ok_and(|bytes| bytes == marker.as_bytes())
-    };
-    if owns(source) {
+    let phase = move_marker(conn, source_key)?.map(|entry| entry.phase);
+    if phase.as_deref() == Some("source_cleanup") {
+        retire_directory_attempt(conn, source, &marker)?;
+        return Ok(None);
+    }
+    if phase.as_deref() == Some("source_pending") && !owns_marker(dest, &marker)? {
+        if cancelled() {
+            return Ok(Some(Outcome::Cancelled));
+        }
+        initialize_marker(source, &marker)?;
+        set_marker_phase(conn, source_key, "source_ready")?;
+    }
+    if !owns_marker(dest, &marker)? && owns_marker(source, &marker)? {
         if cancelled() {
             return Ok(Some(Outcome::Cancelled));
         }
@@ -452,16 +646,12 @@ fn relocate_directory(
             }
             return Err(format!("Could not rename the folder: {err}"));
         }
-        sync_directory(parent).map_err(|e| e.to_string())?;
-        if let Some(parent) = source.parent() {
-            sync_directory(parent).map_err(|e| e.to_string())?;
-        }
     }
-    if !owns(dest) {
-        return Err(format!(
-            "Cannot establish ownership of the move to {}.",
-            dest.display()
-        ));
+    require_destination(dest, &marker)?;
+    sync_directory(dest.parent().ok_or("Destination has no parent.")?)
+        .map_err(|err| err.to_string())?;
+    if let Some(parent) = source.parent().filter(|parent| parent.is_dir()) {
+        sync_directory(parent).map_err(|err| err.to_string())?;
     }
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     for old in &files {
@@ -478,12 +668,17 @@ fn relocate_directory(
     )
     .map_err(|e| e.to_string())?;
     tx.execute(
+        "INSERT INTO move_markers VALUES (?1, ?2, ?3, 'destination_ready')
+         ON CONFLICT(source_root) DO UPDATE SET phase = 'destination_ready'",
+        params![source_key, target_key, marker],
+    )
+    .map_err(|err| err.to_string())?;
+    tx.execute(
         "DELETE FROM move_directories WHERE source_root = ?1",
         [source_key],
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    let _ = fs::remove_file(dest.join(&marker));
     let total = files.len();
     for (i, path) in files.into_iter().enumerate() {
         progress(i + 1, total, &dest_for(&path, source, dest));
@@ -504,12 +699,31 @@ fn directory_available(path: &Path) -> Result<bool, String> {
 }
 
 fn retire_directory_attempt(conn: &Connection, source: &Path, marker: &str) -> Result<(), String> {
+    let source_key = source.to_str().ok_or("Unsupported source path.")?;
+    // Record cleanup before removing the source marker, including old journals.
     conn.execute(
-        "DELETE FROM move_directories WHERE source_root = ?1",
-        [source.to_string_lossy().as_ref()],
+        "INSERT INTO move_markers
+         SELECT source_root, target_root, marker, 'source_cleanup'
+         FROM move_directories WHERE source_root = ?1
+         ON CONFLICT(source_root) DO UPDATE SET phase = 'source_cleanup'",
+        [source_key],
     )
-    .map_err(|e| e.to_string())?;
-    fs::remove_file(source.join(marker)).map_err(|e| e.to_string())
+    .map_err(|err| err.to_string())?;
+    remove_marker(source, marker)?;
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|err| err.to_string())?;
+    tx.execute(
+        "DELETE FROM move_directories WHERE source_root = ?1",
+        [source_key],
+    )
+    .map_err(|err| err.to_string())?;
+    tx.execute(
+        "DELETE FROM move_markers WHERE source_root = ?1",
+        [source_key],
+    )
+    .map_err(|err| err.to_string())?;
+    tx.commit().map_err(|err| err.to_string())
 }
 
 fn can_fall_back_to_copy(err: &io::Error) -> bool {
@@ -560,57 +774,140 @@ fn reset_unpublished(conn: &Connection, source: &Path, target: &Path) -> Result<
     {
         return Ok(false);
     }
-    let entries = {
-        let mut st = conn
-            .prepare("SELECT source, stage, digest, indexed FROM move_files WHERE source_root = ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = st
-            .query_map([source_key], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
-    };
-    for (from, stage, digest, indexed) in &entries {
-        let stage = Path::new(stage);
+    let entries = unpublished_entries(conn, source_key, target)?;
+    for (from, stage, digest) in &entries {
         let destination = dest_for(Path::new(from), source, target);
-        if *indexed
-            || metadata(&destination)?.is_some()
-            || !stage.parent().is_some_and(|parent| {
-                parent.parent() == destination.parent() && reversible_trim::is_staged(parent)
-            })
-            || fingerprint(Path::new(from)).ok().as_ref() != Some(digest)
-            || fingerprint(stage).ok().as_ref() != Some(digest)
-        {
+        if !isolated_move_stage(
+            conn,
+            Path::new(from),
+            &destination,
+            Path::new(stage),
+            digest,
+        )? {
             return Ok(false);
         }
     }
+    let has_indexed: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM move_files WHERE source_root = ?1 AND indexed = 1)",
+            [source_key],
+            |r| r.get(0),
+        )
+        .map_err(|err| err.to_string())?;
+    if has_indexed {
+        return Ok(false);
+    }
+    for (from, stage, _) in entries {
+        discard_move_stage(conn, &from, Path::new(&stage))?;
+    }
+    let marker = move_marker(conn, source_key)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    tx.execute(
-        "DELETE FROM move_files WHERE source_root = ?1",
-        [source_key],
-    )
-    .map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM folder_moves WHERE source_root = ?1",
         [source_key],
     )
     .map_err(|e| e.to_string())?;
+    if marker.is_some() {
+        set_marker_phase(&tx, source_key, "destination_cleanup")?;
+    }
     tx.commit().map_err(|e| e.to_string())?;
-    for (_, stage, digest, _) in entries {
-        let stage = Path::new(&stage);
-        if fingerprint(stage).is_ok_and(|hash| hash == digest) {
-            let _ = fs::remove_file(stage);
-            let _ = fs::remove_dir(stage.parent().unwrap());
-        }
+    if let Some(marker) = marker {
+        clean_destination_marker(conn, source_key, &marker)?;
     }
     Ok(true)
+}
+
+type UnpublishedMove = (String, String, String);
+
+fn unpublished_entries(
+    conn: &Connection,
+    root: &str,
+    target: &Path,
+) -> Result<Vec<UnpublishedMove>, String> {
+    let mut statement = conn.prepare(
+        "SELECT source, stage, digest FROM move_files WHERE source_root = ?1 AND target_root = ?2 AND indexed = 0",
+    ).map_err(|err| err.to_string())?;
+    let rows = statement
+        .query_map(params![root, target.to_string_lossy()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|err| err.to_string())?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|err| err.to_string())
+}
+
+fn isolated_move_stage(
+    conn: &Connection,
+    source: &Path,
+    target: &Path,
+    stage: &Path,
+    digest: &str,
+) -> Result<bool, String> {
+    validate_move_path(source)?;
+    validate_move_path(target)?;
+    validate_move_path(stage)?;
+    let staged_under_target = stage.parent().is_some_and(|parent| {
+        parent.parent() == target.parent()
+            && parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_prefix(reversible_trim::STAGE_PREFIX))
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+            && stage.file_name() == target.file_name()
+    });
+    let has_claim: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM move_claims WHERE source = ?1)",
+            [source.to_string_lossy().as_ref()],
+            |r| r.get(0),
+        )
+        .map_err(|err| err.to_string())?;
+    Ok(staged_under_target
+        && !has_claim
+        && metadata(source)?.is_some_and(|meta| meta.is_file())
+        && metadata(target)?.is_none()
+        && library::clip_id_by_path(conn, &target.to_string_lossy())?.is_none()
+        && match fingerprint(stage) {
+            Ok(hash) => hash == digest,
+            // An interruption after removing a verified stage can leave only its journal.
+            Err(err) => err.kind() == io::ErrorKind::NotFound,
+        })
+}
+
+fn discard_move_stage(conn: &Connection, source: &str, stage: &Path) -> Result<(), String> {
+    let parent = stage.parent().ok_or("The move stage has no parent.")?;
+    match fs::remove_file(stage) {
+        Ok(()) => sync_directory(parent).map_err(|err| err.to_string())?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    match fs::remove_dir(parent) {
+        Ok(()) => sync_directory(parent.parent().unwrap()).map_err(|err| err.to_string())?,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(err) => return Err(err.to_string()),
+    }
+    clear_move(conn, source)
+}
+
+fn retire_stale_stage(
+    conn: &Connection,
+    source: &str,
+    target: &Path,
+    stage: &Path,
+    digest: &str,
+) -> Result<bool, String> {
+    let source_path = Path::new(source);
+    let stale =
+        metadata(stage)?.is_none() || fingerprint(source_path).is_ok_and(|hash| hash != digest);
+    if stale && isolated_move_stage(conn, source_path, target, stage, digest)? {
+        discard_move_stage(conn, source, stage)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn paths_overlap(source: &Path, target: &Path) -> bool {
@@ -962,18 +1259,29 @@ pub(crate) fn recover_moves(conn: &Connection) -> Result<(), String> {
         };
     let mut warnings = Vec::new();
     for (from, to, source, stage, digest, indexed) in moves {
-        let source = Path::new(&source);
-        let target = dest_for(source, Path::new(&from), Path::new(&to));
-        if let Err(err) = finish_move(
-            conn,
-            Path::new(&from),
-            Path::new(&to),
-            source,
-            &target,
-            Path::new(&stage),
-            &digest,
-            indexed,
-        ) {
+        let result = (|| {
+            let from_root = Path::new(&from);
+            let to_root = Path::new(&to);
+            if let Some(marker) = move_marker(conn, &from)? {
+                require_destination(to_root, &marker.name)?;
+            }
+            let target = dest_for(Path::new(&source), from_root, to_root);
+            let stage = Path::new(&stage);
+            if !indexed && retire_stale_stage(conn, &source, &target, stage, &digest)? {
+                return Ok(());
+            }
+            finish_move(
+                conn,
+                from_root,
+                to_root,
+                Path::new(&source),
+                &target,
+                stage,
+                &digest,
+                indexed,
+            )
+        })();
+        if let Err(err) = result {
             warnings.push(err);
         }
     }
@@ -993,17 +1301,45 @@ pub(crate) fn recover_moves(conn: &Connection) -> Result<(), String> {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         for (from, to, marker) in rows {
-            if Path::new(&to).join(marker).is_file() {
-                if let Err(err) = relocate_directory(
-                    conn,
-                    Path::new(&from),
-                    Path::new(&to),
-                    &Fanout::Rename,
-                    &|| false,
-                    &mut |_, _, _| {},
-                ) {
-                    warnings.push(err);
+            let recovery = (|| {
+                let phase = move_marker(conn, &from)?.map(|entry| entry.phase);
+                if phase.as_deref() == Some("source_cleanup") {
+                    return retire_directory_attempt(conn, Path::new(&from), &marker);
                 }
+                if owns_marker(Path::new(&to), &marker)? {
+                    relocate_directory(
+                        conn,
+                        Path::new(&from),
+                        Path::new(&to),
+                        &Fanout::Rename,
+                        &|| false,
+                        &mut |_, _, _| {},
+                    )?;
+                } else if phase.as_deref() == Some("source_ready")
+                    && !owns_marker(Path::new(&from), &marker)?
+                {
+                    return Err(format!(
+                        "The directory move from {from} to {to} is unavailable."
+                    ));
+                }
+                Ok(())
+            })();
+            if let Err(err) = recovery {
+                warnings.push(err);
+            }
+        }
+    }
+    let cleanup = conn
+        .prepare("SELECT source_root FROM move_markers WHERE phase = 'destination_cleanup'")
+        .and_then(|mut statement| {
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+        .map_err(|err| err.to_string())?;
+    for source in cleanup {
+        if let Some(marker) = move_marker(conn, &source)? {
+            if let Err(err) = clean_destination_marker(conn, &source, &marker) {
+                warnings.push(err);
             }
         }
     }
@@ -1060,6 +1396,9 @@ pub(crate) fn finalize_move(conn: &Connection, root: &Path, source: &str) -> Res
     let Some(target) = completed_destination(conn, source)? else {
         return Ok(false);
     };
+    let marker = move_marker(conn, source)?
+        .filter(|marker| marker.target == target && marker.phase == "destination_ready")
+        .ok_or("The completed move has no recorded destination identity.")?;
     let tx = conn
         .unchecked_transaction()
         .map_err(|err| err.to_string())?;
@@ -1067,6 +1406,7 @@ pub(crate) fn finalize_move(conn: &Connection, root: &Path, source: &str) -> Res
         if settings.ingestion_mode != "watch" {
             return Err("The watched folder setting changed during the move.".into());
         }
+        require_destination(Path::new(&target), &marker.name)?;
         // A crash after saving settings may leave just the journal to retire.
         if settings.source_folder.as_deref() == Some(&target) {
             return Ok(());
@@ -1083,7 +1423,11 @@ pub(crate) fn finalize_move(conn: &Connection, root: &Path, source: &str) -> Res
         .map_err(|err| err.to_string())?;
     tx.execute("DELETE FROM folder_moves WHERE source_root = ?1", [source])
         .map_err(|err| err.to_string())?;
+    set_marker_phase(&tx, source, "destination_cleanup")?;
     tx.commit().map_err(|err| err.to_string())?;
+    // The settings and move history are already committed. Startup can retry
+    // removing the private marker if its destination was disconnected here.
+    let _ = clean_destination_marker(conn, source, &marker);
     Ok(true)
 }
 
@@ -1649,6 +1993,269 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"old clip");
         drop(conn);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_preserves_completed_move_until_the_original_destination_returns() {
+        for fanout in [Fanout::CopyPerFile, Fanout::Rename] {
+            let name = if matches!(fanout, Fanout::Rename) {
+                "native_lost_destination"
+            } else {
+                "copy_lost_destination"
+            };
+            let root = temp_subdir(name);
+            let from = root.join("from");
+            let to = root.join("to");
+            let disconnected = root.join("disconnected");
+            fs::create_dir(&from).unwrap();
+            fs::write(from.join("clip.mp4"), b"original clip").unwrap();
+            let from_key = from.to_str().unwrap();
+            let to_key = to.to_str().unwrap();
+            let mut settings = crate::setup::SetupSettings::defaults();
+            settings.ingestion_mode = "watch".into();
+            settings.source_folder = Some(from_key.into());
+            crate::setup::write_settings(&root, &settings).unwrap();
+            let db = root.join("library.db");
+            let conn = library::open_db(&db).unwrap();
+            assert!(matches!(
+                relocate_folder(&conn, &from, &to, fanout, &|| false, &mut |_, _, _| {},).unwrap(),
+                Outcome::Completed
+            ));
+            fs::rename(&to, &disconnected).unwrap();
+            drop(conn);
+
+            let conn = library::open_db(&db).unwrap();
+            assert!(recover_settings(&conn, &root).is_err());
+            assert!(!to.exists());
+            fs::create_dir(&to).unwrap();
+            fs::write(to.join("clip.mp4"), b"unrelated recording").unwrap();
+            assert!(recover_settings(&conn, &root).is_err());
+            assert_eq!(
+                crate::setup::read_settings_or_default(&root)
+                    .source_folder
+                    .as_deref(),
+                Some(from_key)
+            );
+            assert_eq!(
+                completed_destination(&conn, from_key).unwrap().as_deref(),
+                Some(to_key)
+            );
+            assert_eq!(
+                fs::read(to.join("clip.mp4")).unwrap(),
+                b"unrelated recording"
+            );
+
+            fs::rename(&to, root.join("other-files")).unwrap();
+            fs::rename(disconnected, &to).unwrap();
+            recover_settings(&conn, &root).unwrap();
+            assert_eq!(
+                crate::setup::read_settings_or_default(&root)
+                    .source_folder
+                    .as_deref(),
+                Some(to_key)
+            );
+            assert!(completed_destination(&conn, from_key).unwrap().is_none());
+            assert!(move_marker(&conn, from_key).unwrap().is_none());
+            assert_eq!(fs::read(to.join("clip.mp4")).unwrap(), b"original clip");
+            drop(conn);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    fn seed_rename_intent(conn: &Connection, from: &Path, to: &Path, phase: &str) -> String {
+        let marker = new_marker();
+        conn.execute(
+            "INSERT INTO move_directories VALUES (?1, ?2, ?3, '[]')",
+            params![from.to_str().unwrap(), to.to_str().unwrap(), marker],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO move_markers VALUES (?1, ?2, ?3, ?4)",
+            params![from.to_str().unwrap(), to.to_str().unwrap(), marker, phase],
+        )
+        .unwrap();
+        marker
+    }
+
+    #[test]
+    fn interrupted_native_marker_bootstrap_and_removal_are_resumable() {
+        for phase in ["source_pending", "source_cleanup"] {
+            let root = temp_subdir(phase);
+            let from = root.join("from");
+            let to = root.join("to");
+            fs::create_dir(&from).unwrap();
+            fs::write(from.join("clip.mp4"), b"keep this clip").unwrap();
+            let db = root.join("library.db");
+            let conn = library::open_db(&db).unwrap();
+            let marker = seed_rename_intent(&conn, &from, &to, phase);
+            // Crash just before creating the marker or just after removing it.
+            assert!(!from.join(&marker).exists());
+            drop(conn);
+
+            let conn = library::open_db(&db).unwrap();
+            recover_moves(&conn).unwrap();
+            assert_eq!(fs::read(from.join("clip.mp4")).unwrap(), b"keep this clip");
+            assert!(matches!(
+                relocate_folder(
+                    &conn,
+                    &from,
+                    &to,
+                    Fanout::Rename,
+                    &|| false,
+                    &mut |_, _, _| {},
+                )
+                .unwrap(),
+                Outcome::Completed
+            ));
+            assert_eq!(fs::read(to.join("clip.mp4")).unwrap(), b"keep this clip");
+            assert!(!from.join(marker).exists());
+            drop(conn);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn paused_native_move_can_watch_the_recreated_source() {
+        use std::{
+            sync::mpsc::channel,
+            time::{Duration, Instant},
+        };
+        let root = temp_subdir("rename_paused_watch");
+        let from = root.join("from");
+        let to = root.join("to");
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("a.mp4"), b"first clip").unwrap();
+        let db = library::open_db(&root.join("library.db")).unwrap();
+        let mut settings = crate::setup::SetupSettings::defaults();
+        settings.ingestion_mode = "watch".into();
+        settings.source_folder = Some(from.to_string_lossy().into_owned());
+        crate::setup::write_settings(&root, &settings).unwrap();
+        let watchers = crate::watcher::LiveWatchers::default();
+        let (old_events, _receiver) = channel();
+        assert!(watchers
+            .replace_watches(std::slice::from_ref(&from), &old_events)
+            .is_empty());
+        relocate_folder(
+            &db,
+            &from,
+            &to,
+            Fanout::Rename,
+            &|| false,
+            &mut |_, _, _| {
+                fs::create_dir(&from).unwrap();
+                fs::write(from.join("late.mp4"), b"late clip").unwrap();
+            },
+        )
+        .unwrap();
+        assert!(finalize_move(&db, &root, from.to_str().unwrap()).is_err());
+        let source = crate::setup::read_settings_or_default(&root)
+            .source_folder
+            .unwrap();
+        assert_eq!(Path::new(&source), from);
+        let (events, receiver) = channel();
+        assert!(watchers
+            .replace_watches(&[PathBuf::from(source)], &events)
+            .is_empty());
+        assert_eq!(
+            crate::watcher::scan_video_files(&from),
+            vec![from.join("late.mp4")]
+        );
+        let next = from.join("following.mp4");
+        fs::write(&next, b"following clip").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let (folder, path) = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if folder == from && path == next {
+                break;
+            }
+        }
+        assert_eq!(fs::read(to.join("a.mp4")).unwrap(), b"first clip");
+        watchers.clear();
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_unpublished_stage_recopies_current_source_or_allows_retargeting() {
+        for (retarget, published, stage_already_removed) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let root = temp_subdir(&format!(
+                "stale_stage_{retarget}_{published}_{stage_already_removed}"
+            ));
+            let from = root.join("from");
+            let to = root.join("to");
+            let goal = if retarget {
+                root.join("new-target")
+            } else {
+                to.clone()
+            };
+            fs::create_dir(&from).unwrap();
+            let source = from.join("clip.mp4");
+            let target = to.join("clip.mp4");
+            fs::write(&source, b"old revision").unwrap();
+            let db = root.join("library.db");
+            let conn = library::open_db(&db).unwrap();
+            prepare_copy_destination(&conn, from.to_str().unwrap(), to.to_str().unwrap(), &to)
+                .unwrap();
+            let mut stage = StagingDir::new(&target).unwrap();
+            let staged = stage.output(&target);
+            let digest = prepare_copy(&source, &staged, &|| false).unwrap().unwrap();
+            conn.execute(
+                "INSERT INTO move_files VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                params![
+                    from.to_str().unwrap(),
+                    to.to_str().unwrap(),
+                    source.to_str().unwrap(),
+                    staged.to_str().unwrap(),
+                    digest
+                ],
+            )
+            .unwrap();
+            stage.retain();
+            if published {
+                fs::hard_link(&staged, &target).unwrap();
+            }
+            fs::write(&source, b"current revision").unwrap();
+            if stage_already_removed {
+                fs::remove_file(&staged).unwrap();
+            }
+            drop(conn);
+
+            let conn = library::open_db(&db).unwrap();
+            if stage_already_removed {
+                recover_moves(&conn).unwrap();
+                assert!(!target.exists());
+            }
+            let result = relocate_folder(
+                &conn,
+                &from,
+                &goal,
+                Fanout::CopyPerFile,
+                &|| false,
+                &mut |_, _, _| {},
+            );
+            if published {
+                assert!(result.is_err());
+                assert_eq!(fs::read(&source).unwrap(), b"current revision");
+                assert_eq!(fs::read(&target).unwrap(), b"old revision");
+                assert_eq!(fs::read(&staged).unwrap(), b"old revision");
+            } else {
+                assert!(matches!(result.unwrap(), Outcome::Completed));
+                assert!(!staged.exists());
+                assert_eq!(
+                    fs::read(goal.join("clip.mp4")).unwrap(),
+                    b"current revision"
+                );
+            }
+            drop(conn);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
