@@ -419,7 +419,9 @@ fn sequence_segment_audio(fc: &mut String, i: usize, s: &Segment) {
 /// joined with `concat`. Per-segment audio mixes the tracks the preview played
 /// (see `sequence_segment_audio`). An optional `music` overlay is mixed over the
 /// whole sequence at its own volume — `-stream_loop -1` plus `amix duration=first`
-/// loops it to the video length when requested.
+/// loops it to the video length when requested. The looped input is bounded with
+/// an input-side `-t` at the total segment length so the filter graph can always
+/// finish instead of waiting on an unbounded demuxer.
 ///
 /// `device` selects the video encoder (and hardware decode of the inputs);
 /// `target` switches from quality mode (CRF-style) to a bitrate targeting a file
@@ -434,6 +436,7 @@ pub fn build_sequence_args(
     target: Option<&SequenceTarget>,
 ) -> Vec<String> {
     let analysis_pass = target.map(|t| t.pass == 1).unwrap_or(false);
+    let total_secs: f64 = segments.iter().map(|s| s.out_secs - s.in_secs).sum();
     let mut args = vec!["-y".to_string()];
     args.extend(device.global_args());
     for s in segments {
@@ -450,6 +453,8 @@ pub fn build_sequence_args(
         if m.loop_to_length {
             args.push("-stream_loop".to_string());
             args.push("-1".to_string());
+            args.push("-t".to_string());
+            args.push(format!("{:.3}", total_secs));
         }
         args.push("-i".to_string());
         args.push(m.path.clone());
@@ -1031,8 +1036,29 @@ mod tests {
         let args =
             build_sequence_args(&segs, 1280, 720, Some(&music), "out.mp4", &ExportDevice::Cpu, None);
         assert!(!args.contains(&"-stream_loop".to_string()));
+        assert_eq!(args.iter().filter(|a| *a == "-t").count(), 1); // only the segment bound
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(fc.contains("amix=inputs=2:duration=first"));
+    }
+
+    #[test]
+    fn sequence_looped_music_input_is_bounded_to_total_duration() {
+        let segs = vec![seg("a.mp4", 0.5, 2.5), seg("b.mp4", 1.0, 3.25)];
+        let music = MusicOverlay { path: "song.mp3".into(), volume: 0.4, loop_to_length: true };
+        let args =
+            build_sequence_args(&segs, 1280, 720, Some(&music), "out.mp4", &ExportDevice::Cpu, None);
+        let loop_opt = args.iter().position(|a| a == "-stream_loop").unwrap();
+        assert_eq!(args[loop_opt], "-stream_loop");
+        assert_eq!(args[loop_opt + 1], "-1");
+        assert_eq!(args[loop_opt + 2], "-t");
+        assert_eq!(args[loop_opt + 3], "4.250");
+        assert_eq!(args[loop_opt + 4], "-i");
+        assert_eq!(args[loop_opt + 5], "song.mp3");
+        assert_eq!(args.iter().filter(|a| *a == "-t").count(), 3);
+        let fc = sequence_fc(&args);
+        assert!(fc.contains("[2:a]volume=0.400"));
+        assert!(fc.contains("amix=inputs=2:duration=first"));
+        assert_eq!(args.last().unwrap(), "out.mp4");
     }
 
     // ── Per-segment audio tracks in sequences (2026-07-05 design) ────────────────
