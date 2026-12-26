@@ -1,4 +1,4 @@
-use std::process::Command;
+mod support;
 
 use snippit_lib::export::{
     build_compress_pass_args, build_in_place_trim_args, build_trim_args,
@@ -6,7 +6,7 @@ use snippit_lib::export::{
 };
 
 fn probe_duration(path: &str) -> f64 {
-    let out = Command::new("ffprobe")
+    let out = support::sidecar("ffprobe")
         .args([
             "-v",
             "quiet",
@@ -33,7 +33,7 @@ fn trims_a_generated_clip_to_requested_span() {
     let dst_s = dst.to_str().unwrap();
 
     // Generate a 6s 320x240 clip with a small GOP so keyframe-snapped trim is near-exact.
-    let gen = Command::new("ffmpeg")
+    let gen = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -59,7 +59,7 @@ fn trims_a_generated_clip_to_requested_span() {
     assert!(gen.success(), "clip generation failed");
 
     // Trim 1.0 .. 3.0 -> expect ~2.0s.
-    let trim = Command::new("ffmpeg")
+    let trim = support::sidecar("ffmpeg")
         .args(build_trim_copy_args(src_s, 1.0, 3.0, dst_s))
         .status()
         .expect("ffmpeg trim runs");
@@ -74,12 +74,12 @@ fn trims_a_generated_clip_to_requested_span() {
         enabled: false,
         volume: 1.0,
     }];
-    let trim = Command::new("ffmpeg")
+    let trim = support::sidecar("ffmpeg")
         .args(build_trim_args(src_s, 1.0, 3.0, dst_s, &muted))
         .status()
         .unwrap();
     assert!(trim.success());
-    let streams = Command::new("ffprobe")
+    let streams = support::sidecar("ffprobe")
         .args([
             "-v",
             "error",
@@ -106,7 +106,7 @@ fn in_place_trim_copies_video_and_both_audio_streams() {
     let src = src.to_str().unwrap();
     let dst = dst.to_str().unwrap();
 
-    let generated = Command::new("ffmpeg")
+    let generated = support::sidecar("ffmpeg")
         .args([
             "-v",
             "error",
@@ -145,7 +145,7 @@ fn in_place_trim_copies_video_and_both_audio_streams() {
         .status()
         .unwrap();
     assert!(generated.success());
-    let cut = Command::new("ffmpeg")
+    let cut = support::sidecar("ffmpeg")
         .args(build_in_place_trim_args(src, 1.15, 2.75, dst))
         .output()
         .unwrap();
@@ -161,7 +161,7 @@ fn in_place_trim_copies_video_and_both_audio_streams() {
     );
 
     let probe = |path| {
-        let out = Command::new("ffprobe")
+        let out = support::sidecar("ffprobe")
             .args([
                 "-v",
                 "error",
@@ -214,7 +214,7 @@ fn mixed_trim_keeps_audio_after_the_first_track_ends() {
     let output = dir.join("mix.mp4");
     let source = source.to_str().unwrap();
     let output = output.to_str().unwrap();
-    let status = Command::new("ffmpeg")
+    let status = support::sidecar("ffmpeg")
         .args([
             "-v",
             "error",
@@ -282,14 +282,14 @@ fn mixed_trim_keeps_audio_after_the_first_track_ends() {
                 .collect(),
         ] {
             for pass in args {
-                let encode = Command::new("ffmpeg").args(pass).output().unwrap();
+                let encode = support::sidecar("ffmpeg").args(pass).output().unwrap();
                 assert!(
                     encode.status.success(),
                     "{}",
                     String::from_utf8_lossy(&encode.stderr)
                 );
             }
-            let decoded = Command::new("ffmpeg")
+            let decoded = support::sidecar("ffmpeg")
                 .args([
                     "-v", "error", "-ss", "2", "-i", output, "-map", "0:a:0", "-f", "s16le", "-",
                 ])

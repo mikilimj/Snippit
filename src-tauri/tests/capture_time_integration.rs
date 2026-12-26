@@ -4,13 +4,13 @@
 //! ffmpeg actually writes, which is what decides whether a recorder's footage
 //! sorts by recording date or falls back to file mtime.
 
-use std::process::Command;
+mod support;
 
 use snippit_lib::probe::{parse_capture_time, parse_ffprobe_json};
 
 /// Runs real ffprobe on `path` and parses the result the way `probe_path` does.
 fn probe(path: &str) -> snippit_lib::probe::ClipMeta {
-    let out = Command::new("ffprobe")
+    let out = support::sidecar("ffprobe")
         .args([
             "-v",
             "error",
@@ -32,7 +32,7 @@ fn probe(path: &str) -> snippit_lib::probe::ClipMeta {
 
 /// Generates a clip, optionally stamping it with `creation_time`.
 fn make_clip(path: &str, creation_time: Option<&str>) {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = support::sidecar("ffmpeg");
     cmd.args([
         "-y",
         "-v",

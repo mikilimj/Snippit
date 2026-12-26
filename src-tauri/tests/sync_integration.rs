@@ -1,22 +1,10 @@
 //! Round-trips the real bundled rclone against a `local` remote (a temp dir).
 //! Mirrors how trim_integration drives the real ffmpeg binary.
 
-use std::path::PathBuf;
-use std::process::Command;
-
-fn rclone_bin() -> PathBuf {
-    let (suffix, ext) = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => ("x86_64-unknown-linux-gnu", ""),
-        ("windows", "x86_64") => ("x86_64-pc-windows-msvc", ".exe"),
-        ("macos", "aarch64") => ("aarch64-apple-darwin", ""),
-        ("macos", "x86_64") => ("x86_64-apple-darwin", ""),
-        (os, arch) => panic!("no bundled rclone sidecar known for {os}/{arch}"),
-    };
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("binaries/snippit-rclone-{suffix}{ext}"))
-}
+mod support;
 
 fn run(args: &[String]) -> (bool, String) {
-    let out = Command::new(rclone_bin())
+    let out = support::sidecar("snippit-rclone")
         .args(args)
         .output()
         .expect("spawn rclone");

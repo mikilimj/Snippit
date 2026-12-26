@@ -1,4 +1,4 @@
-use std::process::Command;
+mod support;
 
 use snippit_lib::media::build_proxy_args;
 
@@ -14,7 +14,7 @@ fn builds_a_playable_720p_h264_proxy() {
     let _ = std::fs::remove_file(&out);
 
     // A 2s 1920x1080 source to prove the proxy downscales.
-    let gen = Command::new("ffmpeg")
+    let gen = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -37,7 +37,7 @@ fn builds_a_playable_720p_h264_proxy() {
         .expect("ffmpeg generate runs");
     assert!(gen.success(), "source generation failed");
 
-    let make = Command::new("ffmpeg")
+    let make = support::sidecar("ffmpeg")
         .args(build_proxy_args(src_s, out_s))
         .status()
         .expect("ffmpeg proxy runs");
@@ -49,7 +49,7 @@ fn builds_a_playable_720p_h264_proxy() {
     assert_eq!(&bytes[4..8], b"ftyp", "not an MP4 container");
 
     // Confirm the encoded stream is 720p H.264.
-    let probe = Command::new("ffprobe")
+    let probe = support::sidecar("ffprobe")
         .args([
             "-v",
             "error",
