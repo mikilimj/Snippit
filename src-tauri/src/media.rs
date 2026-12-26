@@ -280,6 +280,59 @@ pub fn reencode_container(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
+/// Exact input mapping for storage compression. Keep stream order, and reject
+/// sources the H.264/AAC saver cannot fully retain (including attached cover art).
+#[derive(Debug, PartialEq, Eq)]
+pub struct StorageStreams(Vec<StorageStream>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum StorageStream {
+    Video,
+    Audio { channels: u64 },
+}
+
+impl StorageStreams {
+    pub fn from_probe(json: &[u8]) -> Result<Self, String> {
+        let output: serde_json::Value = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+        let streams = output["streams"]
+            .as_array()
+            .ok_or("Stream inventory is missing.")?;
+        let unsupported =
+            "Storage compression requires one video stream and optional audio streams.";
+        let mut layout = Vec::new();
+        let mut has_video = false;
+        for stream in streams {
+            match stream["codec_type"].as_str() {
+                Some("video")
+                    if !has_video && stream["disposition"]["attached_pic"].as_u64() == Some(0) =>
+                {
+                    layout.push(StorageStream::Video);
+                    has_video = true;
+                }
+                Some("audio") => {
+                    let channels = stream["channels"]
+                        .as_u64()
+                        .filter(|count| *count > 0)
+                        .ok_or("Audio channel count is missing.")?;
+                    layout.push(StorageStream::Audio { channels });
+                }
+                _ => return Err(unsupported.into()),
+            }
+        }
+        if !has_video {
+            return Err(unsupported.into());
+        }
+        Ok(Self(layout))
+    }
+
+    pub fn validate_output(&self, encoded: &Self) -> Result<(), String> {
+        if self != encoded {
+            return Err("The re-encoded recording changed its stream layout.".into());
+        }
+        Ok(())
+    }
+}
+
 /// Whole-file single-pass re-encode to a bitrate budget: video per device
 /// (VBV-capped), all audio streams kept and re-encoded to AAC. Used for the
 /// upload-size and local-shrink paths; unlike exports there is no trim window
@@ -287,6 +340,7 @@ pub fn reencode_container(path: &std::path::Path) -> Option<&'static str> {
 pub fn build_size_reencode_args(
     source: &str,
     output: &str,
+    _streams: &StorageStreams,
     video_kbps: u32,
     audio_kbps: u32,
     device: &crate::export::ExportDevice,
@@ -295,7 +349,9 @@ pub fn build_size_reencode_args(
     args.extend(device.global_args());
     args.extend(device.input_args());
     args.extend(["-i".into(), source.into()]);
-    args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "0:a?".into()]);
+    // Explicitly map the complete, preflighted stream layout. If the file
+    // changes and adds an unsupported stream, let FFmpeg fail instead of dropping it.
+    args.extend(["-map".into(), "0".into()]);
     if let Some(suffix) = device.filter_suffix() {
         args.extend(["-vf".to_string(), suffix.to_string()]);
     }
@@ -320,6 +376,41 @@ pub fn build_size_reencode_args(
 mod tests {
     use super::*;
     use std::path::Path;
+
+    fn storage_video() -> StorageStreams {
+        StorageStreams(vec![StorageStream::Video])
+    }
+
+    #[test]
+    fn storage_stream_inventory_refuses_unsupported_streams_and_detects_layout_changes() {
+        let video = serde_json::json!({"codec_type": "video", "disposition": {"attached_pic": 0}});
+        let audio = serde_json::json!({"codec_type": "audio", "channels": 2});
+        let probe = |streams| {
+            StorageStreams::from_probe(
+                &serde_json::to_vec(&serde_json::json!({"streams": streams})).unwrap(),
+            )
+        };
+        for extra in [
+            video.clone(),
+            serde_json::json!({"codec_type":"subtitle"}),
+            serde_json::json!({"codec_type":"data"}),
+            serde_json::json!({"codec_type":"attachment"}),
+        ] {
+            assert!(probe(vec![video.clone(), audio.clone(), extra]).is_err());
+        }
+        assert!(probe(vec![serde_json::json!({
+            "codec_type": "video", "disposition": {"attached_pic": 1}
+        })])
+        .is_err());
+        let supported = probe(vec![video.clone(), audio.clone()]).unwrap();
+        assert!(supported
+            .validate_output(&probe(vec![video.clone(), audio.clone()]).unwrap())
+            .is_ok());
+        assert!(supported
+            .validate_output(&probe(vec![audio, video]).unwrap())
+            .is_err());
+        assert!(supported.validate_output(&storage_video()).is_err());
+    }
 
     #[test]
     fn thumbnail_args_seek_before_input_and_single_frame() {
@@ -520,6 +611,7 @@ mod tests {
         let args = build_size_reencode_args(
             "/c/in.mp4",
             "/c/out.mp4",
+            &storage_video(),
             2500,
             128,
             &crate::export::ExportDevice::Vaapi,
@@ -542,6 +634,7 @@ mod tests {
         let args = build_size_reencode_args(
             "/c/in.mp4",
             "/c/out.mp4",
+            &storage_video(),
             2500,
             128,
             &crate::export::ExportDevice::Cpu,
@@ -558,14 +651,14 @@ mod tests {
         let args = build_size_reencode_args(
             "/c/in.mp4",
             "/c/out.mp4",
+            &storage_video(),
             2500,
             128,
             &crate::export::ExportDevice::Cpu,
         );
         let joined = args.join(" ");
         assert!(joined.contains("-i /c/in.mp4"));
-        assert!(joined.contains("-map 0:v:0"));
-        assert!(joined.contains("-map 0:a?"));
+        assert!(args.windows(2).any(|args| args == ["-map", "0"]));
         assert!(joined.contains("-b:a 128k"));
         assert!(joined.contains("2500k"));
         assert!(joined.ends_with("/c/out.mp4"));

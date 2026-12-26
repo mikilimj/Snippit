@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import type { ExportResolution } from "./exportOptions";
+import { Channel, invoke } from "@tauri-apps/api/core";
 
 export interface AudioTrack {
   index: number;
@@ -47,8 +48,12 @@ export function mediaUrl(endpoint: string | null, path: string): string | undefi
  * natively, returning its file path (spec §4.4). Cached by source + mtime; the
  * original is always used for export.
  */
-export function ensureProxy(path: string): Promise<string> {
-  return invoke<string>("ensure_proxy", { path });
+export function ensureProxy(path: string, generation: number): Promise<string> {
+  return invoke<string>("ensure_proxy", { path, generation });
+}
+
+export function advancePreviewSession(generation: number): Promise<void> {
+  return invoke("advance_preview_session", { generation });
 }
 
 /** A persisted library row (SQLite index). Mirrors Rust `library::ClipRow`. */
@@ -95,20 +100,28 @@ export function editClipFile(path: string, range: [number, number] | null): Prom
 }
 
 /** Remove a clip from the library index only (never deletes the source file). */
-export function removeFromLibrary(id: number): Promise<void> {
-  return invoke<void>("remove_from_library", { id });
+export function removeFromLibrary(id: number, missingPath?: string): Promise<void> {
+  return invoke<void>("remove_from_library", { id, missingPath });
 }
 
 /**
  * Delete a clip's source file from disk and drop it from the library index.
  * The UI owns the confirmation; this is the destructive half of "delete clip".
  */
-export function clipDeleteOriginal(path: string): Promise<string | null> {
+export type ClipDeleteCheck =
+  | { state: "missing" }
+  | { state: "present"; digest: string; original: string | null };
+
+export function clipDeleteOriginal(path: string): Promise<ClipDeleteCheck> {
   return invoke("clip_delete_original", { path });
 }
 
-export function deleteClipFile(id: number, path: string, original: string | null): Promise<void> {
-  return invoke<void>("delete_clip_file", { id, path, original });
+export function deleteClipFile(
+  id: number,
+  path: string,
+  check: Extract<ClipDeleteCheck, { state: "present" }>,
+): Promise<void> {
+  return invoke<void>("delete_clip_file", { id, path, original: check.original, digest: check.digest });
 }
 
 /**
@@ -213,8 +226,8 @@ export function prepareAudioTracks(path: string, streamIndices: number[]): Promi
   return invoke("prepare_audio_tracks", { path, streamIndices });
 }
 
-export function evictPreview(path: string): Promise<void> {
-  return invoke("evict_preview", { path });
+export function evictPreview(path: string, generation: number): Promise<void> {
+  return invoke("evict_preview", { path, generation });
 }
 
 /**
@@ -231,8 +244,8 @@ export function audioChunk(path: string, start: number, dur: number): Promise<Ar
  * the <video> once Web Audio owns playback so the element's pipeline stops
  * registering its own (muted) audio stream with the OS mixer.
  */
-export function prepareVideoOnly(path: string): Promise<string> {
-  return invoke<string>("prepare_video_only", { path });
+export function prepareVideoOnly(path: string, generation: number): Promise<string> {
+  return invoke<string>("prepare_video_only", { path, generation });
 }
 
 /** Fast = stream-copy (near-instant); Compatible = H.264/AAC re-encode (universal). */
@@ -273,6 +286,7 @@ export function exportCompressed(
   output: string,
   trackConfigs: TrackConfig[],
   targetMb: number,
+  resolution: ExportResolution = "original",
 ): Promise<ExportResult> {
   return invoke<ExportResult>("export_compressed", {
     source,
@@ -281,6 +295,7 @@ export function exportCompressed(
     output,
     trackConfigs,
     targetMb,
+    resolution,
   });
 }
 
@@ -309,8 +324,9 @@ export function exportSequence(
   music: MusicOverlay | null,
   output: string,
   targetMb: number | null,
+  resolution: ExportResolution = "original",
 ): Promise<ExportResult> {
-  return invoke<ExportResult>("export_sequence", { segments, music, output, targetMb });
+  return invoke<ExportResult>("export_sequence", { segments, music, output, targetMb, resolution });
 }
 
 /** One export encode device (CPU or a probed hardware encoder). */
@@ -482,14 +498,40 @@ export function storageScanDiff(): Promise<SyncDiffResult> {
   return invoke<SyncDiffResult>("storage_scan_diff");
 }
 
-export interface RemoteImportReport {
-  imported: number;
-  failed: [string, string][];
-  metadataWarning: string | null;
+export interface StorageSelectionProgress {
+  checked: number;
+  completed: number;
 }
 
-export function storageImportClips(relNames: string[]): Promise<RemoteImportReport> {
-  return invoke<RemoteImportReport>("storage_import_clips", { relNames });
+export interface StorageSelectionReport {
+  completed: string[];
+  failed: [string, string][];
+  warnings: string[];
+  stopped: string | null;
+}
+
+function storageSelection(
+  command: "storage_import_clips" | "storage_upload_selected",
+  relNames: string[],
+  jobId: string,
+  onProgress: (progress: StorageSelectionProgress) => void,
+  replaceNames: string[] = [],
+): Promise<StorageSelectionReport> {
+  const progress = new Channel<StorageSelectionProgress>();
+  progress.onmessage = onProgress;
+  return invoke<StorageSelectionReport>(command, { relNames, jobId, progress, replaceNames });
+}
+
+export function storageImportClips(
+  relNames: string[],
+  jobId: string,
+  onProgress: (progress: StorageSelectionProgress) => void,
+): Promise<StorageSelectionReport> {
+  return storageSelection("storage_import_clips", relNames, jobId, onProgress);
+}
+
+export function storageCancelSelection(jobId: string): Promise<void> {
+  return invoke<void>("storage_cancel_selection", { jobId });
 }
 
 export function storageDeleteRemote(relName: string): Promise<void> {
@@ -504,8 +546,13 @@ export function storageSyncedRelNames(): Promise<string[]> {
   return invoke<string[]>("storage_synced_rel_names");
 }
 
-export function storageUploadSelected(relNames: string[]): Promise<{ queued: number; alreadyActive: number }> {
-  return invoke("storage_upload_selected", { relNames });
+export function storageUploadSelected(
+  relNames: string[],
+  jobId: string,
+  onProgress: (progress: StorageSelectionProgress) => void,
+  replaceNames: string[],
+): Promise<StorageSelectionReport> {
+  return storageSelection("storage_upload_selected", relNames, jobId, onProgress, replaceNames);
 }
 
 export function syncNow(): Promise<void> {

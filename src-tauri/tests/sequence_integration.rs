@@ -1,9 +1,9 @@
-use std::process::Command;
+mod support;
 
 use snippit_lib::export::{build_sequence_args, ExportDevice, MusicOverlay, Segment, TrackConfig};
 
 fn gen_clip(path: &str, size: &str, freq: u32) {
-    let ok = Command::new("ffmpeg")
+    let ok = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -48,7 +48,7 @@ fn stitches_two_clips_with_looped_music() {
     gen_clip(a_s, "320x240", 440);
     gen_clip(b_s, "640x480", 660);
     // A 1s music bed so looping to the 4s sequence length is exercised.
-    let mgen = Command::new("ffmpeg")
+    let mgen = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -68,13 +68,13 @@ fn stitches_two_clips_with_looped_music() {
             input: a_s.into(),
             in_secs: 0.0,
             out_secs: 2.0,
-            tracks: vec![],
+            tracks: None,
         },
         Segment {
             input: b_s.into(),
             in_secs: 0.0,
             out_secs: 2.0,
-            tracks: vec![],
+            tracks: None,
         },
     ];
     let overlay = MusicOverlay {
@@ -92,7 +92,7 @@ fn stitches_two_clips_with_looped_music() {
         None,
     );
 
-    let run = Command::new("ffmpeg")
+    let run = support::sidecar("ffmpeg")
         .args(args)
         .status()
         .expect("ffmpeg runs");
@@ -102,7 +102,7 @@ fn stitches_two_clips_with_looped_music() {
     assert_eq!(&bytes[4..8], b"ftyp", "not an MP4");
 
     // ~4s (2 + 2), one video + one audio stream at the target height.
-    let probe = Command::new("ffprobe")
+    let probe = support::sidecar("ffprobe")
         .args([
             "-v",
             "error",
@@ -143,7 +143,7 @@ fn sequence_mixes_all_enabled_audio_tracks_of_a_segment() {
     let _ = std::fs::remove_file(&out);
 
     // Stream 0 video, stream 1 silent audio, stream 2 a 880 Hz tone.
-    let gen = Command::new("ffmpeg")
+    let gen = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -182,7 +182,7 @@ fn sequence_mixes_all_enabled_audio_tracks_of_a_segment() {
         input: src_s.into(),
         in_secs: 0.0,
         out_secs: 2.0,
-        tracks: vec![
+        tracks: Some(vec![
             TrackConfig {
                 stream_index: 1,
                 enabled: true,
@@ -193,10 +193,10 @@ fn sequence_mixes_all_enabled_audio_tracks_of_a_segment() {
                 enabled: true,
                 volume: 1.0,
             },
-        ],
+        ]),
     }];
     let args = build_sequence_args(&segments, 320, 240, None, out_s, &ExportDevice::Cpu, None);
-    let run = Command::new("ffmpeg")
+    let run = support::sidecar("ffmpeg")
         .args(args)
         .status()
         .expect("ffmpeg runs");
@@ -204,7 +204,7 @@ fn sequence_mixes_all_enabled_audio_tracks_of_a_segment() {
 
     // Output must have exactly one audio stream, and it must carry the tone —
     // the old mapping would have exported the silent track instead.
-    let probe = Command::new("ffmpeg")
+    let probe = support::sidecar("ffmpeg")
         .args([
             "-i",
             out_s,

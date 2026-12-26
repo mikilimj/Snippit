@@ -5,15 +5,10 @@
 //! lib.rs where the AppHandle is available.
 
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{io::Write, path::Path};
 
 pub const REMOTE_NAME: &str = "snippit";
-
-#[derive(Debug, Clone)]
-pub enum SftpAuth {
-    Password(String),
-    KeyFile(String),
-}
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,32 +32,71 @@ pub fn base_args(config_path: &Path) -> Vec<String> {
     ]
 }
 
-pub fn create_sftp_args(
+pub(crate) fn create_sftp_args(
     config_path: &Path,
     host: &str,
     port: u16,
     user: &str,
-    auth: &SftpAuth,
+    key_file: Option<&str>,
 ) -> Vec<String> {
     let mut args = base_args(config_path);
-    args.extend(["config".into(), "create".into()]);
-    // --obscure belongs to `config create`; before the subcommand rclone would
-    // parse it as a value-taking global flag and swallow "config".
-    if matches!(auth, SftpAuth::Password(_)) {
-        args.push("--obscure".into());
-    }
     args.extend([
+        "config".into(),
+        "create".into(),
+        "--no-output".into(),
         REMOTE_NAME.into(),
         "sftp".into(),
         format!("host={host}"),
         format!("port={port}"),
         format!("user={user}"),
     ]);
-    match auth {
-        SftpAuth::Password(p) => args.push(format!("pass={p}")),
-        SftpAuth::KeyFile(k) => args.push(format!("key_file={k}")),
+    if let Some(key_file) = key_file {
+        args.push(format!("key_file={key_file}"));
     }
     args
+}
+
+pub(crate) fn obscure_password_args(config_path: &Path) -> Vec<String> {
+    let mut args = base_args(config_path);
+    args.extend(["obscure".into(), "-".into()]);
+    args
+}
+
+pub(crate) fn sftp_password_input(password: &str) -> Result<Vec<u8>, String> {
+    if password.is_empty() || password.contains(['\n', '\r', '\0']) {
+        return Err("SFTP password must fit on one line.".into());
+    }
+    let mut input = password.as_bytes().to_vec();
+    input.push(b'\n');
+    Ok(input)
+}
+
+pub(crate) fn save_sftp_config(
+    staged: &Path,
+    target: &Path,
+    obscured: Option<&str>,
+) -> Result<(), String> {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(staged)
+        .map_err(|_| "Could not open the staged storage configuration.")?;
+    if let Some(value) = obscured {
+        // The freshly generated config contains only the [snippit] section.
+        if value.len() <= 22
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return Err("Could not prepare the storage password.".into());
+        }
+        writeln!(file, "\npass = {value}")
+            .map_err(|_| "Could not write the staged storage configuration.")?;
+    }
+    file.sync_all()
+        .map_err(|_| "Could not save the staged storage configuration.")?;
+    drop(file);
+    std::fs::rename(staged, target)
+        .map_err(|_| "Could not install the storage configuration.".into())
 }
 
 /// `provider` is an rclone backend name: "dropbox" or "drive". Running this
@@ -143,6 +177,21 @@ pub(crate) fn reconciliation_listing_args(
     for &kind in reconciliation_hash_types(provider) {
         args.extend(["--hash-type".into(), kind.into()]);
     }
+    args
+}
+
+pub(crate) fn recording_stat_args(config_path: &Path, file: &str, provider: &str) -> Vec<String> {
+    let mut args = base_args(config_path);
+    args.extend(["lsjson".into(), "--stat".into(), file.into()]);
+    for &kind in reconciliation_hash_types(provider) {
+        args.extend(["--hash-type".into(), kind.into()]);
+    }
+    args
+}
+
+pub(crate) fn checksum_args(config_path: &Path, file: &str, kind: &str) -> Vec<String> {
+    let mut args = base_args(config_path);
+    args.extend(["hashsum".into(), kind.into(), file.into()]);
     args
 }
 
@@ -296,6 +345,34 @@ pub fn copyto_args(config_path: &Path, local: &str, remote: &str) -> Vec<String>
     args
 }
 
+pub(crate) fn new_recording_args(config_path: &Path, local: &str, remote: &str) -> Vec<String> {
+    let mut args = copyto_args(config_path, local, remote);
+    args.push("--ignore-existing".into());
+    args
+}
+
+/// A separate namespace keeps old flat names available only as a read fallback.
+pub(crate) fn thumbnail_path(relative: &str) -> String {
+    format!(
+        "Thumbnails/by-path-v1/{:x}.jpg",
+        Sha256::digest(relative.as_bytes())
+    )
+}
+
+pub(crate) fn legacy_thumbnail_path(relative: &str) -> String {
+    let file = relative.rsplit('/').next().unwrap_or(relative);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    format!("Thumbnails/{stem}.jpg")
+}
+
+pub(crate) fn thumbnail_cache_name(identity: &str, relative: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update((identity.len() as u64).to_le_bytes());
+    hash.update(identity.as_bytes());
+    hash.update(relative.as_bytes());
+    format!("{:x}.jpg", hash.finalize())
+}
+
 pub fn download_args(config_path: &Path, remote: &str, local: &str) -> Vec<String> {
     let mut args = base_args(config_path);
     args.extend(["copyto".into(), remote.into(), local.into()]);
@@ -322,6 +399,74 @@ pub(crate) struct LsJsonEntry {
     pub(crate) hashes: std::collections::HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordingRevision {
+    pub(crate) kind: &'static str,
+    pub(crate) digest: String,
+}
+
+impl RecordingRevision {
+    pub(crate) fn key(&self) -> String {
+        format!("{}:{}", self.kind, self.digest)
+    }
+
+    pub(crate) fn matches_checksum(&self, output: &str) -> bool {
+        output
+            .split_whitespace()
+            .next()
+            .is_some_and(|checksum| self.digest.eq_ignore_ascii_case(checksum))
+    }
+}
+
+impl LsJsonEntry {
+    pub(crate) fn revision(&self, provider: &str) -> Option<RecordingRevision> {
+        let (kind, digest) = self.checksum(provider)?;
+        Some(RecordingRevision {
+            kind,
+            digest: digest.to_ascii_lowercase(),
+        })
+    }
+
+    pub(crate) fn as_remote_file(&self) -> RemoteFile {
+        RemoteFile {
+            path: self.path.clone(),
+            size: self.size.max(0) as u64,
+            mod_time: rfc3339_to_unix(&self.mod_time),
+        }
+    }
+
+    fn checksum(&self, provider: &str) -> Option<(&'static str, &str)> {
+        if self.is_dir || self.size < 0 {
+            return None;
+        }
+        for &hash_type in reconciliation_hash_types(provider) {
+            let (name, len) = match hash_type {
+                "sha1" => ("SHA-1", 40),
+                "md5" => ("MD5", 32),
+                "dropbox" => ("DropboxHash", 64),
+                _ => continue,
+            };
+            if let Some((_, value)) = self.hashes.iter().find(|(kind, value)| {
+                (kind.eq_ignore_ascii_case(hash_type) || kind.eq_ignore_ascii_case(name))
+                    && value.len() == len
+                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) {
+                return Some((hash_type, value));
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn recording_stat(json: &str) -> Result<LsJsonEntry, String> {
+    let entry: LsJsonEntry =
+        serde_json::from_str(json).map_err(|_| "The server recording could not be verified.")?;
+    if entry.is_dir || entry.size < 0 {
+        return Err("The server path does not identify a regular recording.".into());
+    }
+    Ok(entry)
+}
+
 pub(crate) fn reconciliation_checksum<'a>(
     provider: &str,
     rel: &str,
@@ -334,22 +479,7 @@ pub(crate) fn reconciliation_checksum<'a>(
     if entry.path != rel || u64::try_from(entry.size).ok() != Some(size) {
         return None;
     }
-    for &hash_type in reconciliation_hash_types(provider) {
-        let (name, len) = match hash_type {
-            "sha1" => ("SHA-1", 40),
-            "md5" => ("MD5", 32),
-            "dropbox" => ("DropboxHash", 64),
-            _ => continue,
-        };
-        if let Some((_, value)) = entry.hashes.iter().find(|(kind, value)| {
-            (kind.eq_ignore_ascii_case(hash_type) || kind.eq_ignore_ascii_case(name))
-                && value.len() == len
-                && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
-            return Some((hash_type, value));
-        }
-    }
-    None
+    entry.checksum(provider)
 }
 
 pub(crate) fn file_listing(json: &str) -> Result<Vec<LsJsonEntry>, String> {
@@ -363,12 +493,8 @@ pub(crate) fn file_listing(json: &str) -> Result<Vec<LsJsonEntry>, String> {
 /// and offsets after the seconds field are ignored) to avoid a chrono dep.
 pub fn parse_lsjson(json: &str) -> Result<Vec<RemoteFile>, String> {
     Ok(file_listing(json)?
-        .into_iter()
-        .map(|e| RemoteFile {
-            path: e.path,
-            size: e.size.max(0) as u64,
-            mod_time: rfc3339_to_unix(&e.mod_time),
-        })
+        .iter()
+        .map(LsJsonEntry::as_remote_file)
         .collect())
 }
 
@@ -579,23 +705,54 @@ mod tests {
     }
 
     #[test]
-    fn create_sftp_args_with_password_obscures_it() {
-        let args = create_sftp_args(
-            cfg(),
-            "nas.local",
-            22,
-            "milosz",
-            &SftpAuth::Password("s3cret".into()),
-        );
-        let joined = args.join(" ");
-        // --obscure is a `config create` flag, not a global one: placed before
-        // the subcommand, rclone consumes "config" as its value and fails with
-        // `unknown command "create"`.
-        assert!(joined.contains("config create --obscure snippit sftp"));
-        assert!(joined.contains("host=nas.local"));
-        assert!(joined.contains("port=22"));
-        assert!(joined.contains("user=milosz"));
-        assert!(joined.contains("pass=s3cret"));
+    fn sftp_password_enters_rclone_over_stdin_and_only_obscured_config_is_saved() {
+        use std::process::{Command, Stdio};
+
+        let stage =
+            crate::reversible_trim::StagingDir::new(&std::env::temp_dir().join("sftp-config-test"))
+                .unwrap();
+        let temporary = stage.path().join("staged.conf");
+        let config = stage.path().join("rclone.conf");
+        let exe = crate::sync::test_sidecar("snippit-rclone");
+        let dummy = "dummy-sftp-password-marker";
+        let create = create_sftp_args(&temporary, "127.0.0.1", 1, "fixture", None);
+        let obscure = obscure_password_args(&temporary);
+        assert!(create
+            .iter()
+            .chain(&obscure)
+            .all(|arg| !arg.contains(dummy)));
+        let result = Command::new(&exe).args(create).output().unwrap();
+        assert!(result.status.success());
+        assert!(result.stdout.is_empty());
+        let mut child = Command::new(&exe)
+            .args(obscure)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&sftp_password_input(dummy).unwrap())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        let output = std::str::from_utf8(&result.stdout).unwrap().trim();
+        assert!(!output.contains(dummy));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains(dummy));
+        save_sftp_config(&temporary, &config, Some(output)).unwrap();
+        let result = Command::new(exe)
+            .args(base_args(&config))
+            .args(["config", "dump"])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let parsed: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(parsed["snippit"]["pass"], output);
+        assert_eq!(parsed["snippit"]["host"], "127.0.0.1");
+        assert!(sftp_password_input("invalid\nsecond line").is_err());
     }
 
     #[test]
@@ -604,13 +761,80 @@ mod tests {
             cfg(),
             "nas.local",
             2222,
-            "milosz",
-            &SftpAuth::KeyFile("/home/m/.ssh/id_ed25519".into()),
+            "fixture",
+            Some("/home/example/.ssh/id_ed25519"),
         );
         let joined = args.join(" ");
-        assert!(joined.contains("key_file=/home/m/.ssh/id_ed25519"));
+        assert!(joined.contains("key_file=/home/example/.ssh/id_ed25519"));
         assert!(!joined.contains("pass="));
-        assert!(!joined.contains("--obscure"));
+    }
+
+    #[test]
+    fn thumbnail_keys_include_folders_extensions_and_cache_accounts() {
+        let rel = "Monday/001.mp4";
+        assert_ne!(thumbnail_path(rel), thumbnail_path("Tuesday/001.mp4"));
+        assert_ne!(thumbnail_path(rel), thumbnail_path("Monday/001.mkv"));
+        assert_eq!(
+            legacy_thumbnail_path(rel),
+            legacy_thumbnail_path("Tuesday/001.mkv")
+        );
+        assert_ne!(
+            thumbnail_cache_name("a", rel),
+            thumbnail_cache_name("b", rel)
+        );
+        assert_ne!(
+            thumbnail_cache_name("a", rel),
+            thumbnail_cache_name("a", "Tuesday/001.mp4")
+        );
+    }
+
+    #[test]
+    fn thumbnail_deletion_keeps_other_folders_and_legacy_fallback_intact() {
+        use std::{fs, process::Command};
+
+        let stage = crate::reversible_trim::StagingDir::new(
+            &std::env::temp_dir().join("remote-thumbnail-test"),
+        )
+        .unwrap();
+        let config = stage.path().join("rclone.conf");
+        let server = stage.path().join("server");
+        let source = stage.path().join("thumbnail.jpg");
+        fs::write(&config, "[snippit]\ntype = local\n").unwrap();
+        fs::write(&source, b"fixture image").unwrap();
+        let recording = "Monday/001.mp4";
+        let other_recording = "Tuesday/001.mkv";
+        let remote = |name| format!("snippit:{}/{name}", server.display());
+        let path = thumbnail_path(recording);
+        let other = thumbnail_path(other_recording);
+        let legacy = legacy_thumbnail_path(recording);
+        let run = |args: Vec<String>| {
+            let result = Command::new(crate::sync::test_sidecar("snippit-rclone"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        };
+        for thumbnail in [&path, &other, &legacy] {
+            run(copyto_args(
+                &config,
+                source.to_str().unwrap(),
+                &remote(thumbnail),
+            ));
+        }
+        run(deletefile_args(&config, &remote(&path)));
+        assert!(!server.join(&path).exists());
+        assert!(server.join(&other).is_file());
+        let restored = stage.path().join("legacy.jpg");
+        run(download_args(
+            &config,
+            &remote(&legacy),
+            restored.to_str().unwrap(),
+        ));
+        assert_eq!(fs::read(restored).unwrap(), b"fixture image");
     }
 
     #[test]

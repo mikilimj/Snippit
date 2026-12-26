@@ -675,7 +675,7 @@ video {
 }
 
 .export-size-label {
-  flex: 0 0 6ch;
+  flex: 0 0 10ch;
   font-size: var(--fs-small);
   color: var(--text-secondary);
 }

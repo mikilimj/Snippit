@@ -4,6 +4,7 @@ import type { TrackConfig } from "./api";
 export const TARGET_SIZE_PRESETS = [8, 10, 25, 50, 100] as const;
 
 export type SizeSelection = "original" | "custom" | `${(typeof TARGET_SIZE_PRESETS)[number]}`;
+export type ExportResolution = "original" | "half";
 
 /**
  * Map the export dialog's size selection to a target in MB.

@@ -9,6 +9,104 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc::Sender, Mutex};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IntakeKind {
+    Scan,
+    Manual,
+    Live,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IntakeRequest {
+    pub(crate) kind: IntakeKind,
+    pub(crate) version: i64,
+}
+
+struct Ingesting {
+    observed: i64,
+    pending: Option<IntakeRequest>,
+}
+
+/// One active worker per path, with an atomic handoff to the newest follow-up.
+#[derive(Default)]
+pub(crate) struct Intake(Mutex<HashMap<PathBuf, Ingesting>>);
+
+impl Intake {
+    pub(crate) fn begin(&self, path: &Path, request: IntakeRequest) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.0.lock().unwrap().entry(path.to_owned()) {
+            Entry::Vacant(slot) => {
+                slot.insert(Ingesting {
+                    observed: request.version,
+                    pending: None,
+                });
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                let active = slot.get_mut();
+                if request.version != active.observed {
+                    active.pending = Some(request);
+                }
+                false
+            }
+        }
+    }
+
+    pub(crate) fn observe(&self, path: &Path, version: i64) {
+        if let Some(active) = self.0.lock().unwrap().get_mut(path) {
+            active.observed = version;
+        }
+    }
+
+    pub(crate) fn finish(
+        &self,
+        path: &Path,
+        kind: IntakeKind,
+        current: impl FnOnce() -> Option<i64>,
+    ) -> Option<IntakeRequest> {
+        let mut files = self.0.lock().unwrap();
+        let active = files.get_mut(path)?;
+        if let Some(version) = current().filter(|version| *version != active.observed) {
+            let kind = active
+                .pending
+                .take()
+                .filter(|pending| pending.version == version)
+                .map_or(kind, |pending| pending.kind);
+            active.observed = version;
+            return Some(IntakeRequest { kind, version });
+        }
+        files.remove(path);
+        None
+    }
+}
+
+/// Keep a single sync planning task and preserve one request during a scan.
+#[derive(Default)]
+pub(crate) struct ScanRequests(Mutex<Option<bool>>);
+
+impl ScanRequests {
+    pub(crate) fn request(&self) -> bool {
+        let mut pending = self.0.lock().unwrap();
+        let begin = pending.is_none();
+        *pending = Some(true);
+        begin
+    }
+
+    pub(crate) fn started(&self) {
+        *self.0.lock().unwrap() = Some(false);
+    }
+
+    pub(crate) fn finish(&self) -> bool {
+        let mut pending = self.0.lock().unwrap();
+        if *pending == Some(true) {
+            true
+        } else {
+            *pending = None;
+            false
+        }
+    }
+}
+
 /// Separate native watches keep removing a folder from affecting any other
 /// recursively watched folder that contains it or lives inside it.
 #[derive(Default)]
@@ -185,6 +283,62 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn final_append_hands_off_to_one_new_ingest_after_probe() {
+        use std::io::Write;
+        let dir = temp_subdir("intake_append");
+        let file = dir.join("a.mp4");
+        fs::write(&file, b"start").unwrap();
+        let version = || file.metadata().ok().map(|meta| meta.len() as i64);
+        let intake = Intake::default();
+        let scan = IntakeRequest {
+            kind: IntakeKind::Scan,
+            version: version().unwrap(),
+        };
+        assert!(intake.begin(&file, scan));
+        intake.observe(&file, scan.version);
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b" end")
+            .unwrap();
+        let event = IntakeRequest {
+            kind: IntakeKind::Live,
+            version: version().unwrap(),
+        };
+        for _ in 0..500 {
+            assert!(!intake.begin(&file, event));
+        }
+        let retry = intake.finish(&file, scan.kind, version).unwrap();
+        assert_eq!(retry.version, scan.version + 4);
+        assert!(retry.kind == IntakeKind::Live);
+        assert!(!intake.begin(&file, event));
+        intake.observe(&file, retry.version);
+        assert!(intake.finish(&file, retry.kind, version).is_none());
+        assert!(intake.begin(&file, event));
+        assert!(intake.finish(&file, event.kind, version).is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sync_scan_burst_performs_at_most_one_trailing_pass() {
+        let requests = ScanRequests::default();
+        assert!(requests.request());
+        for _ in 0..500 {
+            assert!(!requests.request());
+        }
+        requests.started();
+        for _ in 0..500 {
+            assert!(!requests.request());
+        }
+        assert!(requests.finish());
+        requests.started();
+        assert!(!requests.finish());
+        assert!(requests.request());
     }
 
     #[test]

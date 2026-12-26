@@ -261,8 +261,14 @@ pub fn write_settings(root: &Path, settings: &SetupSettings) -> Result<(), Strin
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
     // Readers (including sync) should only see complete settings documents.
     let pending = root.join(format!(".settings-{}.tmp", uuid::Uuid::new_v4()));
-    let result =
-        fs::write(&pending, json).and_then(|_| fs::rename(&pending, root.join("settings.json")));
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = fs::File::create_new(&pending)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        crate::reversible_trim::replace_settings_file(&pending, &root.join("settings.json"))
+    })();
     if result.is_err() {
         let _ = fs::remove_file(pending);
     }

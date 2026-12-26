@@ -4,7 +4,7 @@
 //! Run manually on a GPU machine with:
 //!   cargo test --test vaapi_smoke -- --ignored
 
-use std::process::Command;
+mod support;
 
 use snippit_lib::export::{
     build_sequence_args, build_trim_compatible_args, ExportDevice, MusicOverlay, Segment,
@@ -14,7 +14,7 @@ use snippit_lib::export::{
 /// Stream 0 video, stream 1 silent audio, stream 2 a tone — the layout that
 /// reproduced the "only the first track exports" bug.
 fn gen_two_track_clip(path: &str) {
-    let ok = Command::new("ffmpeg")
+    let ok = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -51,7 +51,7 @@ fn gen_two_track_clip(path: &str) {
 }
 
 fn assert_h264_output(path: &str) {
-    let probe = Command::new("ffprobe")
+    let probe = support::sidecar("ffprobe")
         .args([
             "-v",
             "error",
@@ -93,7 +93,7 @@ fn vaapi_compatible_trim_with_amix_encodes() {
         },
     ];
     let args = build_trim_compatible_args(src_s, 0.0, 2.0, out_s, &tracks, &ExportDevice::Vaapi);
-    let run = Command::new("ffmpeg")
+    let run = support::sidecar("ffmpeg")
         .args(&args)
         .output()
         .expect("ffmpeg runs");
@@ -125,7 +125,7 @@ fn vaapi_sequence_with_target_size_encodes() {
     );
     gen_two_track_clip(src_s);
     let _ = std::fs::remove_file(&out);
-    let mgen = Command::new("ffmpeg")
+    let mgen = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -145,7 +145,7 @@ fn vaapi_sequence_with_target_size_encodes() {
             input: src_s.into(),
             in_secs: 0.0,
             out_secs: 2.0,
-            tracks: vec![
+            tracks: Some(vec![
                 TrackConfig {
                     stream_index: 1,
                     enabled: true,
@@ -156,13 +156,13 @@ fn vaapi_sequence_with_target_size_encodes() {
                     enabled: true,
                     volume: 1.0,
                 },
-            ],
+            ]),
         },
         Segment {
             input: src_s.into(),
             in_secs: 0.0,
             out_secs: 1.0,
-            tracks: vec![
+            tracks: Some(vec![
                 TrackConfig {
                     stream_index: 1,
                     enabled: false,
@@ -173,7 +173,7 @@ fn vaapi_sequence_with_target_size_encodes() {
                     enabled: false,
                     volume: 1.0,
                 },
-            ],
+            ]),
         },
     ];
     let overlay = MusicOverlay {
@@ -199,7 +199,7 @@ fn vaapi_sequence_with_target_size_encodes() {
         &ExportDevice::Vaapi,
         Some(&target),
     );
-    let run = Command::new("ffmpeg")
+    let run = support::sidecar("ffmpeg")
         .args(&args)
         .output()
         .expect("ffmpeg runs");

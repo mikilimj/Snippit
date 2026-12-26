@@ -7,14 +7,16 @@ mod media_server;
 pub mod probe;
 pub mod relocate;
 pub mod remote;
+mod remote_restore;
 mod reversible_trim;
 pub mod setup;
 pub mod sync;
 pub mod watcher;
 
 use export::{
-    build_compress_pass_args, build_sequence_args, build_trim_args, build_trim_compatible_args,
-    compute_target_bitrates, parse_progress_line, validate_trim, ExportDevice, MusicOverlay,
+    build_compress_pass_args_at_resolution, build_sequence_args, build_trim_args,
+    build_trim_compatible_args, compute_export_bitrates, compute_target_bitrates,
+    parse_progress_line, validate_trim, ExportDevice, ExportResolution, MusicOverlay, RunOutcome,
     Segment, SequenceTarget, TrackConfig,
 };
 use media::PreviewKind;
@@ -102,24 +104,7 @@ fn device_candidates() -> Vec<ExportDevice> {
 /// reliable signal is a functional probe: encode a frame of black into the null
 /// muxer and see whether ffmpeg exits cleanly.
 async fn probe_device(app: &tauri::AppHandle, device: ExportDevice) -> bool {
-    let mut args: Vec<String> = vec!["-v".into(), "error".into()];
-    args.extend(device.global_args());
-    args.extend([
-        "-f".to_string(),
-        "lavfi".to_string(),
-        "-i".to_string(),
-        "color=black:s=128x128:d=0.1".to_string(),
-    ]);
-    if let Some(suffix) = device.filter_suffix() {
-        args.extend(["-vf".to_string(), suffix.to_string()]);
-    }
-    args.extend([
-        "-c:v".to_string(),
-        device.encoder().to_string(),
-        "-f".to_string(),
-        "null".to_string(),
-        "-".to_string(),
-    ]);
+    let args = export::build_device_probe_args(device);
     let Ok(cmd) = app.shell().sidecar("ffmpeg") else {
         return false;
     };
@@ -187,6 +172,16 @@ fn current_export_device(app: &tauri::AppHandle) -> ExportDevice {
 /// Runs ffprobe on a path and parses its metadata. Shared by the `probe_clip`
 /// command and the background auto-import path.
 async fn probe_path(app: &tauri::AppHandle, path: &str) -> Result<ClipMeta, String> {
+    let json = probe_streams(app, path).await?;
+    let mut meta = parse_ffprobe_json(&String::from_utf8_lossy(&json))?;
+    // Cheap, and the library needs it to order clips whose container carries no
+    // capture time. `file_mtime_unix` yields 0 when the stat fails; store `None`
+    // instead so an unreadable file sorts last rather than pretending to be 1970.
+    meta.file_mtime = Some(file_mtime_unix(Path::new(path))).filter(|t| *t > 0);
+    Ok(meta)
+}
+
+async fn probe_streams(app: &tauri::AppHandle, path: &str) -> Result<Vec<u8>, String> {
     let output = app
         .shell()
         .sidecar("ffprobe")
@@ -206,12 +201,7 @@ async fn probe_path(app: &tauri::AppHandle, path: &str) -> Result<ClipMeta, Stri
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).to_string());
     }
-    let mut meta = parse_ffprobe_json(&String::from_utf8_lossy(&output.stdout))?;
-    // Cheap, and the library needs it to order clips whose container carries no
-    // capture time. `file_mtime_unix` yields 0 when the stat fails; store `None`
-    // instead so an unreadable file sorts last rather than pretending to be 1970.
-    meta.file_mtime = Some(file_mtime_unix(Path::new(path))).filter(|t| *t > 0);
-    Ok(meta)
+    Ok(output.stdout)
 }
 
 #[tauri::command]
@@ -308,10 +298,73 @@ async fn prepare_preview(
 }
 
 #[tauri::command]
-async fn evict_preview(app: tauri::AppHandle, path: String) -> Result<(), String> {
+async fn advance_preview_session(app: tauri::AppHandle, generation: u64) -> Result<(), String> {
+    let released = app.state::<cache::CompletedPreviews>().advance(generation);
+    if !released.is_empty() {
+        tauri::async_runtime::spawn_blocking(move || {
+            for dir in released {
+                cache::prune_video_previews(&dir, cache::VIDEO_PREVIEW_BUDGET);
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn evict_preview(app: tauri::AppHandle, path: String, generation: u64) -> Result<(), String> {
     let slot = app.state::<PreviewProducers>().slot(Path::new(&path));
     let _build = slot.lock().await;
+    if !app
+        .state::<cache::CompletedPreviews>()
+        .is_current(generation)
+    {
+        return Err("The active preview changed.".into());
+    }
     app.state::<Arc<MediaAccess>>().evict_preview(&path)
+}
+
+async fn prepare_cached_video(
+    app: &tauri::AppHandle,
+    input: &Path,
+    target: &Path,
+    source: &str,
+    version: i64,
+    generation: u64,
+    kind: PreviewKind,
+    args: impl FnOnce(&str) -> Vec<String>,
+) -> Result<String, String> {
+    let previews = app.state::<cache::CompletedPreviews>();
+    if !previews.is_current(generation) {
+        return Err("The active preview changed.".into());
+    }
+    let dir = target
+        .parent()
+        .ok_or("The preview cache path is invalid.")?;
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let lease = cache::CompletedPreviews::prepare(target).map_err(|error| error.to_string())?;
+    prepare_preview(app, input, target, version, kind, args).await?;
+    let output = target.to_string_lossy().into_owned();
+    let active = previews.retain(generation, target, lease);
+    if active {
+        app.state::<Arc<MediaAccess>>().register_generated(
+            &output,
+            Some(source),
+            GeneratedKind::Video,
+        )?;
+    }
+    let dir = dir.to_owned();
+    tauri::async_runtime::spawn_blocking(move || {
+        cache::prune_video_previews(&dir, cache::VIDEO_PREVIEW_BUDGET);
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    if active && previews.is_current(generation) {
+        Ok(output)
+    } else {
+        Err("The active preview changed.".into())
+    }
 }
 
 #[derive(Serialize)]
@@ -424,30 +477,39 @@ async fn audio_chunk(
 /// pipeline for it, so the element stops registering a (muted) stream with the
 /// OS mixer and the app is left with exactly one — the AudioContext's.
 #[tauri::command]
-async fn prepare_video_only(app: tauri::AppHandle, path: String) -> Result<String, String> {
+async fn prepare_video_only(
+    app: tauri::AppHandle,
+    path: String,
+    generation: u64,
+) -> Result<String, String> {
+    advance_preview_session(app.clone(), generation).await?;
     let access = app.state::<Arc<MediaAccess>>();
     let (source, input) = access.video(&path).ok_or(MEDIA_ACCESS_DENIED)?;
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    // Cached beside the proxies when the library exists; temp dir otherwise.
     let cache = match setup::read_pointer_file(&config_dir) {
-        Some(root) => std::path::Path::new(&root).join("Cache").join("proxies"),
-        None => std::env::temp_dir(),
+        Some(root) => Path::new(&root).join("Cache").join("proxies"),
+        None => config_dir.join("preview-video-cache"),
     };
-    let _ = std::fs::create_dir_all(&cache);
+    // A compatible proxy can be the input of a remux. Keep it leased until
+    // FFmpeg finishes, including when a new clip opens during the build.
+    let _input_lease = if source != path {
+        Some(cache::CompletedPreviews::prepare(&input).map_err(|error| error.to_string())?)
+    } else {
+        None
+    };
     let version = preview_file_version(&input);
     let out = media::video_only_path(&cache, &path, version);
-    prepare_preview(
+    prepare_cached_video(
         &app,
         &input,
         &out,
+        &source,
         version,
+        generation,
         PreviewKind::VideoOnly,
         |output| media::build_video_only_args(&input.to_string_lossy(), output),
     )
-    .await?;
-    let out = out.to_string_lossy().into_owned();
-    access.register_generated(&out, Some(&source), GeneratedKind::Video)?;
-    Ok(out)
+    .await
 }
 
 /// The single in-flight export job: the spawned ffmpeg child (so it can be
@@ -585,10 +647,6 @@ impl VideoPublication {
 }
 
 /// Outcome of one ffmpeg run under progress/cancel supervision.
-enum RunOutcome {
-    Done,
-    Cancelled,
-}
 
 /// Runs one ffmpeg invocation via the sidecar, parsing its `-progress` stream and
 /// emitting `export-progress` events scaled into `[base, base + span]` of the
@@ -603,15 +661,6 @@ async fn run_ffmpeg_with_progress(
     base: f64,
     span: f64,
 ) -> Result<RunOutcome, String> {
-    // `-progress pipe:1` streams key=value status to stdout; `-nostats` silences
-    // the noisy default stderr meter.
-    let mut full = vec![
-        "-progress".to_string(),
-        "pipe:1".to_string(),
-        "-nostats".to_string(),
-    ];
-    full.extend(args);
-
     let job = app.state::<ExportJob>();
     let mut rx = {
         let mut running = job.child.lock().unwrap();
@@ -622,7 +671,7 @@ async fn run_ffmpeg_with_progress(
             .shell()
             .sidecar("ffmpeg")
             .map_err(|e| e.to_string())?
-            .args(full)
+            .args(export::with_progress_args(args))
             .spawn()
             .map_err(|e| e.to_string())?;
         *running = Some(child);
@@ -743,29 +792,19 @@ async fn export_compressed(
     output: String,
     track_configs: Vec<TrackConfig>,
     target_mb: f64,
+    resolution: Option<ExportResolution>,
 ) -> Result<ExportResult, String> {
     validate_trim(&source, &output, in_secs, out_secs)?;
-    let (video_kbps, audio_kbps) = compute_target_bitrates(target_mb, out_secs - in_secs)?;
+    let duration = out_secs - in_secs;
+    let resolution = resolution.unwrap_or_default();
+    let (video_kbps, audio_kbps) = compute_export_bitrates(target_mb, duration, resolution)?;
 
     let _job = app.state::<ExportJob>().slot.start()?;
     let staged = VideoPublication::new(&output, [Path::new(&source)])?;
-    let passlog_str = staged.passlog()?;
-    let duration = out_secs - in_secs;
+    let passlog = staged.passlog()?;
     let device = current_export_device(&app);
-
-    // On CPU, two passes map onto the overall bar as [0, 0.5] (analyze) and
-    // [0.5, 1.0] (encode); hardware encoders can't two-pass, so they run a single
-    // full-bar VBV-capped pass. Cancel/failure short-circuits, then the pass logs
-    // are cleaned up.
-    let passes: &[u8] = if device.supports_two_pass() {
-        &[1, 2]
-    } else {
-        &[2]
-    };
-    let span = 1.0 / passes.len() as f64;
-    let mut outcome: Result<RunOutcome, String> = Ok(RunOutcome::Done);
-    for (idx, &pass) in passes.iter().enumerate() {
-        let args = build_compress_pass_args(
+    let outcome = export::run_export_passes(device, true, |pass| {
+        let args = build_compress_pass_args_at_resolution(
             &source,
             in_secs,
             out_secs,
@@ -773,23 +812,15 @@ async fn export_compressed(
             &track_configs,
             video_kbps,
             audio_kbps,
-            pass,
-            &passlog_str,
+            pass.number,
+            &passlog,
             &device,
+            resolution,
         );
-        let phase = if pass == 1 {
-            "Analyzing"
-        } else {
-            "Compressing"
-        };
-        outcome =
-            run_ffmpeg_with_progress(&app, args, duration, phase, idx as f64 * span, span).await;
-        match &outcome {
-            Ok(RunOutcome::Done) => {}
-            _ => break, // cancelled or errored
-        }
-    }
-
+        let phase = pass.phase("Compressing");
+        run_ffmpeg_with_progress(&app, args, duration, phase, pass.base, pass.span)
+    })
+    .await;
     let warning = staged.publish(&app, outcome?).await?;
     Ok(ExportResult {
         path: output,
@@ -809,6 +840,7 @@ async fn export_sequence(
     music: Option<MusicOverlay>,
     output: String,
     target_mb: Option<f64>,
+    resolution: Option<ExportResolution>,
 ) -> Result<ExportResult, String> {
     if segments.is_empty() {
         return Err("Add at least one clip to the sequence first.".to_string());
@@ -841,42 +873,34 @@ async fn export_sequence(
     // The first segment sets the target frame; the rest are letterboxed to it.
     let first = probe_path(&app, &segments[0].input).await?;
     let device = current_export_device(&app);
+    let resolution = resolution
+        .filter(|_| target_mb.is_some())
+        .unwrap_or_default();
+    let (width, height) = resolution.dimensions(first.width, first.height);
     let bitrates = target_mb
-        .map(|mb| compute_target_bitrates(mb, total))
+        .map(|mb| compute_export_bitrates(mb, total, resolution))
         .transpose()?;
-    let passlog_str = staged.passlog()?;
-
-    // Quality mode is one pass; a size target adds a CPU analysis pass first.
-    let passes: &[u8] = match &bitrates {
-        Some(_) if device.supports_two_pass() => &[1, 2],
-        _ => &[2],
-    };
-    let span = 1.0 / passes.len() as f64;
-    let mut outcome: Result<RunOutcome, String> = Ok(RunOutcome::Done);
-    for (idx, &pass) in passes.iter().enumerate() {
+    let passlog = staged.passlog()?;
+    let outcome = export::run_export_passes(device, bitrates.is_some(), |pass| {
         let target = bitrates.map(|(video_kbps, audio_kbps)| SequenceTarget {
             video_kbps,
             audio_kbps,
-            pass,
-            passlog: passlog_str.clone(),
+            pass: pass.number,
+            passlog: passlog.clone(),
         });
         let args = build_sequence_args(
             &segments,
-            first.width,
-            first.height,
+            width,
+            height,
             music.as_ref(),
             &staged.output,
             &device,
             target.as_ref(),
         );
-        let phase = if pass == 1 { "Analyzing" } else { "Stitching" };
-        outcome = run_ffmpeg_with_progress(&app, args, total, phase, idx as f64 * span, span).await;
-        match &outcome {
-            Ok(RunOutcome::Done) => {}
-            _ => break, // cancelled or errored
-        }
-    }
-
+        let phase = pass.phase("Stitching");
+        run_ffmpeg_with_progress(&app, args, total, phase, pass.base, pass.span)
+    })
+    .await;
     let warning = staged.publish(&app, outcome?).await?;
     Ok(ExportResult {
         path: output,
@@ -997,7 +1021,6 @@ async fn relocate_watched_folder(
         let conn = open_library(&app2)?;
         let from = Path::new(&source);
         let to = Path::new(&dest);
-        let mut moved_paths = Vec::new();
         let fanout = if relocate::same_volume(from, to) {
             relocate::Fanout::Rename
         } else {
@@ -1010,28 +1033,19 @@ async fn relocate_watched_folder(
             fanout,
             &|| app2.state::<RelocateJob>().0.cancelled(),
             &mut |done, total, current| {
-                if let Ok(relative) = current.strip_prefix(to) {
-                    moved_paths.push((from.join(relative).to_string_lossy().into_owned(), current.to_string_lossy().into_owned()));
-                }
-                let _ = app2.emit("relocate-progress", ExportProgress {
-                    fraction: progress_fraction(done, total),
-                    phase: format!("Moving {}", current.file_name().and_then(|n| n.to_str()).unwrap_or("…")),
-                });
+                let _ = app2.emit(
+                    "relocate-progress",
+                    ExportProgress {
+                        fraction: progress_fraction(done, total),
+                        phase: format!(
+                            "Moving {}",
+                            current.file_name().and_then(|n| n.to_str()).unwrap_or("…")
+                        ),
+                    },
+                );
             },
         );
-        // A failed cleanup may follow a committed index update.
-        let pending = conn.prepare(
-            "SELECT source FROM move_files WHERE source_root = ?1 AND target_root = ?2 AND indexed = 1"
-        ).and_then(|mut stmt| {
-            let rows = stmt.query_map(rusqlite::params![source, dest], |row| row.get::<_, String>(0))?;
-            rows.collect::<Result<Vec<_>, _>>()
-        }).map_err(|e| e.to_string())?;
-        for old in pending {
-            let new = relocate::dest_for(Path::new(&old), from, to).to_string_lossy().into_owned();
-            moved_paths.push((old, new));
-        }
-        moved_paths.sort();
-        moved_paths.dedup();
+        let moved_paths = relocate::moved_paths(&conn, &source, &dest)?;
         let mut result = FolderMove {
             completed: matches!(&outcome, Ok(relocate::Outcome::Completed)),
             cancelled: matches!(&outcome, Ok(relocate::Outcome::Cancelled)),
@@ -1042,24 +1056,25 @@ async fn relocate_watched_folder(
             watcher_warning: None,
         };
         if result.completed {
-            match setup::update_settings(&root, |settings| {
-                if settings.source_folder.as_deref() != Some(&result.old_root) {
-                    return Err("The watched folder setting changed during the move.".into());
-                }
-                settings.source_folder = Some(result.new_root.clone());
-                Ok(())
-            }) {
-                Ok(_) => {
-                    let _ = conn.execute("DELETE FROM folder_moves WHERE source_root = ?1", [&result.old_root]);
-                }
-                Err(err) => {
+            match relocate::finalize_move(&conn, &root, &result.old_root) {
+                Ok(true) => {}
+                Ok(false) => {
                     result.completed = false;
-                    result.warning = Some(format!("Files moved, but the folder setting could not be saved: {err}"));
+                    result.warning =
+                        Some("The move is incomplete. Resume moving this folder.".into());
+                }
+                Err(error) => {
+                    result.completed = false;
+                    result.warning = Some(format!(
+                        "The move paused before switching the watch: {error}"
+                    ));
                 }
             }
         }
         Ok::<FolderMove, String>(result)
-    }).await.map_err(|e| e.to_string())??;
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if result.completed {
         app.state::<watcher::LiveWatchers>().clear();
         app.state::<WatchStarted>().0.store(false, Ordering::SeqCst);
@@ -1116,51 +1131,24 @@ async fn export_library(
         let live_settings = root_path.join("settings.json");
         let target = Publication::new(&dest_path, [live_db.as_path(), live_settings.as_path()])
             .map_err(|e| e.to_string())?;
-        let scratch = StagingDir::new(target.path()).map_err(|e| e.to_string())?;
-        let bundle_db = scratch.path().join("library.db");
-        let files =
-            library::export_bundle_index(&src_conn, &bundle_db, &relativize_root, include_files)?;
-        let clip_files: Vec<_> = files
-            .into_iter()
-            .map(|(rel, abs)| (rel, PathBuf::from(abs)))
-            .collect();
-        target
-            .check_inputs(clip_files.iter().map(|(_, p)| p.as_path()))
-            .map_err(|e| e.to_string())?;
-        let done = bundle::write_bundle(
-            &scratch.path().join("bundle.zip"),
-            &bundle_db,
+        bundle::export_library(
+            &src_conn,
+            &target,
+            &relativize_root,
+            include_files,
             &settings_json,
-            if include_files { &clip_files } else { &[] },
+            &config_dir.join("export-recovery"),
             &|| app2.state::<BundleJob>().0.cancelled(),
-            &mut |d, t| {
-                let fraction = progress_fraction(d, t);
+            &mut |done, total| {
                 let _ = app2.emit(
                     "bundle-progress",
                     ExportProgress {
-                        fraction,
-                        phase: format!("Bundling {d}/{t} files"),
+                        fraction: progress_fraction(done, total),
+                        phase: "Bundling library".into(),
                     },
                 );
             },
-        )?;
-        let cancelled = || app2.state::<BundleJob>().0.cancelled();
-        if !done || cancelled() {
-            return Ok::<_, String>((false, None));
-        }
-        if include_files && !bundle::verify_export_snapshot(&bundle_db, &clip_files, &cancelled)? {
-            return Ok((false, None));
-        }
-        let mut warning = None;
-        let done = target
-            .publish_export_if(
-                &scratch.path().join("bundle.zip"),
-                &config_dir.join("export-recovery"),
-                || !app2.state::<BundleJob>().0.cancelled(),
-                |message| warning = Some(message),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok((done, warning))
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1252,12 +1240,37 @@ fn list_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>, String> 
 }
 
 #[tauri::command]
-fn remove_from_library(app: tauri::AppHandle, id: i64) -> Result<(), String> {
+fn remove_from_library(
+    app: tauri::AppHandle,
+    id: i64,
+    missing_path: Option<String>,
+) -> Result<(), String> {
     let _edit = reversible_trim::FILE_EDIT
         .try_lock()
         .map_err(|_| "A clip file is being updated.")?;
     let conn = open_library(&app)?;
-    library::remove_clip(&conn, id)?;
+    if let Some(path) = missing_path {
+        library::remove_missing_clip(&conn, id, &path)?;
+    } else {
+        let path: String = conn
+            .query_row("SELECT path FROM clips WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .map_err(|error| error.to_string())?;
+        let root = resolve_root(&app)?.join("Clips");
+        let managed = Path::new(&path).starts_with(&root)
+            || dunce::canonicalize(&path)
+                .ok()
+                .zip(dunce::canonicalize(&root).ok())
+                .is_some_and(|(path, root)| path.starts_with(root));
+        if managed {
+            return Err(
+                "Confirm that the managed recording is missing before removing its index entry."
+                    .into(),
+            );
+        }
+        library::remove_clip(&conn, id)?;
+    }
     emit_status(&app);
     Ok(())
 }
@@ -1266,12 +1279,9 @@ fn remove_from_library(app: tauri::AppHandle, id: i64) -> Result<(), String> {
 async fn clip_delete_original(
     app: tauri::AppHandle,
     path: String,
-) -> Result<Option<String>, String> {
+) -> Result<reversible_trim::DeleteCheck, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let source = editable_clip_path(&app, &path)?;
-        let digest = reversible_trim::fingerprint(&source).map_err(|e| e.to_string())?;
-        let original = reversible_trim::verified_original(&open_library(&app)?, &path, &digest)?;
-        Ok(original.map(|original| original.backup.to_string_lossy().into_owned()))
+        reversible_trim::check_delete_recording(&open_library(&app)?, &path)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1282,13 +1292,20 @@ async fn delete_clip_file(
     app: tauri::AppHandle,
     id: i64,
     path: String,
+    digest: String,
     original: Option<String>,
 ) -> Result<(), String> {
     let _edit = reversible_trim::FILE_EDIT.lock().await;
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let conn = open_library(&handle)?;
-        reversible_trim::delete_recording(&conn, id, &path, original.as_deref().map(Path::new))
+        reversible_trim::delete_recording(
+            &conn,
+            id,
+            &path,
+            &digest,
+            original.as_deref().map(Path::new),
+        )
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1589,28 +1606,31 @@ fn list_unsorted_library(app: tauri::AppHandle) -> Result<Vec<library::ClipRow>,
 /// doesn't already exist (spec §4.4). Called by the UI only when the WebView
 /// can't play the original natively; the original is still used for export.
 #[tauri::command]
-async fn ensure_proxy(app: tauri::AppHandle, path: String) -> Result<String, String> {
+async fn ensure_proxy(
+    app: tauri::AppHandle,
+    path: String,
+    generation: u64,
+) -> Result<String, String> {
+    advance_preview_session(app.clone(), generation).await?;
     let access = app.state::<Arc<MediaAccess>>();
     let input = access.source(&path)?;
     let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
     let root = setup::read_pointer_file(&config_dir)
         .ok_or_else(|| "Library is not set up yet".to_string())?;
-    let cache = std::path::Path::new(&root).join("Cache").join("proxies");
-    let _ = std::fs::create_dir_all(&cache);
+    let cache = Path::new(&root).join("Cache").join("proxies");
     let version = preview_file_version(&input);
     let proxy = media::proxy_path(&cache, &path, version);
-    prepare_preview(
+    prepare_cached_video(
         &app,
         &input,
         &proxy,
+        &path,
         version,
+        generation,
         PreviewKind::Proxy,
         |output| media::build_proxy_args(&input.to_string_lossy(), output),
     )
-    .await?;
-    let proxy_str = proxy.to_string_lossy().into_owned();
-    access.register_generated(&proxy_str, Some(&path), GeneratedKind::Video)?;
-    Ok(proxy_str)
+    .await
 }
 
 struct StartupRecovery(Vec<String>);
@@ -1640,29 +1660,16 @@ fn recover_library(app: &tauri::AppHandle) -> Vec<String> {
             warnings.push(err);
         }
     }
-    let settings = setup::read_settings_or_default(&root);
-    if let Some(source) = settings
-        .source_folder
-        .filter(|_| settings.ingestion_mode == "watch")
-    {
-        match relocate::completed_destination(&conn, &source) {
-            Ok(Some(destination)) => {
-                match setup::update_settings(&root, |settings| {
-                    settings.source_folder = Some(destination);
-                    Ok(())
-                }) {
-                    Ok(_) => {
-                        let _ = conn
-                            .execute("DELETE FROM folder_moves WHERE source_root = ?1", [&source]);
-                    }
-                    Err(err) => {
-                        warnings.push(format!("Could not save the moved watch folder: {err}"))
-                    }
-                }
-            }
-            Err(err) => warnings.push(err),
-            Ok(None) => {}
-        }
+    if let Err(error) = sync::configure_local_shrink(
+        &conn,
+        setup::read_settings_or_default(&root).local_size_percent,
+    ) {
+        warnings.push(format!(
+            "Could not restore the recording size policy: {error}"
+        ));
+    }
+    if let Err(error) = relocate::recover_settings(&conn, &root) {
+        warnings.push(error);
     }
     warnings
 }
@@ -1706,7 +1713,6 @@ fn complete_setup(
 #[derive(Default)]
 struct WatchStarted(AtomicBool, std::sync::atomic::AtomicU64);
 /// Paths currently being ingested, so duplicate filesystem events are dropped.
-struct InFlight(Arc<Mutex<HashSet<PathBuf>>>);
 /// Temp artifacts this session created (extracted preview-audio tracks), deleted
 /// on a clean exit. Leftovers from a crash are swept at startup — see cache.rs.
 struct TempArtifacts(Arc<Mutex<HashSet<PathBuf>>>);
@@ -1781,40 +1787,35 @@ fn preview_file_version(path: &Path) -> i64 {
 /// never stabilized or isn't probeable.
 async fn ingest_file_inner(
     app: &tauri::AppHandle,
+    root: &Path,
     path: &Path,
-    automatic: bool,
+    kind: watcher::IntakeKind,
 ) -> Result<Option<library::ClipRow>, String> {
-    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+    let automatic = kind != watcher::IntakeKind::Manual;
+    let path_str = path.to_string_lossy();
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        || (automatic && library::was_removed(&open_library(app)?, &path_str)?)
+        || !wait_for_stable_size(path).await
+    {
         return Ok(None);
     }
-    if automatic && library::was_removed(&open_library(app)?, &path.to_string_lossy())? {
-        return Ok(None);
-    }
-    if !wait_for_stable_size(path).await {
-        return Ok(None);
-    }
-    let path_str = path.to_string_lossy().to_string();
     let version = preview_file_version(path);
+    app.state::<watcher::Intake>().observe(path, version);
     let meta = match probe_path(app, &path_str).await {
-        Ok(m) => m,
+        Ok(meta) => meta,
         Err(_) => return Ok(None),
     };
-
-    let config_dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    let root = match setup::read_pointer_file(&config_dir) {
-        Some(r) => r,
-        None => return Ok(None),
-    };
-
-    let thumb_opt = ensure_thumbnail(app, Path::new(&root), &path_str, meta.duration_secs).await;
-
+    let thumb =
+        ensure_thumbnail_for_version(app, root, &path_str, meta.duration_secs, version).await;
     let _edit = reversible_trim::FILE_EDIT.lock().await;
-    let mut conn = library::open_db(&Path::new(&root).join("library.db"))?;
-    // A user may have removed the clip while the probe/thumbnail was running.
+    if resolve_root(app).ok().as_deref() != Some(root) {
+        return Ok(None);
+    }
+    let mut conn = library::open_db(&root.join("library.db"))?;
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    if !path.is_file()
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
         || library::publication_pending(&tx, &path_str)?
         || preview_file_version(path) != version
         || (automatic
@@ -1825,35 +1826,62 @@ async fn ingest_file_inner(
     {
         return Ok(None);
     }
-    let row = library::upsert_clip(&tx, &path_str, &meta, thumb_opt.as_deref())?;
+    let eligible_ingest = kind == watcher::IntakeKind::Live
+        && sync::regular_clip_path(&root.join("Clips"), path)
+        && library::clip_id_by_path(&tx, &path_str)?.is_none()
+        && !library::was_removed(&tx, &path_str)?
+        && verified_connection(app).is_some_and(|connection| connection.root == root);
+    let row = library::upsert_clip(&tx, &path_str, &meta, thumb.as_deref())?;
+    library::remember_ingest_version(&tx, row.id, version)?;
+    if eligible_ingest {
+        let settings = setup::read_settings_or_default(root);
+        if let (Some(percent), Ok(created)) = (
+            settings.local_size_percent,
+            path.symlink_metadata().and_then(|meta| meta.created()),
+        ) {
+            sync::record_shrink_eligibility(&tx, row.id, version, percent, created)?;
+        }
+    }
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(row))
 }
 
-/// Ingests a file (de-duped against concurrent events) and emits `clip-added`.
-/// Returns whether a row was produced.
+/// One worker follows a changing path until its latest version settles.
 async fn ingest_and_emit(
     app: tauri::AppHandle,
+    root: PathBuf,
     path: PathBuf,
-    in_flight: Arc<Mutex<HashSet<PathBuf>>>,
-    automatic: bool,
+    kind: watcher::IntakeKind,
 ) -> bool {
-    if !in_flight.lock().unwrap().insert(path.clone()) {
-        return false; // already being ingested from another event
+    let intake = app.state::<watcher::Intake>();
+    let version_at = || {
+        path.symlink_metadata()
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|_| preview_file_version(&path))
+    };
+    let Some(version) = version_at() else {
+        return false;
+    };
+    let request = watcher::IntakeRequest { kind, version };
+    if !intake.begin(&path, request) {
+        return false;
     }
-    // Bound sidecar concurrency even when a new watched folder has hundreds of files.
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-    let _slot = SLOTS.acquire().await.expect("ingest semaphore stays open");
-    let result = ingest_file_inner(&app, &path, automatic).await;
-    in_flight.lock().unwrap().remove(&path);
-    if let Ok(Some(row)) = result {
-        let _ = app.emit("clip-added", row);
-        // A fresh (or grown) clip may need uploading — plan it so new recordings
-        // sync within seconds. No-ops when sync is off (no remote provider set).
-        enqueue_sync_scan(&app);
-        true
-    } else {
-        false
+    let mut request = request;
+    let mut added = false;
+    loop {
+        let slot = SLOTS.acquire().await.expect("ingest semaphore stays open");
+        if let Ok(Some(row)) = ingest_file_inner(&app, &root, &path, request.kind).await {
+            let _ = app.emit("clip-added", row);
+            added = true;
+        }
+        drop(slot);
+        if let Some(next) = intake.finish(&path, request.kind, version_at) {
+            request = next;
+            continue;
+        }
+        return added;
     }
 }
 
@@ -1884,22 +1912,45 @@ fn scan_folders_now(app: &tauri::AppHandle) {
     let Some((root, folders)) = resolve_watched_folders(app) else {
         return;
     };
-    let in_flight = app.state::<InFlight>().0.clone();
-    let existing = indexed_clip_paths(&root);
-
+    let root = PathBuf::from(root);
+    let existing = library::open_db(&root.join("library.db"))
+        .and_then(|conn| library::indexed_ingest_versions(&conn))
+        .unwrap_or_default();
+    let mut candidates = HashSet::new();
     for folder in &folders {
         for file in watcher::scan_video_files(folder) {
-            if existing.contains(&file.to_string_lossy().to_string()) {
-                continue;
+            if existing.get(file.to_string_lossy().as_ref()).copied()
+                != Some(preview_file_version(&file))
+            {
+                candidates.insert(file);
             }
-            tauri::async_runtime::spawn(ingest_and_emit(
-                app.clone(),
-                file,
-                in_flight.clone(),
-                true,
-            ));
         }
     }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut batch = tokio::task::JoinSet::new();
+        let mut added = false;
+        for path in candidates {
+            if batch.len() >= 4 {
+                added |= batch
+                    .join_next()
+                    .await
+                    .is_some_and(|result| result.unwrap_or(false));
+            }
+            batch.spawn(ingest_and_emit(
+                app.clone(),
+                root.clone(),
+                path,
+                watcher::IntakeKind::Scan,
+            ));
+        }
+        while let Some(result) = batch.join_next().await {
+            added |= result.unwrap_or(false);
+        }
+        if added {
+            enqueue_sync_scan(&app);
+        }
+    });
 }
 
 /// Runs the initial scan and starts the live `notify` watcher. Idempotent.
@@ -1908,7 +1959,7 @@ fn start_watching(app: &tauri::AppHandle) -> Vec<String> {
     if started.0.swap(true, Ordering::SeqCst) {
         return Vec::new(); // already running
     }
-    let Some((_root, folders)) = resolve_watched_folders(app) else {
+    let Some((root, folders)) = resolve_watched_folders(app) else {
         // Not configured yet; allow a later call after first-run setup.
         started.0.store(false, Ordering::SeqCst);
         return Vec::new();
@@ -1917,7 +1968,7 @@ fn start_watching(app: &tauri::AppHandle) -> Vec<String> {
     let generation = started.1.fetch_add(1, Ordering::SeqCst) + 1;
     scan_folders_now(app);
 
-    let in_flight = app.state::<InFlight>().0.clone();
+    let root = PathBuf::from(root);
     let app_for_thread = app.clone();
     let watchers = app.state::<watcher::LiveWatchers>();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1932,13 +1983,15 @@ fn start_watching(app: &tauri::AppHandle) -> Vec<String> {
     std::thread::spawn(move || {
         for (folder, path) in rx {
             let app = app_for_thread.clone();
-            let in_flight = in_flight.clone();
+            let root = root.clone();
             tauri::async_runtime::spawn(async move {
                 // Discard events that were queued before the folder was removed.
                 if app.state::<WatchStarted>().1.load(Ordering::SeqCst) == generation
                     && app.state::<watcher::LiveWatchers>().is_watching(&folder)
                 {
-                    ingest_and_emit(app, path, in_flight, true).await;
+                    if ingest_and_emit(app.clone(), root, path, watcher::IntakeKind::Live).await {
+                        enqueue_sync_scan(&app);
+                    }
                 }
             });
         }
@@ -2062,14 +2115,14 @@ async fn import_paths(
             return Err("Select the files or folders again.".into());
         }
     }
+    let import_root = root.clone();
     let (candidates, skipped) = tauri::async_runtime::spawn_blocking(move || {
-        let existing = indexed_clip_paths(&root.to_string_lossy());
+        let existing = indexed_clip_paths(&import_root.to_string_lossy());
         watcher::collect_import_files(&picks, &existing)
     })
     .await
     .map_err(|e| e.to_string())?;
     let total = candidates.len();
-    let in_flight = app.state::<InFlight>().0.clone();
     let app_for_task = app.clone();
 
     tauri::async_runtime::spawn(async move {
@@ -2078,7 +2131,14 @@ async fn import_paths(
         // One file at a time: each ingest probes + thumbnails, and a folder of
         // hundreds must not launch hundreds of ffmpeg processes at once.
         for (i, file) in candidates.into_iter().enumerate() {
-            if ingest_and_emit(app_for_task.clone(), file, in_flight.clone(), false).await {
+            if ingest_and_emit(
+                app_for_task.clone(),
+                root.clone(),
+                file,
+                watcher::IntakeKind::Manual,
+            )
+            .await
+            {
                 added += 1;
             }
             let _ = app_for_task.emit(
@@ -2090,6 +2150,9 @@ async fn import_paths(
                     added,
                 },
             );
+        }
+        if added > 0 {
+            enqueue_sync_scan(&app_for_task);
         }
         let _ = app_for_task.emit(
             "import-done",
@@ -2114,22 +2177,49 @@ async fn ensure_thumbnail(
     path_str: &str,
     duration_secs: f64,
 ) -> Option<String> {
+    let version = preview_file_version(Path::new(path_str));
+    ensure_thumbnail_for_version(app, root, path_str, duration_secs, version).await
+}
+
+async fn ensure_thumbnail_for_version(
+    app: &tauri::AppHandle,
+    root: &Path,
+    path: &str,
+    duration_secs: f64,
+    version: i64,
+) -> Option<String> {
     let cache = root.join("Cache").join("thumbnails");
-    let _ = std::fs::create_dir_all(&cache);
-    let thumb = media::thumbnail_path(&cache, path_str, preview_file_version(Path::new(path_str)));
-    let thumb_str = thumb.to_string_lossy().to_string();
-    if thumb.exists() {
-        return Some(thumb_str);
-    }
-    if generate_thumbnail(app, path_str, &thumb_str, thumb_timestamp(duration_secs))
-        .await
-        .is_ok()
-        && thumb.exists()
+    std::fs::create_dir_all(&cache).ok()?;
+    let thumb = media::thumbnail_path(&cache, path, version);
+    if thumb
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
     {
-        Some(thumb_str)
-    } else {
-        None
+        return Some(thumb.to_string_lossy().into_owned());
     }
+    let stage = StagingDir::new(&thumb).ok()?;
+    let output = stage.output(&thumb);
+    generate_thumbnail(
+        app,
+        path,
+        &output.to_string_lossy(),
+        thumb_timestamp(duration_secs),
+    )
+    .await
+    .ok()?;
+    if preview_file_version(Path::new(path)) != version {
+        return None;
+    }
+    match reversible_trim::publish_unoccupied(&output, &thumb) {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && thumb
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0) => {}
+        Err(_) => return None,
+    }
+    Some(thumb.to_string_lossy().into_owned())
 }
 
 // ── Remote storage sync (spec 2026-07-06) ─────────────────────────────────────
@@ -2227,23 +2317,82 @@ struct LibraryIndex {
     clips: Vec<IndexClip>,
 }
 
-/// Runs an rclone sidecar invocation, returning stdout on success and mapping a
-/// non-zero exit to `Err(stderr)`. The single choke-point every remote op flows
-/// through (Task 11 relies on it).
-async fn run_rclone(app: &tauri::AppHandle, args: Vec<String>) -> Result<String, String> {
+struct RcloneFailure {
+    code: Option<i32>,
+    message: String,
+}
+
+impl RcloneFailure {
+    fn is_missing(&self) -> bool {
+        matches!(self.code, Some(3 | 4))
+    }
+}
+
+async fn run_rclone_checked(
+    app: &tauri::AppHandle,
+    args: Vec<String>,
+) -> Result<String, RcloneFailure> {
+    let process_error = |error: tauri_plugin_shell::Error| RcloneFailure {
+        code: None,
+        message: error.to_string(),
+    };
     let output = app
         .shell()
         .sidecar("snippit-rclone")
-        .map_err(|e| e.to_string())?
+        .map_err(process_error)?
         .args(args)
         .output()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(process_error)?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        Err(RcloneFailure {
+            code: output.status.code(),
+            message: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        })
     }
+}
+
+async fn run_rclone(app: &tauri::AppHandle, args: Vec<String>) -> Result<String, String> {
+    run_rclone_checked(app, args)
+        .await
+        .map_err(|error| error.message)
+}
+
+async fn obscure_sftp_password(
+    app: &tauri::AppHandle,
+    cfg: &Path,
+    password: &str,
+) -> Result<String, String> {
+    let failed = || "Could not prepare the storage password.".to_owned();
+    let input = remote::sftp_password_input(password)?;
+    let (mut events, mut child) = app
+        .shell()
+        .sidecar("snippit-rclone")
+        .map_err(|_| failed())?
+        .args(remote::obscure_password_args(cfg))
+        .spawn()
+        .map_err(|_| failed())?;
+    if child.write(&input).is_err() {
+        let _ = child.kill();
+        return Err(failed());
+    }
+    drop(child);
+    let mut output = Vec::new();
+    while let Some(event) = events.recv().await {
+        match event {
+            CommandEvent::Stdout(bytes) => output.extend(bytes),
+            CommandEvent::Terminated(status) if status.code == Some(0) => {
+                return String::from_utf8(output)
+                    .map(|value| value.trim().to_owned())
+                    .map_err(|_| failed());
+            }
+            CommandEvent::Terminated(_) | CommandEvent::Error(_) => break,
+            _ => {}
+        }
+    }
+    Err(failed())
 }
 
 /// Runs a plain (no-progress) ffmpeg invocation for the sync re-encode paths.
@@ -2297,25 +2446,6 @@ fn remote_base_target(base: Option<&str>) -> String {
 
 /// Joins a `/`-separated remote-relative name onto a local base, one path
 /// component at a time (so it's a real nested path on every OS).
-fn join_rel(base: &Path, rel: &str) -> PathBuf {
-    let mut out = base.to_path_buf();
-    for part in rel.split('/') {
-        out.push(part);
-    }
-    out
-}
-
-/// The thumbnail stem for a clip's rel-name: its filename without extension.
-/// Used identically on upload, download, and delete so the three agree.
-fn thumb_stem(rel_name: &str) -> String {
-    let file = rel_name.rsplit('/').next().unwrap_or(rel_name);
-    match file.rsplit_once('.') {
-        Some((stem, _)) => stem.to_string(),
-        None => file.to_string(),
-    }
-}
-
-/// Every video under `clips_dir`, paired with its size and mtime.
 fn scan_local_files(clips_dir: &Path) -> Vec<(PathBuf, u64, i64)> {
     watcher::scan_video_files(clips_dir)
         .into_iter()
@@ -2659,14 +2789,27 @@ fn current_identity(app: &tauri::AppHandle) -> Option<String> {
 }
 
 fn enqueue_sync_scan(app: &tauri::AppHandle) {
+    if !app.state::<watcher::ScanRequests>().request() {
+        return;
+    }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let engine = app.state::<SyncEngine>();
-        let _gate = engine.remote_gate.lock().await;
-        if resolve_settings(&app).is_some_and(|settings| settings.remote_provider.is_some())
-            && refresh_connection(&app).await.is_ok()
-        {
-            enqueue_verified_scan(&app);
+        let scans = app.state::<watcher::ScanRequests>();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            let engine = app.state::<SyncEngine>();
+            {
+                let _gate = engine.remote_gate.lock().await;
+                scans.started();
+                if resolve_settings(&app).is_some_and(|settings| settings.remote_provider.is_some())
+                    && refresh_connection(&app).await.is_ok()
+                {
+                    enqueue_verified_scan(&app);
+                }
+            }
+            if !scans.finish() {
+                break;
+            }
         }
     });
 }
@@ -2691,6 +2834,15 @@ fn enqueue_verified_scan(app: &tauri::AppHandle) {
     let planned = sync::plan_uploads(&local, &state)
         .into_iter()
         .filter_map(|path| {
+            // The ingest transaction sets both the clip and its opt-in policy.
+            // A periodic scan can find the file before that transaction commits.
+            if library::clip_id_by_path(&conn, &path)
+                .ok()
+                .flatten()
+                .is_none()
+            {
+                return None;
+            }
             let path = PathBuf::from(path);
             let rel = sync::rel_name(&clips_dir, &path)?;
             if bundle::safe_relative(&rel).ok().as_deref() != Some(&rel) {
@@ -2703,7 +2855,7 @@ fn enqueue_verified_scan(app: &tauri::AppHandle) {
                 _ => None,
             }
         });
-    enqueue_uploads(app, identity, planned, false);
+    enqueue_uploads(app, identity, planned);
     enqueue_index_sync(app);
 }
 
@@ -2711,49 +2863,39 @@ fn enqueue_uploads(
     app: &tauri::AppHandle,
     identity: &str,
     files: impl IntoIterator<Item = (String, PathBuf)>,
-    explicit: bool,
-) -> UploadSelection {
+) {
     let engine = app.state::<SyncEngine>();
     let generation = engine.generation.load(Ordering::SeqCst);
-    let mut report = UploadSelection {
-        queued: 0,
-        already_active: 0,
-    };
+    let mut added = false;
     {
         let mut queue = engine.queue.lock().unwrap();
         let active = engine.active.lock().unwrap();
         for (rel, path) in files {
-            if let Some(queued) = queue.iter_mut().find(|work| {
-                work.path == path && work.identity == identity && work.generation == generation
-            }) {
-                queued.explicit |= explicit;
-                report.already_active += 1;
-                continue;
-            }
-            if active.as_ref().is_some_and(|work| {
-                work.path == path && work.identity == identity && work.generation == generation
-            }) {
-                report.already_active += 1;
-                continue;
-            }
             let source_version = preview_file_version(&path);
+            if queue.iter().chain(active.iter()).any(|work| {
+                work.path == path
+                    && work.identity == identity
+                    && work.generation == generation
+                    && work.source_version == source_version
+            }) {
+                continue;
+            }
             queue.push_back(UploadWork {
                 path,
                 rel,
                 identity: identity.to_owned(),
                 generation,
                 source_version,
-                explicit,
+                explicit: false,
                 attempts: 0,
             });
-            report.queued += 1;
+            added = true;
         }
     }
     emit_status(app);
-    if report.queued > 0 {
+    if added {
         start_sync_worker(app);
     }
-    report
 }
 
 fn enqueue_index_sync(app: &tauri::AppHandle) {
@@ -2850,7 +2992,7 @@ async fn sync_worker(app: &tauri::AppHandle) {
                     set_status(app, "syncing", None);
                     upload_one(app, &work).await
                 }
-                Ok(false) => Ok(None),
+                Ok(false) => Ok(UploadOutcome::Skipped),
                 Err(e) => Err(e),
             }
         };
@@ -2863,7 +3005,8 @@ async fn sync_worker(app: &tauri::AppHandle) {
             }
         }
         match result {
-            Ok(note) => set_status(app, "idle", note),
+            Ok(UploadOutcome::Uploaded(note)) => set_status(app, "idle", note),
+            Ok(UploadOutcome::Skipped) => set_status(app, "idle", None),
             Err(err) => {
                 set_status(
                     app,
@@ -2878,34 +3021,100 @@ async fn sync_worker(app: &tauri::AppHandle) {
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UploadSelection {
-    queued: usize,
-    already_active: usize,
-}
-
 #[tauri::command]
-fn storage_upload_selected(
+async fn storage_upload_selected(
     app: tauri::AppHandle,
     rel_names: Vec<String>,
-) -> Result<UploadSelection, String> {
-    if rel_names.is_empty() {
-        return Ok(UploadSelection {
-            queued: 0,
-            already_active: 0,
-        });
+    job_id: String,
+    replace_names: Vec<String>,
+    progress: tauri::ipc::Channel<sync::SelectionProgress>,
+) -> Result<sync::SelectionReport, String> {
+    let jobs = app.state::<sync::SelectionJobs>();
+    let job = jobs.start(job_id)?;
+    let engine = app.state::<SyncEngine>();
+    let verified = verified_connection(&app).ok_or("Reconnect the storage account first.")?;
+    let clips = verified.root.join("Clips");
+    let mut seen = HashSet::new();
+    let files: Vec<_> = rel_names
+        .into_iter()
+        .filter(|name| seen.insert(name.clone()))
+        .map(|name| {
+            let path =
+                sync::selected_files(&clips, std::slice::from_ref(&name)).and_then(|files| {
+                    files
+                        .into_iter()
+                        .next()
+                        .map(|(_, path)| (preview_file_version(&path), path))
+                        .ok_or_else(|| "Select a local recording.".into())
+                });
+            (name, path)
+        })
+        .collect();
+    if replace_names.iter().any(|name| !seen.contains(name)) {
+        return Err("The replacement selection changed. Scan again before retrying.".into());
     }
-    let identity = current_identity(&app).ok_or("Reconnect the storage account first.")?;
-    let clips = resolve_root(&app)?.join("Clips");
-    let files = sync::selected_files(&clips, &rel_names)?;
-    let conn = open_library(&app)?;
-    for (name, _) in &files {
-        if library::exclusion(&conn, &identity, name)? == Some(true) {
-            return Err(format!("Server deletion is pending for {name}."));
-        }
+    let _ = progress.send(sync::SelectionReport::default().progress());
+    let report = sync::upload_selection(
+        &files,
+        &job,
+        |(rel, selected)| async {
+            let _gate = engine.remote_gate.lock().await;
+            if job.should_stop() {
+                return sync::SelectionFile::Stop(None);
+            }
+            let current = match refresh_connection(&app).await {
+                Ok(current)
+                    if current.identity == verified.identity
+                        && current.generation == verified.generation =>
+                {
+                    current
+                }
+                Ok(_) => {
+                    return sync::SelectionFile::Stop(Some(
+                        "The storage connection changed. Scan again before retrying.".into(),
+                    ))
+                }
+                Err(error) => return sync::SelectionFile::Stop(Some(error)),
+            };
+            let (source_version, path) = match selected {
+                Ok(selected) => selected,
+                Err(error) => return sync::SelectionFile::Failed(rel.clone(), error.clone()),
+            };
+            let work = UploadWork {
+                source_version: *source_version,
+                path: path.clone(),
+                rel: rel.clone(),
+                identity: current.identity,
+                generation: current.generation,
+                explicit: true,
+                attempts: 0,
+            };
+            set_status(&app, "syncing", None);
+            match upload_one(&app, &work).await {
+                Ok(UploadOutcome::Uploaded(note)) => {
+                    sync::SelectionFile::Completed(rel.clone(), note)
+                }
+                Ok(UploadOutcome::Skipped) => sync::SelectionFile::Failed(
+                    rel.clone(),
+                    "The recording or storage selection changed.".into(),
+                ),
+                Err(error) => sync::SelectionFile::Failed(rel.clone(), error),
+            }
+        },
+        |report| {
+            let _ = progress.send(report);
+        },
+    )
+    .await;
+    if engine.generation.load(Ordering::SeqCst) == verified.generation {
+        set_status(&app, "idle", report.stopped.clone());
     }
-    Ok(enqueue_uploads(&app, &identity, files, true))
+    Ok(report)
+}
+
+enum UploadOutcome {
+    Skipped,
+    Uploaded(Option<String>),
 }
 
 /// Uploads one clip: stabilize → probe → thumbnail → (optional) size re-encode →
@@ -2913,13 +3122,13 @@ fn storage_upload_selected(
 /// (with the ORIGINAL size/mtime) → (optional) local shrink. `sync_state` is only
 /// written after the video upload's rclone exit 0. Returns an optional status note
 /// (e.g. a full-size fallback) on success.
-async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<Option<String>, String> {
+async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<UploadOutcome, String> {
     // A watcher scan can see a newly linked file before its transaction settles.
     // Wait for that commit without keeping the local guard during remote I/O.
     {
         let _edit = reversible_trim::FILE_EDIT.lock().await;
         if !upload_allowed(app, work)? {
-            return Ok(None);
+            return Ok(UploadOutcome::Skipped);
         }
     }
     let path = work.path.as_path();
@@ -2938,28 +3147,22 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<Option<
     if !wait_for_stable_size(path).await {
         return Err("File never stabilized.".to_string());
     }
-    // 2. Probe (duration drives bitrate math + thumbnail).
-    let path_str = path.to_string_lossy().to_string();
-    let meta = probe_path(app, &path_str).await?;
-    // Original identity, captured before any local shrink, for sync_state.
-    let orig_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let orig_mtime = file_mtime_unix(path);
+    let path_str = path.to_string_lossy().into_owned();
     let uploaded_version = preview_file_version(path);
-
-    if !work.explicit
-        && library::sync_version_matches(
-            &open_library(app)?,
-            &work.identity,
-            &path_str,
-            orig_size,
-            orig_mtime,
-        )?
-    {
-        return Ok(None);
+    let orig_size = path
+        .symlink_metadata()
+        .map_err(|error| error.to_string())?
+        .len();
+    let orig_mtime = file_mtime_unix(path);
+    let json = probe_streams(app, &path_str).await?;
+    let meta = parse_ffprobe_json(&String::from_utf8_lossy(&json))?;
+    if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
+        return Ok(UploadOutcome::Skipped);
     }
-
-    // 3. Thumbnail.
-    let thumb_path = ensure_thumbnail(app, &root, &path_str, meta.duration_secs).await;
+    let streams = media::StorageStreams::from_probe(&json);
+    let thumb_path =
+        ensure_thumbnail_for_version(app, &root, &path_str, meta.duration_secs, uploaded_version)
+            .await;
 
     let mut note = None;
     let mut upload_stage = None;
@@ -2967,6 +3170,7 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<Option<
     if let Some(percent) = settings.upload_size_percent {
         let encode = async {
             media::reencode_container(path).ok_or("unsupported recording container")?;
+            let streams = streams.as_ref().map_err(Clone::clone)?;
             let (video, audio) = compute_target_bitrates(
                 media::percent_target_mb(orig_size, percent),
                 meta.duration_secs,
@@ -2975,10 +3179,10 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<Option<
             let out = stage.output(path).to_string_lossy().into_owned();
             run_ffmpeg_plain(
                 app,
-                media::build_size_reencode_args(&path_str, &out, video, audio, &device),
+                media::build_size_reencode_args(&path_str, &out, streams, video, audio, &device),
             )
             .await?;
-            validate_reencode(app, path, &out, &meta).await?;
+            validate_reencode(app, path, &out, &meta, streams).await?;
             Ok::<_, String>((stage, out))
         }
         .await;
@@ -2993,42 +3197,108 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<Option<
 
     // 5. Upload the video. sync_state is only recorded after this succeeds.
     if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
-        return Ok(None);
+        return Ok(UploadOutcome::Skipped);
     }
     refresh_connection(app).await?;
     if !upload_allowed(app, work)? {
-        return Ok(None);
+        return Ok(UploadOutcome::Skipped);
+    }
+    let provider = settings.remote_provider.as_deref().unwrap_or_default();
+    let listing = remote::remote_dir(base, "Clips");
+    let json = run_rclone(
+        app,
+        remote::reconciliation_listing_args(&cfg, &listing, provider),
+    )
+    .await?;
+    if !upload_allowed(app, work)? {
+        return Ok(UploadOutcome::Skipped);
+    }
+    let entries = remote::file_listing(&json)?;
+    let mut matching = entries
+        .iter()
+        .filter(|entry| remote_names_match(provider, &entry.path, rel));
+    if let Some(entry) = matching.next() {
+        let conn = open_library(app)?;
+        let revisions = sync::recorded_revisions(&conn, &work.identity)?;
+        if entry.path == *rel
+            && matching.next().is_none()
+            && same_recording_revision(entry, provider, revisions.get(rel))
+            && library::sync_version_matches(
+                &conn,
+                &work.identity,
+                &path_str,
+                orig_size,
+                orig_mtime,
+            )?
+        {
+            return Ok(UploadOutcome::Uploaded(None));
+        }
+        library::record_sync_conflict(&conn, &work.identity, rel)?;
+        return Err(format!("A server recording occupies {rel}. Rename the local or server recording before retrying."));
     }
     if !work.explicit
-        && !library::has_recorded_remote_name(&open_library(app)?, &work.identity, rel)?
+        && library::has_recorded_remote_name(&open_library(app)?, &work.identity, rel)?
     {
-        let listing = remote::remote_dir(base, "Clips");
-        let files = run_rclone(app, remote::lsjson_args(&cfg, &listing)).await?;
-        if !upload_allowed(app, work)? {
-            return Ok(None);
-        }
-        let provider = settings.remote_provider.as_deref().unwrap_or_default();
-        if remote::contains_recording(&files, provider, rel)? {
-            library::record_sync_conflict(&open_library(app)?, &work.identity, rel)?;
-            return Ok(Some(format!(
-                "Review the recording on both sides before uploading {rel}."
-            )));
-        }
+        library::record_sync_conflict(&open_library(app)?, &work.identity, rel)?;
+        return Err(format!(
+            "The server recording {rel} is missing. Review both sides before uploading."
+        ));
     }
+
     let remote_video = remote::remote_dir(base, &format!("Clips/{rel}"));
-    let upload_result =
-        run_rclone(app, remote::copyto_args(&cfg, &upload_path, &remote_video)).await;
-    drop(upload_stage);
-    upload_result?;
+    let sent_size = Path::new(&upload_path)
+        .metadata()
+        .map_err(|error| error.to_string())?
+        .len();
+    let mut args = remote::new_recording_args(&cfg, &upload_path, &remote_video);
+    args.push("--retries=1".into());
+    run_rclone(app, args).await?;
     refresh_connection(app).await?;
     if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
-        return Ok(None);
+        return Ok(UploadOutcome::Skipped);
+    }
+    let json = run_rclone(
+        app,
+        remote::recording_stat_args(&cfg, &remote_video, provider),
+    )
+    .await?;
+    let remote_entry = remote::recording_stat(&json)?;
+    let revision = if let Some(revision) = remote_entry.revision(provider) {
+        revision
+    } else {
+        let mut args = remote::checksum_args(&cfg, &remote_video, "sha256");
+        args.push("--download".into());
+        let hash = run_rclone(app, args).await?;
+        let checksum = hash
+            .split_whitespace()
+            .next()
+            .filter(|checksum| {
+                checksum.len() == 64 && checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .ok_or("The server recording did not return a valid checksum.")?;
+        remote::RecordingRevision {
+            kind: "sha256",
+            digest: checksum.to_ascii_lowercase(),
+        }
+    };
+    let checksum = run_rclone(
+        app,
+        remote::checksum_args(&cfg, &upload_path, revision.kind),
+    )
+    .await?;
+    drop(upload_stage);
+    if u64::try_from(remote_entry.size).ok() != Some(sent_size)
+        || !revision.matches_checksum(&checksum)
+    {
+        library::record_sync_conflict(&open_library(app)?, &work.identity, rel)?;
+        return Err(
+            "The remote bytes could not be verified after upload. Review both copies.".into(),
+        );
     }
 
     // 6. Upload the thumbnail (best-effort).
     if let Some(tp) = &thumb_path {
-        let remote_thumb =
-            remote::remote_dir(base, &format!("Thumbnails/{}.jpg", thumb_stem(&rel)));
+        let remote_thumb = remote::remote_dir(base, &remote::thumbnail_path(rel));
         if let Err(e) = run_rclone(app, remote::copyto_args(&cfg, tp, &remote_thumb)).await {
             note = Some(append_note(note, format!("thumbnail upload failed: {e}")));
         }
@@ -3036,15 +3306,23 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<Option<
 
     refresh_connection(app).await?;
     if !upload_allowed(app, work)? || preview_file_version(path) != uploaded_version {
-        return Ok(note);
+        return Ok(UploadOutcome::Uploaded(note));
     }
     {
+        let engine = app.state::<SyncEngine>();
+        let live = engine.verified.lock().unwrap();
+        if !live.as_ref().is_some_and(|connection| {
+            connection.generation == work.generation && connection.identity == work.identity
+        }) {
+            return Ok(UploadOutcome::Skipped);
+        }
         let conn = open_library(app)?;
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         if !sync::may_upload(library::exclusion(&tx, &work.identity, rel)?, work.explicit) {
-            return Ok(note);
+            return Ok(UploadOutcome::Uploaded(note));
         }
         library::sync_state_upsert(&tx, &work.identity, &path_str, orig_size, orig_mtime, rel)?;
+        sync::record_revision(&tx, &work.identity, rel, Some(&revision))?;
         if work.explicit {
             library::clear_exclusion(&tx, &work.identity, rel)?;
             library::clear_sync_conflict(&tx, &work.identity, rel)?;
@@ -3054,32 +3332,38 @@ async fn upload_one(app: &tauri::AppHandle, work: &UploadWork) -> Result<Option<
     }
     enqueue_index_sync(app);
 
-    // 9. Optional local shrink (keeps the original untouched on any failure).
-    if let Some(percent) = settings.local_size_percent {
+    if let Some(percent) = settings.local_size_percent.filter(|_| !work.explicit) {
         let _edit = reversible_trim::FILE_EDIT.lock().await;
-        if !upload_allowed(app, work)?
-            || reversible_trim::original_exists(path).unwrap_or(true)
-            || preview_file_version(path) != uploaded_version
-            || library::should_preserve_local(&open_library(app)?, &path_str)?
+        let conn = open_library(app)?;
+        let eligible = sync::shrink_eligible(&conn, &path_str, uploaded_version, percent)?;
+        if let Some(clip_id) =
+            eligible.filter(|_| !reversible_trim::original_exists(path).unwrap_or(true))
         {
-            return Ok(note);
-        }
-        if let Err(e) = shrink_local(
-            app,
-            work,
-            orig_size,
-            uploaded_version,
-            &meta,
-            percent,
-            &device,
-        )
-        .await
-        {
-            note = Some(append_note(note, format!("local shrink skipped: {e}")));
+            if upload_allowed(app, work)? && !library::should_preserve_local(&conn, &path_str)? {
+                let result = match streams {
+                    Ok(streams) => {
+                        shrink_local(
+                            app,
+                            work,
+                            orig_size,
+                            uploaded_version,
+                            &meta,
+                            &streams,
+                            clip_id,
+                            percent,
+                            &device,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    note = Some(append_note(note, format!("local shrink skipped: {error}")));
+                }
+            }
         }
     }
-
-    Ok(note)
+    Ok(UploadOutcome::Uploaded(note))
 }
 
 /// Joins a secondary note onto an optional primary one.
@@ -3095,9 +3379,12 @@ async fn validate_reencode(
     path: &Path,
     staged: &str,
     before: &ClipMeta,
+    streams: &media::StorageStreams,
 ) -> Result<ClipMeta, String> {
     let container = media::reencode_container(path).ok_or("unsupported recording container")?;
-    let encoded = probe_path(app, staged).await?;
+    let json = probe_streams(app, staged).await?;
+    streams.validate_output(&media::StorageStreams::from_probe(&json)?)?;
+    let encoded = parse_ffprobe_json(&String::from_utf8_lossy(&json))?;
     if !encoded.duration_secs.is_finite()
         || encoded.duration_secs <= 0.0
         || (encoded.duration_secs - before.duration_secs).abs() > 0.25
@@ -3124,6 +3411,8 @@ async fn shrink_local(
     orig_size: u64,
     uploaded_version: i64,
     before: &ClipMeta,
+    streams: &media::StorageStreams,
+    clip_id: i64,
     percent: u8,
     device: &ExportDevice,
 ) -> Result<(), String> {
@@ -3140,16 +3429,17 @@ async fn shrink_local(
     let output = file.to_string_lossy();
     run_ffmpeg_plain(
         app,
-        media::build_size_reencode_args(&source, &output, video, audio, device),
+        media::build_size_reencode_args(&source, &output, streams, video, audio, device),
     )
     .await?;
-    let mut encoded = validate_reencode(app, path, &output, before).await?;
+    let mut encoded = validate_reencode(app, path, &output, before, streams).await?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     if size >= orig_size {
         return Err("The new recording would not be smaller.".into());
     }
     let conn = open_library(app)?;
-    if preview_file_version(path) != uploaded_version
+    if sync::shrink_eligible(&conn, &source, uploaded_version, percent)? != Some(clip_id)
+        || preview_file_version(path) != uploaded_version
         || !upload_allowed(app, work)?
         || resolve_settings(app).and_then(|settings| settings.local_size_percent) != Some(percent)
         || reversible_trim::original_exists(path).unwrap_or(true)
@@ -3170,7 +3460,8 @@ async fn shrink_local(
         &target,
         &file,
         |tx| {
-            if library::should_preserve_local(tx, &source)?
+            if sync::shrink_eligible(tx, &source, uploaded_version, percent)? != Some(clip_id)
+                || library::should_preserve_local(tx, &source)?
                 || !sync::may_upload(
                     library::exclusion(tx, &work.identity, &work.rel)?,
                     work.explicit,
@@ -3179,6 +3470,7 @@ async fn shrink_local(
                 return Err("This recording is protected from local compression.".into());
             }
             library::upsert_clip(tx, &source, &encoded, None)?;
+            sync::consume_shrink_eligibility(tx, clip_id)?;
             tx.execute(
                 "UPDATE clips SET thumbnail_path = NULL WHERE path = ?1",
                 [source.as_ref()],
@@ -3309,62 +3601,117 @@ where
         .then_some(before)
 }
 
+fn remote_name_key(provider: &str, name: &str) -> String {
+    if provider == "dropbox" {
+        name.to_lowercase()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn remote_names_match(provider: &str, first: &str, second: &str) -> bool {
+    first == second || (provider == "dropbox" && first.to_lowercase() == second.to_lowercase())
+}
+
+fn same_recording_revision(
+    entry: &remote::LsJsonEntry,
+    provider: &str,
+    saved: Option<&String>,
+) -> bool {
+    sync::revision_matches(saved, entry.revision(provider).as_ref())
+}
+
+fn remote_inventory(
+    provider: &str,
+    json: &str,
+) -> Result<HashMap<String, Vec<remote::LsJsonEntry>>, String> {
+    let mut inventory: HashMap<_, Vec<_>> = HashMap::new();
+    for entry in remote::file_listing(json)? {
+        inventory
+            .entry(remote_name_key(provider, &entry.path))
+            .or_default()
+            .push(entry);
+    }
+    Ok(inventory)
+}
+
 async fn reconcile_remote(
     app: &tauri::AppHandle,
     verified: &VerifiedConnection,
 ) -> Result<(), String> {
     let cfg = rclone_config_path(app)?;
-    let clips = verified.root.join("Clips");
     let dir = remote::remote_dir(verified.base.as_deref(), "Clips");
     let args = remote::reconciliation_listing_args(&cfg, &dir, &verified.provider);
     let output = run_rclone(app, args).await?;
+    reconcile_inventory(
+        app,
+        verified,
+        &remote_inventory(&verified.provider, &output)?,
+    )
+    .await
+}
+
+async fn reconcile_inventory(
+    app: &tauri::AppHandle,
+    verified: &VerifiedConnection,
+    inventory: &HashMap<String, Vec<remote::LsJsonEntry>>,
+) -> Result<(), String> {
+    let cfg = rclone_config_path(app)?;
+    let clips = verified.root.join("Clips");
     let local = scan_local_files(&clips);
-    let lookup_name = |name: &str| {
-        if verified.provider == "dropbox" {
-            name.to_lowercase()
-        } else {
-            name.to_owned()
-        }
-    };
-    let mut remote_by_name: HashMap<_, Vec<_>> = HashMap::new();
-    for entry in remote::file_listing(&output)? {
-        remote_by_name
-            .entry(lookup_name(&entry.path))
-            .or_default()
-            .push(entry);
-    }
-    let (tracked, held) = {
+    let (tracked, revisions, held) = {
         let conn = open_library(app)?;
-        let tracked = library::sync_state_list(&conn, &verified.identity)?
+        let tracked: HashMap<_, _> = library::sync_state_list(&conn, &verified.identity)?
             .into_iter()
-            .map(|row| row.remote_name)
-            .collect::<HashSet<_>>();
+            .map(|row| (row.remote_name.clone(), row))
+            .collect();
+        let revisions = sync::recorded_revisions(&conn, &verified.identity)?;
         let mut held = HashSet::new();
         if verified.provider != "sftp" {
             for (path, _, _) in &local {
                 if let Some(rel) = sync::rel_name(&clips, path) {
-                    if library::quarantined_sync_name(&conn, &rel)? {
+                    if !tracked.contains_key(&rel) && library::quarantined_sync_name(&conn, &rel)? {
                         held.insert(rel);
                     }
                 }
             }
         }
-        (tracked, held)
+        (tracked, revisions, held)
     };
     let mut matches = Vec::new();
     let mut conflicts = Vec::new();
+    let mut verified_names = Vec::new();
     for (path, size, mtime) in local {
         let Some(rel) = sync::rel_name(&clips, &path) else {
             continue;
         };
-        if bundle::safe_relative(&rel).ok().as_deref() != Some(&rel) || tracked.contains(&rel) {
+        if bundle::safe_relative(&rel).ok().as_deref() != Some(&rel) {
             continue;
         }
+        let entries = inventory.get(&remote_name_key(&verified.provider, &rel));
         if held.contains(&rel) {
             conflicts.push(rel);
             continue;
         }
-        let Some(entries) = remote_by_name.get(&lookup_name(&rel)) else {
+        if let Some(saved) = revisions.get(&rel) {
+            if let Some([entry]) = entries.map(Vec::as_slice) {
+                if entry.path == rel
+                    && same_recording_revision(entry, &verified.provider, Some(saved))
+                    && tracked
+                        .get(&rel)
+                        .is_some_and(|row| row.size_bytes == size && row.mtime == mtime)
+                {
+                    verified_names.push(rel);
+                    continue;
+                }
+            }
+            conflicts.push(rel);
+            continue;
+        }
+        let Some(entries) = entries else {
+            if tracked.contains_key(&rel) {
+                conflicts.push(rel);
+            }
             continue;
         };
         if let Some(checksum) =
@@ -3376,29 +3723,42 @@ async fn reconcile_remote(
                 })
                 .await
             {
-                matches.push((path, rel, size, mtime, before));
+                matches.push((
+                    path,
+                    rel,
+                    size,
+                    mtime,
+                    before,
+                    entries[0].revision(&verified.provider),
+                ));
                 continue;
             }
         }
         conflicts.push(rel);
     }
-    if app.state::<SyncEngine>().generation.load(Ordering::SeqCst) != verified.generation {
+    let engine = app.state::<SyncEngine>();
+    let _live = engine.verified.lock().unwrap();
+    if engine.generation.load(Ordering::SeqCst) != verified.generation {
         return Err("The storage connection changed during verification.".into());
     }
     let conn = open_library(app)?;
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let mut adopted = Vec::new();
-    for (path, name, size, mtime, before) in matches {
+    for (path, name, size, mtime, before, revision) in matches {
         if preview_file_version(&path) == before
             && library::exclusion(&tx, &verified.identity, &name)?.is_none()
         {
             let path = path.to_string_lossy().into_owned();
             library::sync_state_upsert(&tx, &verified.identity, &path, size, mtime, &name)?;
-            library::clear_sync_conflict(&tx, &verified.identity, &name)?;
+            sync::record_revision(&tx, &verified.identity, &name, revision.as_ref())?;
+            verified_names.push(name.clone());
             adopted.push((path, name));
         }
     }
     remember_index_baseline(&tx, &verified.identity, &adopted)?;
+    for name in verified_names {
+        library::clear_sync_conflict(&tx, &verified.identity, &name)?;
+    }
     for name in conflicts {
         library::record_sync_conflict(&tx, &verified.identity, &name)?;
     }
@@ -3409,17 +3769,25 @@ async fn reconcile_remote(
 // the current account and folders have been verified.
 async fn refresh_connection(app: &tauri::AppHandle) -> Result<VerifiedConnection, String> {
     let engine = app.state::<SyncEngine>();
-    match check_connection(app).await {
+    let generation = engine.generation.load(Ordering::SeqCst);
+    let checked = check_connection(app).await;
+    let was_ready = {
+        let mut live = engine.verified.lock().unwrap();
+        if engine.generation.load(Ordering::SeqCst) != generation {
+            return Err("The storage connection changed during verification.".into());
+        }
+        let was_ready = live.is_some();
+        *live = checked.as_ref().ok().cloned();
+        was_ready
+    };
+    match checked {
         Ok(verified) => {
-            let was_ready = engine.verified.lock().unwrap().is_some();
-            *engine.verified.lock().unwrap() = Some(verified.clone());
             if !was_ready {
                 set_status(app, "idle", None);
             }
             Ok(verified)
         }
         Err(error) => {
-            *engine.verified.lock().unwrap() = None;
             set_status(app, "paused", Some(error.clone()));
             Err(error)
         }
@@ -3545,7 +3913,9 @@ async fn finalize_connect(
     };
     transition.check()?;
     let root = resolve_root(app)?;
+    let conn = open_library(app)?;
     setup::update_settings(&root, |settings| {
+        sync::configure_local_shrink(&conn, settings.local_size_percent)?;
         settings.remote_provider = Some(provider.to_owned());
         settings.remote_base_path = base_path;
         settings.remote_identity = Some(identity);
@@ -3599,7 +3969,9 @@ fn invalidate_sync(engine: &SyncEngine) -> SyncTransition<'_> {
 }
 
 fn pause_connection(app: &tauri::AppHandle) -> Result<(), String> {
+    let conn = open_library(app)?;
     setup::update_settings(&resolve_root(app)?, |settings| {
+        sync::configure_local_shrink(&conn, None)?;
         settings.remote_provider = None;
         settings.remote_base_path = None;
         Ok(())
@@ -3620,22 +3992,46 @@ async fn storage_connect_sftp(
     base_path: Option<String>,
 ) -> Result<(), String> {
     let cfg = rclone_config_path(&app)?;
-    let auth = match (password, key_file) {
-        (Some(p), _) if !p.is_empty() => remote::SftpAuth::Password(p),
-        (_, Some(k)) if !k.is_empty() => remote::SftpAuth::KeyFile(k),
-        _ => return Err("SFTP requires a password or a key file.".to_string()),
-    };
+    let password = password.as_deref().filter(|password| !password.is_empty());
+    let key_file = key_file
+        .as_deref()
+        .filter(|key| password.is_none() && !key.is_empty());
+    if password.is_none() && key_file.is_none() {
+        return Err("SFTP requires a password or a key file.".into());
+    }
     let engine = app.state::<SyncEngine>();
     let transition = invalidate_sync(&engine);
     let _gate = engine.remote_gate.lock().await;
     transition.check()?;
     pause_connection(&app)?;
     set_status(&app, "syncing", Some("Connecting to storage…".into()));
-    run_rclone(
-        &app,
-        remote::create_sftp_args(&cfg, &host, port, &user, &auth),
-    )
-    .await?;
+    let configure = async {
+        let obscured = match password {
+            Some(password) => Some(obscure_sftp_password(&app, &cfg, password).await?),
+            None => None,
+        };
+        let stage = StagingDir::new(&cfg).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(stage.path(), std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| error.to_string())?;
+        }
+        let staged = stage.output(&cfg);
+        run_rclone(
+            &app,
+            remote::create_sftp_args(&staged, &host, port, &user, key_file),
+        )
+        .await
+        .map_err(|_| "Could not create the SFTP configuration.")?;
+        transition.check()?;
+        remote::save_sftp_config(&staged, &cfg, obscured.as_deref())
+    }
+    .await;
+    if let Err(error) = configure {
+        set_status(&app, "error", Some(error.clone()));
+        return Err(error);
+    }
     let identity_host = format!("{host}:{port}");
     finalize_connect(
         &app,
@@ -3707,200 +4103,65 @@ async fn storage_scan_diff(app: tauri::AppHandle) -> Result<sync::SyncDiff, Stri
     let engine = app.state::<SyncEngine>();
     let _gate = engine.remote_gate.lock().await;
     let verified = refresh_connection(&app).await?;
-    let (root, base) = (verified.root, verified.base);
     let cfg = rclone_config_path(&app)?;
+    let directory = remote::remote_dir(verified.base.as_deref(), "Clips");
     let json = run_rclone(
         &app,
-        remote::lsjson_args(&cfg, &remote::remote_dir(base.as_deref(), "Clips")),
+        remote::reconciliation_listing_args(&cfg, &directory, &verified.provider),
     )
     .await?;
-    if current_identity(&app).as_deref() != Some(&verified.identity)
-        || engine.generation.load(Ordering::SeqCst) != verified.generation
-    {
-        return Err("The connection changed. Scan again before retrying.".into());
-    }
-    let remote_files = remote::parse_lsjson(&json)?;
-    let clips_dir = root.join("Clips");
-    let local: Vec<(String, u64, i64)> = scan_local_files(&clips_dir)
+    let inventory = remote_inventory(&verified.provider, &json)?;
+    reconcile_inventory(&app, &verified, &inventory).await?;
+    let clips = verified.root.join("Clips");
+    let local: Vec<_> = scan_local_files(&clips)
         .into_iter()
-        .filter_map(|(p, s, m)| sync::rel_name(&clips_dir, &p).map(|rel| (rel, s, m)))
+        .filter_map(|(path, size, mtime)| {
+            sync::rel_name(&clips, &path).map(|name| (name, size, mtime))
+        })
         .collect();
-    let mut diff = sync::diff(&local, &remote_files);
+    let entries: Vec<_> = inventory.into_values().flatten().collect();
     let conn = open_library(&app)?;
-    let ledger: HashMap<_, _> = library::sync_state_list(&conn, &verified.identity)?
+    let ledger = library::sync_state_list(&conn, &verified.identity)?;
+    let revisions = sync::recorded_revisions(&conn, &verified.identity)?;
+    let indexed: HashSet<_> = library::list_clips(&conn)?
         .into_iter()
-        .map(|row| (row.remote_name.clone(), row))
+        .filter_map(|row| sync::rel_name(&clips, Path::new(&row.path)))
         .collect();
-    let local_by_name: HashMap<_, _> = local
-        .iter()
-        .map(|(name, size, mtime)| (name.as_str(), (*size, *mtime)))
-        .collect();
-    let identity = current_identity(&app);
-    for file in remote_files {
-        if let Some(&(size, mtime)) = local_by_name.get(file.path.as_str()) {
-            let path = join_rel(&clips_dir, &file.path);
-            let indexed = library::clip_id_by_path(&conn, &path.to_string_lossy())?.is_some();
-            if !indexed
-                || !ledger
-                    .get(&file.path)
-                    .is_some_and(|row| row.size_bytes == size && row.mtime == mtime)
-            {
-                if let Some(identity) = &identity {
-                    library::record_sync_conflict(&conn, identity, &file.path)?;
-                }
-                diff.conflicts.push(file.path.clone());
-                diff.remote_only.push(file);
-            }
-        }
+    if engine.generation.load(Ordering::SeqCst) != verified.generation {
+        return Err("The storage connection changed. Scan again before retrying.".into());
     }
+    let mut diff = sync::storage_diff(
+        &verified.provider,
+        &local,
+        &entries,
+        &ledger,
+        &revisions,
+        &indexed,
+    );
+    diff.remote_only
+        .sort_by(|first, second| first.path.cmp(&second.path));
     Ok(diff)
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RemoteImportReport {
-    imported: usize,
-    failed: Vec<(String, String)>,
-    metadata_warning: Option<String>,
 }
 
 #[tauri::command]
 async fn storage_import_clips(
     app: tauri::AppHandle,
     rel_names: Vec<String>,
-) -> Result<RemoteImportReport, String> {
-    let engine = app.state::<SyncEngine>();
-    let _gate = engine.remote_gate.lock().await;
-    let verified = refresh_connection(&app).await?;
-    let generation = verified.generation;
-    let (identity, root, base) = (verified.identity, verified.root, verified.base);
-    let cfg = rclone_config_path(&app)?;
-    let clips = root.join("Clips");
-    let listing = remote::remote_dir(base.as_deref(), "Clips");
-    let json = run_rclone(&app, remote::lsjson_args(&cfg, &listing)).await?;
-    let remote_files: HashMap<_, _> = remote::parse_lsjson(&json)?
-        .into_iter()
-        .map(|f| (f.path, f.size))
-        .collect();
-    let (index, metadata_warning) =
-        match download_remote_index(&app, &root, base.as_deref(), &cfg).await {
-            Ok(index) => (index, None),
-            Err(e) => (
-                None,
-                Some(format!("Recording details could not be restored: {e}")),
-            ),
-        };
-    let mut report = RemoteImportReport {
-        imported: 0,
-        failed: Vec::new(),
-        metadata_warning,
-    };
-    let mut seen = HashSet::new();
-    for rel in rel_names {
-        if !seen.insert(rel.clone()) {
-            continue;
-        }
-        let result = async {
-            if engine.generation.load(Ordering::SeqCst) != generation
-                || current_identity(&app).as_deref() != Some(&identity)
-            {
-                return Err("The connection changed. Scan again before retrying.".into());
-            }
-            if bundle::safe_relative(&rel)? != rel || !setup::is_video_extension(Path::new(&rel)) {
-                return Err("Invalid remote recording name.".into());
-            }
-            let expected = *remote_files
-                .get(&rel)
-                .ok_or("The recording is missing on the server.")?;
-            let local = join_rel(&clips, &rel);
-            ensure_restore_parent(&clips, &local)?;
-            let target = Publication::new(&local, []).map_err(|e| e.to_string())?;
-            if local.symlink_metadata().is_ok() {
-                library::record_sync_conflict(&open_library(&app)?, &identity, &rel)?;
-                return Err("A local file occupies this path. Move it before retrying.".into());
-            }
-            let mut stage = StagingDir::new(&local).map_err(|e| e.to_string())?;
-            let staged = stage.output(&local);
-            let remote = remote::remote_dir(base.as_deref(), &format!("Clips/{rel}"));
-            run_rclone(
-                &app,
-                remote::download_args(&cfg, &remote, &staged.to_string_lossy()),
-            )
-            .await?;
-            let size = staged.metadata().map_err(|e| e.to_string())?.len();
-            if size == 0 || size != expected {
-                return Err("Downloaded size does not match the server listing.".into());
-            }
-            let current = refresh_connection(&app).await?;
-            if current.identity != identity || current.generation != generation {
-                return Err("The connection changed. Scan again before retrying.".into());
-            }
-            let meta = probe_path(&app, &staged.to_string_lossy()).await?;
-            if !meta.duration_secs.is_finite() || meta.duration_secs <= 0.0 {
-                return Err("Downloaded recording has no playable duration.".into());
-            }
-            let _edit = reversible_trim::FILE_EDIT.lock().await;
-            if engine.generation.load(Ordering::SeqCst) != generation {
-                return Err("The connection changed. Scan again before retrying.".into());
-            }
-            let conn = open_library(&app)?;
-            let path = local.to_string_lossy();
-            bundle::publish_recording(&conn, &mut stage, &target, &staged, |tx| {
-                if engine.generation.load(Ordering::SeqCst) != generation {
-                    return Err("The connection changed. Scan again before retrying.".into());
-                }
-                if library::exclusion(tx, &identity, &rel)? == Some(true) {
-                    return Err("Server deletion is pending for this recording.".into());
-                }
-                let row = library::upsert_clip(tx, &path, &meta, None)?;
-                if let Some(entry) = index
-                    .as_ref()
-                    .and_then(|index| index.clips.iter().find(|e| e.rel_path == rel))
-                {
-                    apply_index_clip(tx, row.id, entry)?;
-                }
-                library::sync_state_upsert(
-                    tx,
-                    &identity,
-                    &path,
-                    size,
-                    file_mtime_unix(&staged),
-                    &rel,
-                )?;
-                remember_index_baseline(tx, &identity, &[(path.to_string(), rel.clone())])?;
-                library::clear_sync_conflict(tx, &identity, &rel)
-            })?;
-            Ok::<(), String>(())
-        }
-        .await;
-        match result {
-            Ok(()) => report.imported += 1,
-            Err(error) => report.failed.push((rel, error)),
-        }
-    }
-    if report.imported > 0 {
-        let _ = app.emit("library-changed", ());
-    }
-    emit_status(&app);
-    Ok(report)
+    job_id: String,
+    progress: tauri::ipc::Channel<sync::SelectionProgress>,
+) -> Result<sync::SelectionReport, String> {
+    let jobs = app.state::<sync::SelectionJobs>();
+    let job = jobs.start(job_id)?;
+    let _ = progress.send(sync::SelectionReport::default().progress());
+    remote_restore::run(&app, rel_names, &job, |report| {
+        let _ = progress.send(report);
+    })
+    .await
 }
 
-fn ensure_restore_parent(clips: &Path, file: &Path) -> Result<(), String> {
-    let parent = file.parent().ok_or("Download destination has no parent.")?;
-    for ancestor in parent
-        .ancestors()
-        .take_while(|path| path.starts_with(clips))
-    {
-        match ancestor.symlink_metadata() {
-            Ok(meta) if !meta.is_dir() => {
-                return Err(format!("Unsafe download folder: {}", ancestor.display()))
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err.to_string()),
-        }
-    }
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())
+#[tauri::command]
+fn storage_cancel_selection(app: tauri::AppHandle, job_id: String) {
+    app.state::<sync::SelectionJobs>().stop(&job_id);
 }
 
 /// Deletes a clip from the remote: the video, its thumbnail (best-effort), the
@@ -3979,10 +4240,7 @@ async fn finish_remote_deletion(
         app,
         remote::deletefile_args(
             &cfg,
-            &remote::remote_dir(
-                base.as_deref(),
-                &format!("Thumbnails/{}.jpg", thumb_stem(&rel_name)),
-            ),
+            &remote::remote_dir(base.as_deref(), &remote::thumbnail_path(rel_name)),
         ),
     )
     .await;
@@ -3996,6 +4254,7 @@ async fn finish_remote_deletion(
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         library::set_exclusion(&tx, identity, rel_name, false)?;
         library::sync_state_remove_by_remote_name(&tx, identity, rel_name)?;
+        sync::record_revision(&tx, identity, rel_name, None)?;
         library::mark_index_dirty(&tx)?;
         tx.commit().map_err(|e| e.to_string())?;
     }
@@ -4009,20 +4268,38 @@ async fn storage_download_thumb(app: tauri::AppHandle, rel_name: String) -> Resu
     let engine = app.state::<SyncEngine>();
     let _gate = engine.remote_gate.lock().await;
     let verified = refresh_connection(&app).await?;
-    let (root, base) = (verified.root, verified.base);
-    let cfg = rclone_config_path(&app)?;
-    let filename = format!("{}.jpg", thumb_stem(&rel_name));
-    if Path::new(&filename).file_name() != Some(std::ffi::OsStr::new(&filename))
-        || (cfg!(windows) && filename.contains(':'))
-    {
-        return Err("Invalid thumbnail filename.".to_string());
+    if bundle::safe_relative(&rel_name)? != rel_name {
+        return Err("Invalid remote recording name.".into());
     }
-    let dir = root.join("Cache").join("remote-thumbs");
+    let cfg = rclone_config_path(&app)?;
+    let dir = verified.root.join("Cache").join("remote-thumbs");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let local = dir.join(&filename);
-    let local_str = local.to_string_lossy().to_string();
-    let remote = remote::remote_dir(base.as_deref(), &format!("Thumbnails/{filename}"));
-    run_rclone(&app, remote::download_args(&cfg, &remote, &local_str)).await?;
+    let local = dir.join(remote::thumbnail_cache_name(&verified.identity, &rel_name));
+    let local_str = local.to_string_lossy().into_owned();
+    let stage = StagingDir::new(&local).map_err(|e| e.to_string())?;
+    let staged = stage.output(&local);
+    let staged_str = staged.to_string_lossy();
+    let target = Publication::new(&local, []).map_err(|e| e.to_string())?;
+    let canonical =
+        remote::remote_dir(verified.base.as_deref(), &remote::thumbnail_path(&rel_name));
+    match run_rclone_checked(&app, remote::download_args(&cfg, &canonical, &staged_str)).await {
+        Ok(_) => {}
+        Err(error) if error.is_missing() => {
+            let legacy = remote::remote_dir(
+                verified.base.as_deref(),
+                &remote::legacy_thumbnail_path(&rel_name),
+            );
+            run_rclone(&app, remote::download_args(&cfg, &legacy, &staged_str)).await?;
+        }
+        Err(error) => return Err(error.message),
+    }
+    let live = engine.verified.lock().unwrap();
+    if !live.as_ref().is_some_and(|connection| {
+        connection.generation == verified.generation && connection.identity == verified.identity
+    }) {
+        return Err("The connection changed during thumbnail download.".into());
+    }
+    target.publish(&staged).map_err(|error| error.to_string())?;
     app.state::<Arc<MediaAccess>>().register_generated(
         &local_str,
         None,
@@ -4090,7 +4367,9 @@ fn set_sync_settings(
         }
     }
     let root = resolve_root(&app)?;
+    let conn = open_library(&app)?;
     setup::update_settings(&root, |s| {
+        sync::configure_local_shrink(&conn, local_size_percent)?;
         s.upload_size_percent = upload_size_percent;
         s.local_size_percent = local_size_percent;
         s.tray_enabled = Some(tray_enabled);
@@ -4172,7 +4451,8 @@ pub fn run() {
             app.manage(ImportPicks::default());
             app.manage(WatchStarted::default());
             app.manage(watcher::LiveWatchers::default());
-            app.manage(InFlight(Arc::new(Mutex::new(HashSet::new()))));
+            app.manage(watcher::Intake::default());
+            app.manage(watcher::ScanRequests::default());
             app.manage(TempArtifacts(Arc::new(Mutex::new(HashSet::new()))));
             // Sweep leftovers from earlier runs off the UI thread. Close-to-tray
             // means most sessions never reach a clean exit, so without this /tmp
@@ -4180,12 +4460,13 @@ pub fn run() {
             let config_dir = app.path().app_config_dir()?;
             std::thread::spawn(move || {
                 cache::sweep_temp_dir();
+                let mut dirs = vec![config_dir.join("preview-video-cache")];
                 if let Some(root) = setup::read_pointer_file(&config_dir) {
-                    cache::sweep_dir(
-                        &Path::new(&root).join("Cache").join("proxies"),
-                        std::time::SystemTime::now(),
-                        cache::MAX_AGE,
-                    );
+                    dirs.push(Path::new(&root).join("Cache").join("proxies"));
+                }
+                for dir in dirs {
+                    cache::sweep_dir(&dir, std::time::SystemTime::now(), cache::MAX_AGE);
+                    cache::prune_video_previews(&dir, cache::VIDEO_PREVIEW_BUDGET);
                 }
             });
             app.manage(ExportJob::default());
@@ -4193,7 +4474,9 @@ pub fn run() {
             app.manage(BundleJob::default());
             app.manage(DeviceProbe::default());
             app.manage(PreviewProducers::default());
+            app.manage(cache::CompletedPreviews::default());
             app.manage(SyncEngine::default());
+            app.manage(sync::SelectionJobs::default());
             // Start auto-import if already configured; a first-run launch starts
             // it from complete_setup instead.
             let mut recovery = reversible_trim::recover_exports(
@@ -4269,6 +4552,7 @@ pub fn run() {
             pick_video_file,
             prepare_audio_tracks,
             evict_preview,
+            advance_preview_session,
             audio_chunk,
             prepare_video_only,
             get_app_root,
@@ -4312,6 +4596,7 @@ pub fn run() {
             storage_status,
             storage_scan_diff,
             storage_import_clips,
+            storage_cancel_selection,
             storage_delete_remote,
             storage_download_thumb,
             storage_synced_rel_names,

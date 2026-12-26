@@ -71,6 +71,7 @@ pub(crate) fn filename_of(path: &str) -> String {
 pub fn open_db(path: &Path) -> Result<Connection, String> {
     let conn = Connection::open(path).map_err(|e| e.to_string())?;
     init_db(&conn)?;
+    crate::sync::init_storage_schema(&conn)?;
     Ok(conn)
 }
 
@@ -147,6 +148,22 @@ fn init_schema(conn: &Connection, read_local_mtime: bool) -> Result<(), String> 
             stage TEXT NOT NULL,
             digest TEXT NOT NULL,
             indexed INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS clip_ingest_versions (
+            clip_id INTEGER PRIMARY KEY,
+            version INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS drop_clip_ingest_version AFTER DELETE ON clips
+        BEGIN
+            DELETE FROM clip_ingest_versions WHERE clip_id = OLD.id;
+        END;
+        CREATE TABLE IF NOT EXISTS move_claims (
+            source TEXT PRIMARY KEY, claim TEXT NOT NULL, verified INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS move_relinks (
+            source_root TEXT NOT NULL, target_root TEXT NOT NULL,
+            source TEXT NOT NULL, target TEXT NOT NULL,
+            PRIMARY KEY (source_root, target_root, source)
         );
         CREATE TABLE IF NOT EXISTS clip_deletions (
             path TEXT PRIMARY KEY, files TEXT NOT NULL, committed INTEGER NOT NULL DEFAULT 0
@@ -486,10 +503,37 @@ pub(crate) fn drop_clip_rows(conn: &Connection, id: i64, path: &str) -> Result<(
 
 /// Remove only from the index. The file stays in place.
 pub fn remove_clip(conn: &Connection, id: i64) -> Result<(), String> {
+    remove_clip_checked(conn, id, None)
+}
+
+/// Remove a stale managed clip only if the confirmed path is still absent.
+pub(crate) fn remove_missing_clip(conn: &Connection, id: i64, path: &str) -> Result<(), String> {
+    remove_clip_checked(conn, id, Some(path))
+}
+
+fn remove_clip_checked(
+    conn: &Connection,
+    id: i64,
+    expected_missing: Option<&str>,
+) -> Result<(), String> {
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let path: String = tx
         .query_row("SELECT path FROM clips WHERE id = ?1", [id], |r| r.get(0))
         .map_err(|e| e.to_string())?;
+    if let Some(expected) = expected_missing {
+        if path != expected {
+            return Err("The library entry changed. Select the recording again.".into());
+        }
+        match Path::new(&path).symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
+            Ok(_) => {
+                return Err(
+                    "The file is available again. Review the recording before removing it.".into(),
+                )
+            }
+        }
+    }
     tx.execute("INSERT OR IGNORE INTO removed_clips VALUES (?1)", [&path])
         .map_err(|e| e.to_string())?;
     drop_clip_rows(&tx, id, &path)?;
@@ -501,8 +545,13 @@ pub fn remove_clip(conn: &Connection, id: i64) -> Result<(), String> {
     tx.commit().map_err(|e| e.to_string())
 }
 
-pub fn delete_clip_file(conn: &Connection, id: i64, path: &str) -> Result<(), String> {
-    crate::reversible_trim::delete_recording(conn, id, path, None)
+pub fn delete_clip_file(
+    conn: &Connection,
+    id: i64,
+    path: &str,
+    digest: &str,
+) -> Result<(), String> {
+    crate::reversible_trim::delete_recording(conn, id, path, digest, None)
 }
 
 /// Toggles a clip's favorite flag.
@@ -576,6 +625,32 @@ pub fn relink_clip_prefix(
         }
     }
     Ok(changed)
+}
+
+pub(crate) fn remember_ingest_version(
+    conn: &Connection,
+    id: i64,
+    version: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO clip_ingest_versions VALUES (?1, ?2)
+         ON CONFLICT(clip_id) DO UPDATE SET version = excluded.version",
+        params![id, version],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+pub(crate) fn indexed_ingest_versions(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, i64>, String> {
+    let mut statement = conn.prepare(
+        "SELECT path, version FROM clips JOIN clip_ingest_versions ON clips.id = clip_id WHERE missing = 0",
+    ).map_err(|e| e.to_string())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
 /// Finds a clip's id by exact path, if indexed.
@@ -936,7 +1011,7 @@ pub(crate) fn export_bundle_index(
     };
     source.commit().map_err(|e| e.to_string())?;
 
-    let dest = open_db(dest_path)?;
+    let dest = open_portable_db(dest_path)?;
     dest.execute_batch(
         "CREATE TABLE bundle_format (version INTEGER NOT NULL);
          INSERT INTO bundle_format VALUES (1);
@@ -1934,19 +2009,99 @@ mod tests {
         let file = std::env::temp_dir().join(format!("{}.mp4", uuid::Uuid::new_v4()));
         let path = file.to_str().unwrap();
         std::fs::write(&file, b"video").unwrap();
-        assert!(delete_clip_file(&conn, 1, path).is_err());
+        assert!(delete_clip_file(&conn, 1, path, "").is_err());
         let row = upsert_clip(&conn, path, &sample_meta(), None).unwrap();
         let folder = create_folder(&conn, "Games").unwrap();
         add_clip_to_folder(&conn, row.id, folder.id).unwrap();
         sync_state_upsert(&conn, "sftp:fixture", path, 5, 1, "clip.mp4").unwrap();
-        assert!(delete_clip_file(&conn, row.id + 1, path).is_err());
+        assert!(delete_clip_file(&conn, row.id + 1, path, "").is_err());
         assert_eq!(std::fs::read(&file).unwrap(), b"video");
-        delete_clip_file(&conn, row.id, path).unwrap();
+        let digest = crate::reversible_trim::fingerprint(Path::new(path)).unwrap();
+        delete_clip_file(&conn, row.id, path, &digest).unwrap();
         assert!(!file.exists());
         assert!(list_clips(&conn).unwrap().is_empty());
         assert!(list_clips_in_folder(&conn, folder.id).unwrap().is_empty());
         assert!(sync_state_list(&conn, "sftp:fixture").unwrap().is_empty());
         assert!(!was_removed(&conn, path).unwrap());
+    }
+
+    #[test]
+    fn confirmed_delete_leaves_a_replacement_at_the_same_path() {
+        use crate::reversible_trim::{check_delete_recording, DeleteCheck};
+        let conn = mem_db();
+        let file = std::env::temp_dir().join(format!("{}.mp4", uuid::Uuid::new_v4()));
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, b"recording reviewed in dialog").unwrap();
+        let row = upsert_clip(&conn, path, &sample_meta(), None).unwrap();
+        let DeleteCheck::Present {
+            digest,
+            original: None,
+        } = check_delete_recording(&conn, path).unwrap()
+        else {
+            panic!("recording should be ready for confirmation");
+        };
+        std::fs::remove_file(&file).unwrap();
+        std::fs::write(&file, b"replacement recording").unwrap();
+        assert!(delete_clip_file(&conn, row.id, path, &digest).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"replacement recording");
+        assert_eq!(clip_id_by_path(&conn, path).unwrap(), Some(row.id));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_missing_managed_row_can_be_removed_only_while_absent() {
+        use crate::reversible_trim::{check_delete_recording, DeleteCheck};
+        let conn = mem_db();
+        let root = std::env::temp_dir().join(format!("snippit-missing-{}", uuid::Uuid::new_v4()));
+        let folder = root.join("Clips");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("missing.mp4");
+        let path = file.to_str().unwrap();
+        let row = upsert_clip(&conn, path, &sample_meta(), None).unwrap();
+        assert!(matches!(
+            check_delete_recording(&conn, path).unwrap(),
+            DeleteCheck::Missing
+        ));
+
+        std::fs::write(&file, b"new recording").unwrap();
+        assert!(remove_missing_clip(&conn, row.id, path).is_err());
+        assert_eq!(clip_id_by_path(&conn, path).unwrap(), Some(row.id));
+        std::fs::remove_file(&file).unwrap();
+        remove_missing_clip(&conn, row.id, path).unwrap();
+        assert!(was_removed(&conn, path).unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn metadata_errors_do_not_count_as_missing_clips() {
+        let conn = mem_db();
+        let parent = std::env::temp_dir().join(format!("snippit-blocked-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&parent, b"regular file in place of a directory").unwrap();
+        let file = parent.join("recording.mp4");
+        let path = file.to_str().unwrap();
+        let row = upsert_clip(&conn, path, &sample_meta(), None).unwrap();
+        assert!(crate::reversible_trim::check_delete_recording(&conn, path).is_err());
+        assert!(remove_missing_clip(&conn, row.id, path).is_err());
+        assert_eq!(clip_id_by_path(&conn, path).unwrap(), Some(row.id));
+        std::fs::remove_file(&parent).unwrap();
+    }
+
+    #[test]
+    fn indexed_versions_follow_current_rows_and_drop_on_removal() {
+        let conn = mem_db();
+        let row = upsert_clip(&conn, "/watched/clip.mp4", &sample_meta(), None).unwrap();
+        assert!(indexed_ingest_versions(&conn).unwrap().is_empty());
+        remember_ingest_version(&conn, row.id, 12).unwrap();
+        let new_path = "/moved/clip.mp4";
+        relink_clip_path(&conn, &row.path, new_path).unwrap();
+        assert_eq!(
+            indexed_ingest_versions(&conn).unwrap().get(new_path),
+            Some(&12)
+        );
+        remove_clip(&conn, row.id).unwrap();
+        upsert_clip(&conn, "/watched/new.mp4", &sample_meta(), None).unwrap();
+        assert!(indexed_ingest_versions(&conn).unwrap().is_empty());
     }
 
     #[test]

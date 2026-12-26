@@ -1,34 +1,183 @@
-//! Preview-source rules for the native-first / proxy-fallback strategy (spec §4.4),
-//! extended with the video-only remux that keeps the <video> element off the OS
-//! audio mixer once the chunked engine (audioEngine.ts) owns playback.
+import type { TrackConfig } from "./api";
 
-/**
- * The file the `<video>` element should load, in order of preference: the
- * video-only remux of the active source once it exists (its pipeline carries no
- * audio, so the element registers no OS audio stream), else the generated proxy,
- * else the untouched original. Export never uses this — it always reads the
- * original path.
- */
-export function previewPath(
-  originalPath: string,
-  proxyPath: string | null,
-  videoOnlyPath: string | null = null
-): string {
-  return videoOnlyPath ?? proxyPath ?? originalPath;
+interface Playback {
+  time: number;
+  paused: boolean;
 }
 
-/**
- * After a playback error, whether to attempt building a proxy. Only when we were
- * still playing the original (no proxy yet) — re-proxying a failed proxy would
- * loop forever.
- */
-export function shouldTryProxy(proxyPath: string | null): boolean {
-  return proxyPath === null;
+type CapturePlayback = () => Playback | null;
+
+interface PreviewSnapshot {
+  generation: number;
+  revision: number;
+  original: string | null;
+  proxy: string | null;
+  remux: string | null;
+  audioReady: boolean;
 }
 
-/** A failed generated item gets one rebuild during the current preview. */
-export function claimPreviewRetry(attempted: Set<string>, key: string): boolean {
-  if (attempted.has(key)) return false;
-  attempted.add(key);
-  return true;
+export interface PreviewRequest {
+  kind: "proxy" | "remux";
+  path: string;
+  generation: number;
+  evict?: string;
+}
+
+type PreviewError = { kind: "build"; request: PreviewRequest } | { kind: "ignore" | "report" };
+
+export class PreviewSession {
+  private snapshot: PreviewSnapshot = {
+    generation: 0, revision: 0, original: null, proxy: null, remux: null, audioReady: false,
+  };
+  private listeners = new Set<() => void>();
+  private retries = new Set<string>();
+  private proxyRequest: PreviewRequest | null = null;
+  private remuxRequest: PreviewRequest | null = null;
+  private remuxStarted = false;
+  private preparedRemux: string | null = null;
+  private restore: Playback | null = null;
+
+  constructor(initialGeneration = 0) {
+    this.snapshot.generation = initialGeneration;
+  }
+
+  getSnapshot = () => this.snapshot;
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private update(patch: Partial<PreviewSnapshot>) {
+    this.snapshot = { ...this.snapshot, ...patch };
+    for (const listener of this.listeners) listener();
+  }
+
+  reset(original: string | null) {
+    this.retries.clear();
+    this.proxyRequest = null;
+    this.remuxRequest = null;
+    this.remuxStarted = false;
+    this.preparedRemux = null;
+    this.restore = null;
+    this.update({
+      generation: this.snapshot.generation + 1,
+      revision: this.snapshot.revision + 1,
+      original, proxy: null, remux: null, audioReady: false,
+    });
+    return this.snapshot.generation;
+  }
+
+  isCurrent(generation: number) {
+    return this.snapshot.generation === generation;
+  }
+
+  isCurrentSource(revision: number) {
+    return this.snapshot.revision === revision;
+  }
+
+  tried(key: string) {
+    return this.retries.has(key);
+  }
+
+  claimRetry(key: string) {
+    if (this.tried(key)) return false;
+    this.retries.add(key);
+    return true;
+  }
+
+  startRemux(): PreviewRequest | null {
+    const path = this.snapshot.proxy ?? this.snapshot.original;
+    if (!path || this.proxyRequest || this.remuxStarted) return null;
+    this.remuxStarted = true;
+    return this.remuxRequest = { kind: "remux", path, generation: this.snapshot.generation };
+  }
+
+  playbackError(revision: number, capture: CapturePlayback): PreviewError {
+    if (!this.isCurrentSource(revision) || this.proxyRequest) return { kind: "ignore" };
+    const { original, proxy, remux, generation } = this.snapshot;
+    if (!original) return { kind: "ignore" };
+
+    if (remux) {
+      this.preparedRemux = null;
+      this.swap({ remux: null }, capture);
+      if (!this.claimRetry(`remux:${proxy ?? original}`)) return { kind: "ignore" };
+      const request: PreviewRequest = { kind: "remux", path: proxy ?? original, generation, evict: remux };
+      this.remuxRequest = request;
+      return { kind: "build", request };
+    }
+
+    if (!this.claimRetry(proxy ? `proxy:${proxy}` : "proxy:original")) return { kind: "report" };
+    this.remuxRequest = null;
+    this.preparedRemux = null;
+    const request: PreviewRequest = { kind: "proxy", path: original, generation, evict: proxy ?? undefined };
+    this.proxyRequest = request;
+    return { kind: "build", request };
+  }
+
+  isPending(request: PreviewRequest) {
+    return request === this.proxyRequest || request === this.remuxRequest;
+  }
+
+  complete(request: PreviewRequest, path: string, capture: CapturePlayback) {
+    if (request === this.proxyRequest) {
+      this.proxyRequest = null;
+      this.remuxStarted = false;
+      this.swap({ proxy: path, remux: null }, capture);
+      return true;
+    }
+    if (request !== this.remuxRequest) return false;
+    this.remuxRequest = null;
+    this.preparedRemux = path;
+    if (this.snapshot.audioReady) this.swap({ remux: path }, capture);
+    return true;
+  }
+
+  buildFailed(request: PreviewRequest) {
+    if (request === this.proxyRequest) {
+      this.proxyRequest = null;
+    } else if (request === this.remuxRequest) {
+      this.remuxRequest = null;
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  audioStarted(generation: number, capture: CapturePlayback) {
+    if (!this.isCurrent(generation) || this.snapshot.audioReady) return;
+    if (this.preparedRemux) {
+      this.swap({ audioReady: true, remux: this.preparedRemux }, capture);
+    } else {
+      this.update({ audioReady: true });
+    }
+  }
+
+  private swap(patch: Partial<PreviewSnapshot>, capture: CapturePlayback) {
+    const position = capture();
+    this.restore ??= position;
+    this.update({ ...patch, revision: this.snapshot.revision + 1 });
+  }
+
+  restorePlayback(revision: number, engineTime?: number | null): Playback | null {
+    if (!this.isCurrentSource(revision)) return null;
+    const position = this.restore;
+    this.restore = null;
+    if (!position || position.paused) return position;
+    return { ...position, time: engineTime ?? position.time };
+  }
+}
+
+export function nativePreviewAudio(
+  tracks: readonly TrackConfig[], masterVolume: number, masterMuted: boolean,
+  strictMix: boolean, audioReady: boolean,
+) {
+  const gain = tracks.length === 1
+    ? (tracks[0].enabled ? tracks[0].volume : 0)
+    : Number(tracks.every(track => track.enabled && track.volume === 1));
+  const volume = masterVolume * gain;
+  return {
+    volume: Math.min(1, volume),
+    muted: masterMuted || strictMix || audioReady || volume === 0 || volume > 1,
+  };
 }

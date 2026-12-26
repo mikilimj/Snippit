@@ -1,10 +1,44 @@
 // Pure helpers for the storage diff window and size settings (no Tauri imports).
+import { clipRelName } from "./libraryPaths";
 
 export interface RemoteIndexEntry {
   relPath: string;
   displayName: string;
   favorite: boolean;
   folders: string[];
+}
+
+export function clipsByRelativeName<T extends { path: string }>(
+  appRoot: string | null | undefined,
+  library: readonly T[],
+): Map<string, T> {
+  const rows = new Map<string, T>();
+  for (const clip of library) {
+    const name = clipRelName(appRoot, clip.path);
+    if (name !== null) rows.set(name, clip);
+  }
+  return rows;
+}
+
+export function providerLabel(provider: string): string {
+  switch (provider) {
+    case "sftp": return "SFTP server";
+    case "dropbox": return "Dropbox";
+    case "drive": return "Google Drive";
+    default: return provider;
+  }
+}
+
+export type SizeMode = "full" | "75" | "50" | "25" | "custom";
+
+export function percentToMode(percent: number | null): SizeMode {
+  switch (percent) {
+    case null: return "full";
+    case 75: return "75";
+    case 50: return "50";
+    case 25: return "25";
+    default: return "custom";
+  }
 }
 
 export function formatSize(bytes: number): string {

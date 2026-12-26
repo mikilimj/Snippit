@@ -7,6 +7,7 @@ import {
   upsertByCapture,
   captureLabel,
   createLibraryRequestGate,
+  createLibraryRefresh,
   type LibraryView,
 } from "./libraryView";
 import type { ClipRow } from "./api";
@@ -168,5 +169,26 @@ describe("library request order", () => {
     gate.invalidate();
     expect(refresh()).toBe(false);
     expect(gate.begin()()).toBe(true);
+  });
+});
+
+describe("createLibraryRefresh", () => {
+  it("coalesces a burst and loads the latest root and view once", async () => {
+    const enqueue = createLibraryRefresh();
+    const calls: [string, boolean][] = [];
+    let release!: () => void;
+    const completion = enqueue(async loading => {
+      calls.push(["old root", loading]);
+      await new Promise<void>(resolve => { release = resolve; });
+    }, false);
+    for (let i = 0; i < 500; i++) {
+      void enqueue(async loading => { calls.push(["old view", loading]); }, false);
+    }
+    void enqueue(async loading => { calls.push(["new root and view", loading]); }, true);
+    void enqueue(async loading => { calls.push(["new root and view", loading]); }, false);
+    expect(calls).toEqual([["old root", false]]);
+    release();
+    await completion;
+    expect(calls).toEqual([["old root", false], ["new root and view", true]]);
   });
 });

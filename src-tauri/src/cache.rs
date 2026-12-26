@@ -1,4 +1,4 @@
-//! Temp-directory hygiene.
+//! Cleanup for temporary artifacts and completed video previews.
 //!
 //! The app drops work files in the OS temp dir: extracted preview-audio tracks
 //! (`snippit-a<idx>-<hash>-fs.m4a`), per-chunk WAVs (`snippit-chunk-<pid>-<seq>.wav`),
@@ -8,12 +8,15 @@
 //! reach a clean exit either. Left alone, /tmp accumulates a copy of every audio
 //! track of every clip ever previewed.
 //!
-//! Two halves, because either one alone leaks: a startup sweep deletes stale
-//! leftovers (the crash/kill case), and a clean exit deletes the artifacts the
-//! running session created. The sweep only ever touches names this app makes, so
-//! a user's own files in the temp dir are never at risk.
+//! A startup sweep deletes stale leftovers, and a clean exit deletes the
+//! temporary artifacts the running session created. Completed video previews
+//! live in the app cache and are pruned to a separate byte budget.
 
+use std::collections::{HashMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// How old a leftover must be before the startup sweep may delete it. A day is
@@ -132,6 +135,143 @@ pub fn sweep_temp_dir() -> usize {
     sweep_dir(&std::env::temp_dir(), SystemTime::now(), MAX_AGE)
 }
 
+pub const VIDEO_PREVIEW_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+const PREVIEW_LOCK_BUCKETS: u64 = 64;
+
+/// Keep generated video playable until the editor moves to another clip.
+/// A pending build also holds a lease, even if its editor generation has ended.
+#[derive(Default)]
+pub struct CompletedPreviews(Mutex<ActivePreviews>);
+
+#[derive(Default)]
+struct ActivePreviews {
+    generation: u64,
+    leases: HashMap<PathBuf, File>,
+}
+
+impl CompletedPreviews {
+    pub fn is_current(&self, generation: u64) -> bool {
+        self.0.lock().unwrap().generation == generation
+    }
+
+    pub fn advance(&self, generation: u64) -> HashSet<PathBuf> {
+        let mut active = self.0.lock().unwrap();
+        if generation <= active.generation {
+            return HashSet::new();
+        }
+        active.generation = generation;
+        std::mem::take(&mut active.leases)
+            .into_keys()
+            .filter_map(|path| path.parent().map(Path::to_path_buf))
+            .collect()
+    }
+
+    pub fn prepare(path: &Path) -> io::Result<File> {
+        let lease = preview_lock(path)?;
+        lease.lock_shared()?;
+        Ok(lease)
+    }
+
+    pub fn retain(&self, generation: u64, path: &Path, lease: File) -> bool {
+        let mut active = self.0.lock().unwrap();
+        if generation != active.generation {
+            return false;
+        }
+        active.leases.insert(path.to_owned(), lease);
+        true
+    }
+}
+
+fn completed_preview_key(path: &Path) -> Option<u64> {
+    // Older versions used bare hex names. Recognize them only inside the
+    // app-owned proxies directory, never in the OS temp directory itself.
+    let extension = path.extension()?.to_str()?;
+    let stem = path.file_stem()?.to_str()?;
+    let key = match stem.strip_suffix("-vo") {
+        Some(key) if crate::setup::VIDEO_EXTENSIONS.contains(&extension) => key,
+        None if extension == "mp4" => stem,
+        _ => return None,
+    };
+    if key.len() > 16 || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    key.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        .then(|| u64::from_str_radix(key, 16).ok())
+        .flatten()
+}
+
+fn preview_lock(path: &Path) -> io::Result<File> {
+    let key = completed_preview_key(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid preview cache name"))?;
+    let lock = path.with_file_name(format!(
+        ".snippit-preview-{}.lock",
+        key % PREVIEW_LOCK_BUCKETS
+    ));
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)
+}
+
+/// Prune the oldest completed files first. The fixed number of lock buckets
+/// protects builds and active editors across app processes. A busy bucket can
+/// temporarily put the cache over budget.
+pub fn prune_video_previews(dir: &Path, budget: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if completed_preview_key(&path).is_none() {
+            continue;
+        }
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        total = total.saturating_add(meta.len());
+        let age = preview_last_used(&meta);
+        candidates.push((age, path, meta.len()));
+    }
+    candidates.sort_unstable();
+    let mut removed = 0;
+    for (age, path, size) in candidates {
+        if total <= budget {
+            break;
+        }
+        let Ok(lease) = preview_lock(&path) else {
+            continue;
+        };
+        if lease.try_lock().is_err() {
+            continue;
+        }
+        // A producer could have used or replaced the file since we listed it.
+        if path.symlink_metadata().is_ok_and(|meta| {
+            meta.is_file() && preview_last_used(&meta) == age && meta.len() == size
+        }) && std::fs::remove_file(&path).is_ok()
+        {
+            total = total.saturating_sub(size);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn preview_last_used(meta: &std::fs::Metadata) -> SystemTime {
+    meta.accessed()
+        .into_iter()
+        .chain(meta.modified())
+        .max()
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
 /// Session paths are audio files. Never recursively delete a replacement directory.
 pub fn remove_paths(paths: &[PathBuf]) -> usize {
     paths
@@ -143,7 +283,50 @@ pub fn remove_paths(paths: &[PathBuf]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, FileTimes};
+
+    #[test]
+    fn preview_budget_prunes_inactive_files_without_touching_leases_or_unrelated_files() {
+        let dir = test_dir("completed");
+        let oldest = dir.join("a1.mp4");
+        let next = dir.join("a2-vo.mov");
+        let active = dir.join("a3-vo.mp4");
+        let building = dir.join("a4.mp4");
+        let unrelated = dir.join("family.mp4");
+        for (i, path) in [&oldest, &next, &active, &building, &unrelated]
+            .into_iter()
+            .enumerate()
+        {
+            fs::write(path, b"xyz").unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(100 + i as u64);
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(FileTimes::new().set_accessed(time).set_modified(time))
+                .unwrap();
+        }
+        fs::create_dir(dir.join("a5.mp4")).unwrap();
+        let cache = CompletedPreviews::default();
+        assert!(cache.advance(2).is_empty());
+        assert!(cache.retain(2, &active, CompletedPreviews::prepare(&active).unwrap()));
+        let pending = CompletedPreviews::prepare(&building).unwrap();
+        assert_eq!(prune_video_previews(&dir, 9), 1);
+        assert!(!oldest.exists());
+        assert!(next.exists());
+        assert!(active.exists());
+        assert!(building.exists());
+        assert!(unrelated.exists());
+        assert_eq!(prune_video_previews(&dir, 0), 1);
+        assert!(active.exists());
+        assert!(building.exists());
+        assert_eq!(cache.advance(3), HashSet::from([dir.clone()]));
+        assert!(!cache.retain(2, &building, pending));
+        assert_eq!(prune_video_previews(&dir, 0), 2);
+        assert!(unrelated.exists());
+        assert!(dir.join("a5.mp4").is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn test_dir(tag: &str) -> PathBuf {
         let dir =

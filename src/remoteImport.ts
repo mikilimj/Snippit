@@ -1,26 +1,64 @@
-import { storageImportClips } from "./api";
+import { storageCancelSelection, storageImportClips, storageUploadSelected } from "./api";
 
-export async function importRemoteSelection(
+export function importRemoteSelection(
   paths: string[],
-  shouldStop: () => boolean,
-  onProgress: (checked: number, imported: number) => void,
+  signal: AbortSignal,
+  onProgress: (checked: number, completed: number) => void,
+) {
+  return runSelection(storageImportClips, paths, signal, onProgress);
+}
+
+export function uploadRemoteSelection(
+  paths: string[],
+  signal: AbortSignal,
+  onProgress: (checked: number, completed: number) => void,
+) {
+  return runSelection(
+    (names, id, progress) => storageUploadSelected(names, id, progress, []),
+    paths,
+    signal,
+    onProgress,
+  );
+}
+
+async function runSelection(
+  run: typeof storageImportClips,
+  paths: string[],
+  signal: AbortSignal,
+  onProgress: (checked: number, completed: number) => void,
 ) {
   const remaining = new Set(paths);
-  const problems = new Set<string>();
-  let imported = 0;
-  let checked = 0;
-  for (const path of paths) {
-    if (shouldStop()) break;
-    try {
-      const result = await storageImportClips([path]);
-      imported += result.imported;
-      if (result.failed.length === 0) remaining.delete(path);
-      for (const [name, reason] of result.failed) problems.add(`${name}: ${reason}`);
-      if (result.metadataWarning) problems.add(result.metadataWarning);
-    } catch (error) {
-      problems.add(`${path}: ${error}`);
-    }
-    onProgress(++checked, imported);
+  const problems: string[] = [];
+  let completedCount = 0;
+  if (signal.aborted || remaining.size === 0) return { completedCount, problems, remaining };
+
+  const jobId = crypto.randomUUID();
+  let started = false;
+  let requested = false;
+  const cancel = () => {
+    // The first progress event confirms the Rust job is registered. An abort
+    // before that event stays pending until there is a job to cancel.
+    if (!started || requested) return;
+    requested = true;
+    void storageCancelSelection(jobId).catch(error => problems.push(String(error)));
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const result = await run([...remaining], jobId, ({ checked, completed }) => {
+      started = true;
+      if (signal.aborted) cancel();
+      onProgress(checked, completed);
+    });
+    for (const path of result.completed) remaining.delete(path);
+    completedCount = result.completed.length;
+    for (const [name, error] of result.failed) problems.push(`${name}: ${error}`);
+    for (const warning of result.warnings) problems.push(warning);
+    if (result.stopped) problems.push(result.stopped);
+    if (signal.aborted && remaining.size > 0) problems.push("Stopped after the current recording.");
+  } catch (error) {
+    problems.push(String(error));
+  } finally {
+    signal.removeEventListener("abort", cancel);
   }
-  return { imported, problems: [...problems], remaining };
+  return { completedCount, problems, remaining };
 }

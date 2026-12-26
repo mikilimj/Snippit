@@ -6,21 +6,25 @@
 // the key sync_state stores. null when the clip lives outside the Clips folder.
 export function clipRelName(appRoot: string | null | undefined, path: string): string | null {
   if (typeof appRoot !== "string") return null;
-  const norm = path.replace(/\\/g, "/");
-  const prefix = `${appRoot.replace(/\\/g, "/").replace(/\/$/, "")}/Clips/`;
-  return norm.startsWith(prefix) ? norm.slice(prefix.length) : null;
+  const normalizedRoot = appRoot.replace(/\\/g, "/").replace(/\/+$/, "");
+  const prefix = `${normalizedRoot}/Clips/`;
+  const normalizedPath = path.replace(/\\/g, "/");
+  const windowsRoot = /^[a-z]:\//i.test(prefix) || prefix.startsWith("//");
+  const prefixMatches = windowsRoot
+    ? normalizedPath.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
+    : normalizedPath.startsWith(prefix);
+  if (!prefixMatches) return null;
+  const relative = normalizedPath.slice(prefix.length);
+  return relative.split("/").every(part => part && part !== "." && part !== "..") ? relative : null;
 }
 
-/**
- * Whether a clip can be dropped from the library while its file stays on disk.
- *
- * Clips inside `Clips/` are the app's own copies and the folder watcher re-indexes
- * them on the next scan, so "remove from Snippit only" would just make them
- * reappear — for those, deleting the file is the only real removal. Files opened
- * in place from anywhere else are never re-indexed, so hiding them is fine.
- */
-export function canRemoveIndexOnly(appRoot: string | null | undefined, path: string): boolean {
-  return clipRelName(appRoot, path) === null;
+/** Present managed recordings stay indexed. A confirmed missing recording can be forgotten. */
+export function canRemoveIndexOnly(
+  appRoot: string | null | undefined,
+  path: string,
+  confirmedMissing = false,
+): boolean {
+  return confirmedMissing || clipRelName(appRoot, path) === null;
 }
 
 /** Last path segment, for labelling a folder without its full path. */

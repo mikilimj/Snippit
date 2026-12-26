@@ -12,23 +12,10 @@ import {
   type StorageStatus,
   type SyncSettings,
 } from "./api";
-import { customSizeCommit } from "./syncDiff";
+import { customSizeCommit, percentToMode, providerLabel, type SizeMode } from "./syncDiff";
 
 type OauthProvider = "dropbox" | "drive";
 type Provider = "sftp" | OauthProvider;
-
-function providerLabel(provider: string): string {
-  switch (provider) {
-    case "sftp":
-      return "SFTP server";
-    case "dropbox":
-      return "Dropbox";
-    case "drive":
-      return "Google Drive";
-    default:
-      return provider;
-  }
-}
 
 /**
  * Provider-connect flow: three provider choices, then either the SFTP form
@@ -203,16 +190,6 @@ export function StorageConnectForm({ onConnected }: { onConnected: () => void })
       {error && <div className="msg-error">{error}</div>}
     </div>
   );
-}
-
-type SizeMode = "full" | "75" | "50" | "25" | "custom";
-
-function percentToMode(p: number | null): SizeMode {
-  if (p === null) return "full";
-  if (p === 75) return "75";
-  if (p === 50) return "50";
-  if (p === 25) return "25";
-  return "custom";
 }
 
 function SizeSelect({
@@ -440,7 +417,7 @@ export function StorageSection({ onOpenDiff }: { onOpenDiff?: () => void }) {
           value={settings?.localSizePercent ?? null}
           disabled={!settings || saving}
           onSave={value => saveSettings({ localSizePercent: value })}
-          warning="Shrinking permanently re-encodes new recordings on this PC."
+          warning="Only recordings created in Snippit’s Clips folder while this setting is active can shrink after a verified upload."
         />
         {settingsMsg && <div className="msg-error">{settingsMsg}</div>}
       </div>

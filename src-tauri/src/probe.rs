@@ -217,6 +217,25 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn storage_probe_excludes_cover_art_data_and_unrecognized_streams() {
+        for extra in [
+            serde_json::json!({"codec_type":"video", "disposition":{"attached_pic":1}}),
+            serde_json::json!({"codec_type":"data"}),
+            serde_json::json!({"codec_type":"attachment"}),
+            serde_json::json!({}),
+        ] {
+            let fixture = serde_json::json!({
+                "format":{"duration":"1.0"},
+                "streams":[{"codec_type":"video","width":64,"height":64,"disposition":{"attached_pic":0}}, extra],
+            });
+            assert!(crate::media::StorageStreams::from_probe(
+                &serde_json::to_vec(&fixture).unwrap()
+            )
+            .is_err());
+        }
+    }
+
     const SAMPLE: &str = r#"{
       "streams": [
         { "index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080 },
