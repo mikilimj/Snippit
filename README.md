@@ -44,9 +44,12 @@ nothing to install separately.
 - **Clip library** — a persistent, searchable library with favorites and folders,
   backed by SQLite, plus watch-mode folders that auto-index new recordings as they
   land on disk. Click a clip's name to rename it, right-click a card to file it
-  into a folder, favourite it, or delete it — with a confirmation that offers
-  "remove from Snippit only" (for files kept outside the app's `Clips/` folder)
-  or erasing the file itself.
+  into a folder, favourite it, or delete it. You can remove missing entries and
+  files kept outside the app's `Clips/` folder from the library alone.
+- **Portable library bundles** — export the index and settings as a ZIP with
+  optional recordings. To resume an interrupted media export, choose the same
+  destination again. The destination needs room for verified working copies
+  and the final ZIP until the export completes.
 - **Sequence export & compression** — stitch multiple trimmed clips into one
   export, or re-encode down to a target file size.
 - **Remote storage sync** — mirror your `Clips/` folder to SFTP, Dropbox, or
@@ -72,19 +75,35 @@ Arch Linux users can install from the **AUR** instead — see
 
 ### Building from source
 
-**Requirements:** [Node.js](https://nodejs.org/), the [Rust toolchain](https://rustup.rs/)
-(`cargo`), and [Go](https://go.dev/dl/) for the private sync binary.
+Install [Node.js](https://nodejs.org/), the [Rust toolchain](https://rustup.rs/),
+[Go](https://go.dev/dl/) and the native dependencies for your platform.
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+
+The release targets are Linux x86-64 (`x86_64-unknown-linux-gnu`) and Windows
+x86-64 (`x86_64-pc-windows-msvc`). Run the scripts from Git Bash on Windows.
+For local development on macOS, install FFmpeg and FFprobe (`brew install ffmpeg`)
+and use your native Rust target (`aarch64-apple-darwin` on Apple silicon or
+`x86_64-apple-darwin` on Intel).
 
 ```bash
 git clone https://github.com/mikilimj/Snippit.git
 cd Snippit
-npm install
+npm ci
+bash scripts/ffmpeg/stage.sh
 bash scripts/rclone/build.sh
 ```
 
-On Windows, run the sidecar script from Git Bash with the
-`x86_64-pc-windows-msvc` argument. The script verifies the pinned rclone source
-and runs both account API fixture tests before staging the binary for Tauri.
+The scripts accept an explicit target as their first argument, defaulting to
+the native Rust or Go host. They stage `ffmpeg-<target>`, `ffprobe-<target>`,
+and `snippit-rclone-<target>` under `src-tauri/binaries/` with an `.exe` suffix
+on Windows. The media script verifies the pinned Linux and Windows archives
+before extracting them. The rclone script verifies its pinned source and
+runs both account API fixture tests before building.
+
+Run `cargo test --locked --manifest-path src-tauri/Cargo.toml` after staging.
+Cargo places the sidecars beside the built app, and media integration tests use
+those copies directly. For manual media commands, use the executables in
+`src-tauri/target/debug/` or add that directory to your PATH.
 
 Run in development mode (hot reload for both the React frontend and Rust backend):
 
