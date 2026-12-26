@@ -1,5 +1,29 @@
 import { describe, expect, it } from "vitest";
-import { customSizeCommit, displayNameFor, formatSize, percentIsValid } from "./syncDiff";
+import { clipsByRelativeName, customSizeCommit, displayNameFor, formatSize, percentIsValid, percentToMode, providerLabel } from "./syncDiff";
+
+describe("clipsByRelativeName", () => {
+  it("keeps nested duplicates distinct and excludes recordings outside Clips", () => {
+    const root = { path: "C:\\Snippit\\Clips\\a.mp4", displayName: "Root" };
+    const nested = { path: "C:\\Snippit\\Clips\\archive\\a.mp4", displayName: "Archive" };
+    const outside = { path: "C:\\archive\\a.mp4", displayName: "Outside" };
+    const rows = clipsByRelativeName("C:\\Snippit\\", [nested, outside, root]);
+    expect(rows.get("a.mp4")).toBe(root);
+    expect(rows.get("archive/a.mp4")).toBe(nested);
+    expect(rows.size).toBe(2);
+    expect(clipsByRelativeName(null, [root]).size).toBe(0);
+  });
+});
+
+describe("storage settings labels", () => {
+  it("maps providers and presets while keeping other percentages editable", () => {
+    expect(["sftp", "dropbox", "drive", "fixture"].map(providerLabel)).toEqual([
+      "SFTP server", "Dropbox", "Google Drive", "fixture",
+    ]);
+    expect([null, 75, 50, 25, 42].map(percentToMode)).toEqual([
+      "full", "75", "50", "25", "custom",
+    ]);
+  });
+});
 
 describe("formatSize", () => {
   it("formats bytes, MB and GB", () => {

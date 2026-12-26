@@ -1,29 +1,15 @@
 import { useDialogFocus } from "./useDialogFocus";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   mediaUrl,
   storageScanDiff,
   storageDeleteRemote,
   storageDownloadThumb,
-  storageUploadSelected,
   type ClipRow,
   type SyncDiffResult,
 } from "./api";
-import { formatSize, formatDate, displayNameFor } from "./syncDiff";
-import { importRemoteSelection } from "./remoteImport";
-
-// `localOnly` rel-names are `/`-separated paths relative to the watched Clips/
-// folder (same shape as `remoteOnly[].path`) — never an absolute path, so they
-// can't be compared to `ClipRow.path` directly. Match by normalized suffix
-// instead of reconstructing an absolute path from the app root: it's robust to
-// both path-separator conventions and doesn't need the root passed in.
-function findLibraryRow(rel: string, library: ClipRow[]): ClipRow | undefined {
-  const relNorm = rel.replace(/\\/g, "/");
-  return library.find(e => {
-    const p = e.path.replace(/\\/g, "/");
-    return p === relNorm || p.endsWith("/" + relNorm);
-  });
-}
+import { clipsByRelativeName, formatSize, formatDate, displayNameFor } from "./syncDiff";
+import { importRemoteSelection, uploadRemoteSelection } from "./remoteImport";
 
 type LoadState =
   | { kind: "loading" }
@@ -40,10 +26,12 @@ type LoadState =
  */
 function DiffThumb({
   rel,
+  recordingObject,
   localPath,
   mediaEndpoint,
 }: {
   rel: string | null; // set => lazily fetch this remote thumb when visible
+  recordingObject?: string | null;
   localPath: string | null; // pre-known local thumbnail, if any
   mediaEndpoint: string | null;
 }) {
@@ -60,7 +48,7 @@ function DiffThumb({
       (entries, obs) => {
         if (!entries.some(e => e.isIntersecting)) return;
         obs.disconnect();
-        storageDownloadThumb(rel)
+        storageDownloadThumb(rel, recordingObject)
           .then(p => {
             if (!cancelled) setResolved(p);
           })
@@ -75,7 +63,7 @@ function DiffThumb({
       cancelled = true;
       io.disconnect();
     };
-  }, [rel, resolved, failed]);
+  }, [rel, recordingObject, resolved, failed]);
 
   const url = resolved ? mediaUrl(mediaEndpoint, resolved) : undefined;
   if (url) {
@@ -97,11 +85,13 @@ export function SyncDiffModal({
   onClose,
   onImported,
   library,
+  appRoot,
   mediaEndpoint,
 }: {
   onClose: () => void;
   onImported: () => void;
   library: ClipRow[];
+  appRoot: string | null | undefined;
   mediaEndpoint: string | null;
 }) {
   const dialogRef = useDialogFocus();
@@ -113,20 +103,19 @@ export function SyncDiffModal({
   const [importing, setImporting] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
-
-  // Cancellation, and the guard against setState after unmount: the import
-  // loop checks this ref between individual downloads.
-  const cancelRef = useRef(false);
+  const jobRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
+  const clipsByName = useMemo(() => clipsByRelativeName(appRoot, library), [appRoot, library]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      jobRef.current?.abort();
     };
   }, []);
 
-  function scan(keepRemote = new Set<string>()) {
+  function scan(keepRemote = new Set<string>(), keepLocal = new Set<string>()) {
     setState({ kind: "loading" });
     setSelectedRemote(keepRemote);
     setSelectedLocal(new Set());
@@ -137,6 +126,7 @@ export function SyncDiffModal({
         setSelectedRemote(new Set(diff.remoteOnly
           .filter(file => keepRemote.has(file.path))
           .map(file => file.path)));
+        setSelectedLocal(new Set(diff.localOnly.filter(name => keepLocal.has(name))));
       })
       .catch(err => {
         if (!mountedRef.current) return;
@@ -200,53 +190,52 @@ export function SyncDiffModal({
     }
   }
 
-  // Import is structured as one `storageImportClips` call per selected row
-  // (rather than a single call with the whole array) so that: (1) progress
-  // can honestly read "Importing k of n…" instead of a single opaque
-  // "Importing…", and (2) cancellation has somewhere to take effect —
-  // `cancelRef` is checked between rows, so a Cancel click stops before the
-  // next download starts rather than only being able to abort before the
-  // batch begins.
   async function importSelected() {
     const rels = Array.from(selectedRemote);
-    if (rels.length === 0) return;
-    cancelRef.current = false;
+    if (rels.length === 0 || jobRef.current || state.kind !== "ready") return;
+    const job = new AbortController();
+    jobRef.current = job;
     setImporting(true);
     setImportMsg(`Importing 0 of ${rels.length}…`);
-    const { imported, problems, remaining } = await importRemoteSelection(
+    const { completedCount, problems, remaining } = await importRemoteSelection(
       rels,
-      () => cancelRef.current || !mountedRef.current,
+      state.diff.restoreBinding,
+      job.signal,
       (checked, count) => {
         if (mountedRef.current) setImportMsg(`Checked ${checked} of ${rels.length} · ${count} imported…`);
       },
     );
+    jobRef.current = null;
     if (!mountedRef.current) return;
     setImporting(false);
-    setImportMsg([`Imported ${imported} of ${rels.length}.`, ...problems].join(" "));
-    onImported();
-    scan(remaining);
-  }
-
-  function cancelImport() {
-    cancelRef.current = true;
+    setImportMsg([`Imported ${completedCount} of ${rels.length}.`, ...problems].join(" "));
+    if (completedCount > 0) onImported();
+    scan(remaining, selectedLocal);
   }
 
   async function uploadSelected() {
     const relNames = Array.from(selectedLocal);
-    if (!relNames.length) return;
+    if (!relNames.length || jobRef.current || state.kind !== "ready") return;
+    const job = new AbortController();
+    jobRef.current = job;
     setUploading(true);
-    try {
-      const result = await storageUploadSelected(relNames);
-      if (mountedRef.current) setImportMsg(`${result.queued} queued, ${result.alreadyActive} already queued or uploading.`);
-    } catch (error) {
-      if (mountedRef.current) setImportMsg(String(error));
-    } finally {
-      if (mountedRef.current) setUploading(false);
-    }
+    setImportMsg(`Uploading 0 of ${relNames.length}…`);
+    const { completedCount, problems, remaining } = await uploadRemoteSelection(
+      relNames,
+      job.signal,
+      (checked, count) => {
+        if (mountedRef.current) setImportMsg(`Checked ${checked} of ${relNames.length} · ${count} uploaded…`);
+      },
+    );
+    jobRef.current = null;
+    if (!mountedRef.current) return;
+    setUploading(false);
+    setImportMsg([`Uploaded ${completedCount} of ${relNames.length}.`, ...problems].join(" "));
+    scan(selectedRemote, remaining);
   }
 
   function handleBackdropClick() {
-    if (!importing) onClose();
+    if (!importing && !uploading) onClose();
   }
 
   return (
@@ -265,8 +254,8 @@ export function SyncDiffModal({
           <button
             className="modal-close"
             onClick={onClose}
-            disabled={importing}
-            title={importing ? "Finish or cancel the import first" : undefined}
+            disabled={importing || uploading}
+            title={importing || uploading ? "Finish or cancel the transfer first" : undefined}
             aria-label="Close"
           >
             ×
@@ -302,22 +291,22 @@ export function SyncDiffModal({
                         <input
                           type="checkbox"
                           checked={selectedRemote.has(f.path)}
-                          disabled={importing}
+                          disabled={importing || uploading}
                           onChange={() => toggleRemote(f.path)}
                         />
-                        <DiffThumb rel={f.path} localPath={null} mediaEndpoint={mediaEndpoint} />
+                        <DiffThumb key={f.recordingObject ?? f.path} rel={f.path} recordingObject={f.recordingObject} localPath={null} mediaEndpoint={mediaEndpoint} />
                         <div className="diff-row-text">
                           <span className="diff-row-name" title={f.path}>
                             {displayNameFor(f.path, null)}
                           </span>
                           <span className="diff-row-meta">
                             {formatDate(f.modTime)} · {formatSize(f.size)}
-                            {state.diff.conflicts.includes(f.path) && " · A local file occupies this path"}
+                            {state.diff.conflicts.includes(f.path) && " · This recording needs review"}
                           </span>
                         </div>
                         <button
                           className="btn-cancel diff-delete-btn"
-                          disabled={deleting.has(f.path)}
+                          disabled={importing || uploading || deleting.has(f.path)}
                           onClick={() => deleteRemote(f.path)}
                         >
                           {deleting.has(f.path) ? "Deleting…" : "Delete from server"}
@@ -328,18 +317,19 @@ export function SyncDiffModal({
                 )}
               </DiffSection>
 
-              <DiffSection title="On this PC, not on server">
+              <DiffSection title="Local recordings available to upload">
                 {state.diff.localOnly.length === 0 ? (
                   <p className="diff-empty">Nothing: this PC matches the server.</p>
                 ) : (
                   <ul className="diff-list">
                     {state.diff.localOnly.map(rel => {
-                      const row = findLibraryRow(rel, library);
+                      const row = clipsByName.get(rel);
                       return (
                         <li key={rel} className="diff-row">
                           <input
                             type="checkbox"
                             checked={selectedLocal.has(rel)}
+                            disabled={importing || uploading}
                             onChange={() => toggleLocal(rel)}
                           />
                           <DiffThumb rel={null} localPath={row?.thumbnailPath ?? null} mediaEndpoint={mediaEndpoint} />
@@ -349,6 +339,7 @@ export function SyncDiffModal({
                             </span>
                             <span className="diff-row-meta">
                               {row ? formatDate(row.addedAt) : "n/a"}
+                              {state.diff.conflicts.includes(rel) && " · Move the server copy before uploading"}
                             </span>
                           </div>
                         </li>
@@ -367,20 +358,20 @@ export function SyncDiffModal({
           <div className="diff-footer">
             <span className="diff-import-msg">{importMsg}</span>
             <div className="diff-footer-actions">
-              {importing && (
-                <button className="btn-cancel" onClick={cancelImport}>Cancel</button>
+              {(importing || uploading) && (
+                <button className="btn-cancel" onClick={() => jobRef.current?.abort()}>Cancel</button>
               )}
               <button
                 className="btn-sm"
                 onClick={uploadSelected}
-                disabled={selectedLocal.size === 0 || uploading}
+                disabled={selectedLocal.size === 0 || uploading || importing || deleting.size > 0}
               >
                 {uploading ? "Uploading…" : `Upload selected to server (${selectedLocal.size})`}
               </button>
               <button
                 className="btn-export"
                 onClick={importSelected}
-                disabled={selectedRemote.size === 0 || importing}
+                disabled={selectedRemote.size === 0 || importing || uploading || deleting.size > 0}
               >
                 {importing ? "Importing…" : `Import selected to PC (${selectedRemote.size})`}
               </button>

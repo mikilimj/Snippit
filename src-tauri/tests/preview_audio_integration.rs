@@ -1,16 +1,23 @@
-use std::process::Command;
+mod support;
 
 use snippit_lib::media::{build_audio_chunk_args, build_video_only_args, patch_wav_sizes};
 
 /// Generates the same kind of file `prepare_audio_tracks` produces: an AAC
 /// m4a with a known sine tone.
 fn generate_tone_m4a(path: &str, secs: u32) {
-    let gen = Command::new("ffmpeg")
+    let gen = support::sidecar("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate=48000:duration={secs}"),
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:sample_rate=48000:duration={secs}"),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
             path,
         ])
         .status()
@@ -24,7 +31,7 @@ fn decode_chunk(src: &str, start: f64, dur: f64) -> Vec<u8> {
         std::process::id()
     ));
     let out_s = out_path.to_str().unwrap();
-    let out = Command::new("ffmpeg")
+    let out = support::sidecar("ffmpeg")
         .args(build_audio_chunk_args(src, start, dur, out_s))
         .output()
         .expect("ffmpeg chunk decode runs");
@@ -111,7 +118,10 @@ fn adjacent_audio_chunks_join_gaplessly() {
     }
     // A misaligned seam on a 440Hz tone produces deltas in the thousands; the
     // decoder's rounding jitter stays within a couple of LSBs.
-    assert!(max_delta <= 2, "chunk seam deviates audibly: max sample delta {max_delta}");
+    assert!(
+        max_delta <= 2,
+        "chunk seam deviates audibly: max sample delta {max_delta}"
+    );
 
     let _ = std::fs::remove_file(&src);
 }
@@ -132,7 +142,7 @@ fn preview_outputs_keep_only_the_streams_the_player_needs() {
     )
     .unwrap();
     let src = src.to_str().unwrap();
-    let make = Command::new("ffmpeg")
+    let make = support::sidecar("ffmpeg")
         .args([
             "-y",
             "-f",
@@ -195,13 +205,13 @@ fn preview_outputs_keep_only_the_streams_the_player_needs() {
             PreviewKind::Proxy,
         ),
     ] {
-        let make = Command::new("ffmpeg").args(args).output().unwrap();
+        let make = support::sidecar("ffmpeg").args(args).output().unwrap();
         assert!(
             make.status.success(),
             "{}",
             String::from_utf8_lossy(&make.stderr)
         );
-        let probe = Command::new("ffprobe")
+        let probe = support::sidecar("ffprobe")
             .args([
                 "-v",
                 "error",

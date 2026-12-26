@@ -17,6 +17,12 @@ describe("clipRelName", () => {
     expect(clipRelName("C:\\Snippit", "C:\\Snippit\\Clips\\clip.mp4")).toBe("clip.mp4");
   });
 
+  it("matches the Windows library root without changing the exact relative name", () => {
+    expect(clipRelName("C:/Snippit//", "c:/snippit/clips/Sub/Clip.MP4")).toBe("Sub/Clip.MP4");
+    expect(clipRelName(ROOT, `${ROOT}/Clips/../Exports/clip.mp4`)).toBeNull();
+    expect(clipRelName(ROOT, `${ROOT}/Clips/`)).toBeNull();
+  });
+
   it("is null outside Clips/", () => {
     expect(clipRelName(ROOT, "/videos/elsewhere/clip.mp4")).toBeNull();
     expect(clipRelName(ROOT, `${ROOT}/Exports/clip.mp4`)).toBeNull();
@@ -33,6 +39,10 @@ describe("canRemoveIndexOnly", () => {
     expect(canRemoveIndexOnly(ROOT, `${ROOT}/Clips/clip.mp4`)).toBe(false);
   });
 
+  it("allows forgetting a confirmed missing managed recording", () => {
+    expect(canRemoveIndexOnly(ROOT, `${ROOT}/Clips/clip.mp4`, true)).toBe(true);
+  });
+
   it("allows for files opened in place from another folder", () => {
     expect(canRemoveIndexOnly(ROOT, "/videos/elsewhere/clip.mp4")).toBe(true);
   });
@@ -47,6 +57,7 @@ describe("basename", () => {
     expect(basename("/videos/recordings")).toBe("recordings");
     expect(basename("C:\\videos\\recordings")).toBe("recordings");
     expect(basename("/videos/recordings/")).toBe("recordings");
+    expect(basename("C:\\videos\\recordings\\")).toBe("recordings");
   });
 });
 

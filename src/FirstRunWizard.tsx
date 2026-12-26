@@ -39,7 +39,8 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
   const [restoreSelected, setRestoreSelected] = useState<Set<string>>(new Set());
   const [importProgress, setImportProgress] = useState<string | null>(null);
   const importing = importProgress !== null;
-  const cancelRestore = useRef(false);
+  const restoreJob = useRef<AbortController | null>(null);
+  useEffect(() => () => restoreJob.current?.abort(), []);
 
   async function checkRootPath(path: string) {
     try {
@@ -126,21 +127,24 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
   }
 
   async function finishRestore() {
-    if (!setupResult || importing) return;
+    if (!setupResult || importing || !remoteDiff) return;
     const paths = [...restoreSelected];
     if (paths.length === 0) {
       onComplete(setupResult);
       return;
     }
 
-    cancelRestore.current = false;
+    const job = new AbortController();
+    restoreJob.current = job;
     setImportProgress(`Checked 0 of ${paths.length}`);
     setError(null);
-    const { imported, problems, remaining } = await importRemoteSelection(
+    const { completedCount, problems, remaining } = await importRemoteSelection(
       paths,
-      () => cancelRestore.current,
+      remoteDiff.restoreBinding,
+      job.signal,
       checked => setImportProgress(`Checked ${checked} of ${paths.length}`),
     );
+    restoreJob.current = null;
     setImportProgress(null);
     setRestoreSelected(remaining);
     setRemoteDiff(prev => prev && ({
@@ -148,7 +152,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
       remoteOnly: prev.remoteOnly.filter(file => !restoreSelected.has(file.path) || remaining.has(file.path)),
     }));
     if (remaining.size > 0 || problems.length > 0) {
-      setError([`Restored ${imported} recordings.`, ...problems].join(" "));
+      setError([`Restored ${completedCount} of ${paths.length} recordings.`, ...problems].join(" "));
       return;
     }
     onComplete(setupResult);
@@ -349,7 +353,7 @@ export function FirstRunWizard({ onComplete }: FirstRunWizardProps) {
             {connected && diffError === null && (
               <div className="wiz-nav wiz-nav-single">
                 {importing && (
-                  <button className="btn-cancel" onClick={() => { cancelRestore.current = true; }}>
+                  <button className="btn-cancel" onClick={() => restoreJob.current?.abort()}>
                     Cancel
                   </button>
                 )}

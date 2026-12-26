@@ -1,14 +1,26 @@
-use std::process::Command;
+mod support;
 
 use snippit_lib::export::{build_sequence_args, ExportDevice, MusicOverlay, Segment, TrackConfig};
 
 fn gen_clip(path: &str, size: &str, freq: u32) {
-    let ok = Command::new("ffmpeg")
+    let ok = support::sidecar("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", &format!("testsrc=duration=2:size={size}:rate=30"),
-            "-f", "lavfi", "-i", &format!("sine=frequency={freq}:duration=2"),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc=duration=2:size={size}:rate=30"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:duration=2"),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
             path,
         ])
         .status()
@@ -36,32 +48,68 @@ fn stitches_two_clips_with_looped_music() {
     gen_clip(a_s, "320x240", 440);
     gen_clip(b_s, "640x480", 660);
     // A 1s music bed so looping to the 4s sequence length is exercised.
-    let mgen = Command::new("ffmpeg")
-        .args(["-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=1", "-c:a", "aac", m_s])
+    let mgen = support::sidecar("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=1",
+            "-c:a",
+            "aac",
+            m_s,
+        ])
         .status()
         .expect("ffmpeg runs");
     assert!(mgen.success(), "music generation failed");
 
     let segments = vec![
-        Segment { input: a_s.into(), in_secs: 0.0, out_secs: 2.0, tracks: vec![] },
-        Segment { input: b_s.into(), in_secs: 0.0, out_secs: 2.0, tracks: vec![] },
+        Segment {
+            input: a_s.into(),
+            in_secs: 0.0,
+            out_secs: 2.0,
+            tracks: None,
+        },
+        Segment {
+            input: b_s.into(),
+            in_secs: 0.0,
+            out_secs: 2.0,
+            tracks: None,
+        },
     ];
-    let overlay = MusicOverlay { path: m_s.into(), volume: 0.3, loop_to_length: true };
-    let args =
-        build_sequence_args(&segments, 640, 360, Some(&overlay), out_s, &ExportDevice::Cpu, None);
+    let overlay = MusicOverlay {
+        path: m_s.into(),
+        volume: 0.3,
+        loop_to_length: true,
+    };
+    let args = build_sequence_args(
+        &segments,
+        640,
+        360,
+        Some(&overlay),
+        out_s,
+        &ExportDevice::Cpu,
+        None,
+    );
 
-    let run = Command::new("ffmpeg").args(args).status().expect("ffmpeg runs");
+    let run = support::sidecar("ffmpeg")
+        .args(args)
+        .status()
+        .expect("ffmpeg runs");
     assert!(run.success(), "sequence export failed");
 
     let bytes = std::fs::read(&out).expect("output exists");
     assert_eq!(&bytes[4..8], b"ftyp", "not an MP4");
 
     // ~4s (2 + 2), one video + one audio stream at the target height.
-    let probe = Command::new("ffprobe")
+    let probe = support::sidecar("ffprobe")
         .args([
-            "-v", "error",
-            "-show_entries", "format=duration:stream=codec_type,height",
-            "-of", "default=noprint_wrappers=1",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration:stream=codec_type,height",
+            "-of",
+            "default=noprint_wrappers=1",
             out_s,
         ])
         .output()
@@ -95,14 +143,35 @@ fn sequence_mixes_all_enabled_audio_tracks_of_a_segment() {
     let _ = std::fs::remove_file(&out);
 
     // Stream 0 video, stream 1 silent audio, stream 2 a 880 Hz tone.
-    let gen = Command::new("ffmpeg")
+    let gen = support::sidecar("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=30",
-            "-f", "lavfi", "-t", "2", "-i", "anullsrc=r=44100:cl=stereo",
-            "-f", "lavfi", "-i", "sine=frequency=880:duration=2",
-            "-map", "0:v", "-map", "1:a", "-map", "2:a",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-t",
+            "2",
+            "-i",
+            "anullsrc=r=44100:cl=stereo",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=880:duration=2",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             src_s,
         ])
         .status()
@@ -113,19 +182,40 @@ fn sequence_mixes_all_enabled_audio_tracks_of_a_segment() {
         input: src_s.into(),
         in_secs: 0.0,
         out_secs: 2.0,
-        tracks: vec![
-            TrackConfig { stream_index: 1, enabled: true, volume: 1.0 },
-            TrackConfig { stream_index: 2, enabled: true, volume: 1.0 },
-        ],
+        tracks: Some(vec![
+            TrackConfig {
+                stream_index: 1,
+                enabled: true,
+                volume: 1.0,
+            },
+            TrackConfig {
+                stream_index: 2,
+                enabled: true,
+                volume: 1.0,
+            },
+        ]),
     }];
     let args = build_sequence_args(&segments, 320, 240, None, out_s, &ExportDevice::Cpu, None);
-    let run = Command::new("ffmpeg").args(args).status().expect("ffmpeg runs");
+    let run = support::sidecar("ffmpeg")
+        .args(args)
+        .status()
+        .expect("ffmpeg runs");
     assert!(run.success(), "sequence export failed");
 
     // Output must have exactly one audio stream, and it must carry the tone —
     // the old mapping would have exported the silent track instead.
-    let probe = Command::new("ffmpeg")
-        .args(["-i", out_s, "-map", "0:a:0", "-af", "volumedetect", "-f", "null", "-"])
+    let probe = support::sidecar("ffmpeg")
+        .args([
+            "-i",
+            out_s,
+            "-map",
+            "0:a:0",
+            "-af",
+            "volumedetect",
+            "-f",
+            "null",
+            "-",
+        ])
         .output()
         .expect("ffmpeg volumedetect runs");
     let stderr = String::from_utf8_lossy(&probe.stderr);

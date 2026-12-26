@@ -25,7 +25,7 @@ npx vitest run                    # all TS unit tests
 npx vitest run src/trim.test.ts   # single TS test file
 
 cd src-tauri && cargo test                    # all Rust tests (unit + integration, incl. real ffmpeg invocations)
-cd src-tauri && cargo test trim_integration   # single integration test file
+cd src-tauri && cargo test --test trim_integration   # single integration test file
 ```
 
 No lint script is configured; `tsc` (via `npm run build`) is the type-check gate
@@ -100,9 +100,9 @@ into one output stream (video stream-copied, audio re-encoded to AAC).
   or the menu key opens the menu at the card, `F2` renames, `F` toggles favourite,
   and arrows/Home/End move through the open menu. Focus returns to the card when
   the menu closes.
-- `DeleteClipDialog.tsx` — the delete confirmation: "remove from Snippit only"
-  (offered only for files outside the app's `Clips/` folder, which the watcher
-  would otherwise re-index) or "delete the file from disk".
+- `DeleteClipDialog.tsx` — confirms disk deletion against the inspected file
+  revision. Missing entries and files outside the app's `Clips/` folder can
+  also be removed from the index alone.
 - `PlayerControls.tsx` — the transport buttons under the timetable: play/pause,
   position readout, mute + master preview volume and fullscreen. The `<video>` is
   rendered *without* native `controls` on purpose, so nothing overlays the picture

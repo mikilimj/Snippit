@@ -1,4 +1,4 @@
-use std::process::Command;
+mod support;
 
 use snippit_lib::media::build_thumbnail_args;
 
@@ -12,11 +12,17 @@ fn generates_a_real_jpeg_thumbnail_from_a_clip() {
     let _ = std::fs::remove_file(&thumb);
 
     // Generate a 3s 320x240 clip.
-    let gen = Command::new("ffmpeg")
+    let gen = support::sidecar("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=3:size=320x240:rate=30",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             src_s,
         ])
         .status()
@@ -24,7 +30,7 @@ fn generates_a_real_jpeg_thumbnail_from_a_clip() {
     assert!(gen.success(), "clip generation failed");
 
     // Build the thumbnail at t=1.0s, width 160.
-    let make = Command::new("ffmpeg")
+    let make = support::sidecar("ffmpeg")
         .args(build_thumbnail_args(src_s, thumb_s, 1.0, 160))
         .status()
         .expect("ffmpeg thumbnail runs");

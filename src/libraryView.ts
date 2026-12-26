@@ -92,3 +92,25 @@ export function createLibraryRequestGate() {
     },
   };
 }
+
+
+/** Run one view query at a time and replay the latest invalidation after it. */
+export function createLibraryRefresh() {
+  let running = false;
+  let pending: { load: (showLoading: boolean) => Promise<void>; showLoading: boolean } | undefined;
+
+  return async (load: (showLoading: boolean) => Promise<void>, showLoading: boolean) => {
+    pending = { load, showLoading: showLoading || pending?.showLoading === true };
+    if (running) return;
+    running = true;
+    try {
+      while (pending) {
+        const request = pending;
+        pending = undefined;
+        await request.load(request.showLoading);
+      }
+    } finally {
+      running = false;
+    }
+  };
+}

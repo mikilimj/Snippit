@@ -36,15 +36,24 @@ pub struct ClipMeta {
 
 pub fn parse_ffprobe_json(json: &str) -> Result<ClipMeta, String> {
     let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let streams = v["streams"].as_array().ok_or("no streams in ffprobe output")?;
+    let streams = v["streams"]
+        .as_array()
+        .ok_or("no streams in ffprobe output")?;
 
     let video = streams
         .iter()
         .find(|s| s["codec_type"] == "video")
         .ok_or("no video stream found")?;
-    let width = video["width"].as_u64().ok_or("video stream missing width")? as u32;
-    let height = video["height"].as_u64().ok_or("video stream missing height")? as u32;
-    let video_codec = video["codec_name"].as_str().unwrap_or("unknown").to_string();
+    let width = video["width"]
+        .as_u64()
+        .ok_or("video stream missing width")? as u32;
+    let height = video["height"]
+        .as_u64()
+        .ok_or("video stream missing height")? as u32;
+    let video_codec = video["codec_name"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string();
 
     let audio_tracks = streams
         .iter()
@@ -57,7 +66,10 @@ pub fn parse_ffprobe_json(json: &str) -> Result<ClipMeta, String> {
         })
         .collect();
 
-    let container = v["format"]["format_name"].as_str().unwrap_or("unknown").to_string();
+    let container = v["format"]["format_name"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string();
     let duration_secs = v["format"]["duration"]
         .as_str()
         .and_then(|d| d.parse::<f64>().ok())
@@ -149,7 +161,13 @@ pub fn parse_capture_time(raw: &str) -> Option<i64> {
     let mut parts = hms.split(':');
     let h: i64 = parts.next()?.parse().ok()?;
     let m: i64 = parts.next()?.parse().ok()?;
-    let sec: i64 = parts.next().unwrap_or("0").split('.').next()?.parse().ok()?;
+    let sec: i64 = parts
+        .next()
+        .unwrap_or("0")
+        .split('.')
+        .next()?
+        .parse()
+        .ok()?;
     if h > 23 || m > 59 || sec > 60 {
         return None;
     }
@@ -198,6 +216,25 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_probe_excludes_cover_art_data_and_unrecognized_streams() {
+        for extra in [
+            serde_json::json!({"codec_type":"video", "disposition":{"attached_pic":1}}),
+            serde_json::json!({"codec_type":"data"}),
+            serde_json::json!({"codec_type":"attachment"}),
+            serde_json::json!({}),
+        ] {
+            let fixture = serde_json::json!({
+                "format":{"duration":"1.0"},
+                "streams":[{"codec_type":"video","width":64,"height":64,"disposition":{"attached_pic":0}}, extra],
+            });
+            assert!(crate::media::StorageStreams::from_probe(
+                &serde_json::to_vec(&fixture).unwrap()
+            )
+            .is_err());
+        }
+    }
 
     const SAMPLE: &str = r#"{
       "streams": [
@@ -250,7 +287,10 @@ mod tests {
           ],
           "format": { "format_name": "mp4", "duration": "1.0" }
         }"#;
-        assert_eq!(parse_ffprobe_json(json).unwrap().captured_at, Some(1_704_164_645));
+        assert_eq!(
+            parse_ffprobe_json(json).unwrap().captured_at,
+            Some(1_704_164_645)
+        );
     }
 
     #[test]
@@ -264,7 +304,10 @@ mod tests {
             "tags": { "com.apple.quicktime.creationdate": "2026-11-03T15:22:01+0100" } }
         }"#;
         // Same instant as the UTC-mid-day sample above, expressed at +01:00.
-        assert_eq!(parse_ffprobe_json(json).unwrap().captured_at, Some(1_793_715_721));
+        assert_eq!(
+            parse_ffprobe_json(json).unwrap().captured_at,
+            Some(1_793_715_721)
+        );
     }
 
     #[test]
@@ -290,9 +333,18 @@ mod tests {
         // A space instead of `T` (AVI/MKV `date` tags).
         assert_eq!(parse_capture_time("2026-11-03 14:22:01").unwrap(), utc);
         // Explicit offsets shift back to UTC.
-        assert_eq!(parse_capture_time("2026-11-03T15:22:01+01:00").unwrap(), utc);
-        assert_eq!(parse_capture_time("2026-11-03T14:22:01-00:00").unwrap(), utc);
-        assert_eq!(parse_capture_time("2026-11-03T09:22:01-05:00").unwrap(), utc);
+        assert_eq!(
+            parse_capture_time("2026-11-03T15:22:01+01:00").unwrap(),
+            utc
+        );
+        assert_eq!(
+            parse_capture_time("2026-11-03T14:22:01-00:00").unwrap(),
+            utc
+        );
+        assert_eq!(
+            parse_capture_time("2026-11-03T09:22:01-05:00").unwrap(),
+            utc
+        );
         // The ISO 8601 basic offset form, which Apple's tag uses.
         assert_eq!(parse_capture_time("2026-11-03T15:22:01+0100").unwrap(), utc);
         assert_eq!(parse_capture_time("2026-11-03T09:22:01-0500").unwrap(), utc);
@@ -335,7 +387,10 @@ mod tests {
         // Shorter but structurally complete times still parse, as before: seconds
         // are optional, and an unpadded hour is accepted.
         assert_eq!(parse_capture_time("2026-11-03T14:22").unwrap(), utc - 1);
-        assert_eq!(parse_capture_time("2026-11-03 8:22:01").unwrap(), utc - 6 * 3_600);
+        assert_eq!(
+            parse_capture_time("2026-11-03 8:22:01").unwrap(),
+            utc - 6 * 3_600
+        );
         assert!(parse_capture_time("2026-11-03 8:00").is_some());
     }
 
@@ -352,6 +407,9 @@ mod tests {
         assert_eq!(parse_capture_time("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_capture_time("1969-12-31T23:59:59Z"), Some(-1));
         // 2000-03-01 straddles a leap day — the classic off-by-one in date math.
-        assert_eq!(parse_capture_time("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(
+            parse_capture_time("2000-03-01T00:00:00Z"),
+            Some(951_868_800)
+        );
     }
 }
