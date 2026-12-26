@@ -292,60 +292,89 @@ impl BundleCheckpoint {
             "{:x}",
             Sha256::digest(target.as_os_str().as_encoded_bytes())
         );
-        let dir = target.with_file_name(format!("{}bundle-{key}", reversible_trim::STAGE_PREFIX));
-        let path = dir.join(".snippit-bundle-owner");
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        let created = match builder.create(&dir) {
-            Ok(()) => true,
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
-            Err(err) => return Err(err.to_string()),
-        };
-        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-            return Err(format!(
-                "The bundle working folder is occupied: {}",
-                dir.display()
-            ));
-        }
-        let owner = if created {
-            let mut file = fs::File::options()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|err| err.to_string())?;
-            file.write_all(key.as_bytes())
-                .and_then(|_| file.sync_all())
-                .map_err(|err| err.to_string())?;
-            reversible_trim::sync_directory(&dir).map_err(|err| err.to_string())?;
-            reversible_trim::sync_directory(dir.parent().unwrap())
-                .map_err(|err| err.to_string())?;
-            file
-        } else {
-            if !path
-                .symlink_metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.len() == key.len() as u64)
-                || fs::read_to_string(&path).ok().as_deref() != Some(&key)
-            {
-                return Err(format!(
-                    "The bundle working folder is occupied: {}",
-                    dir.display()
-                ));
+        let legacy =
+            target.with_file_name(format!("{}bundle-{key}", reversible_trim::STAGE_PREFIX));
+        let current =
+            target.with_file_name(format!("{}bundle-v2-{key}", reversible_trim::STAGE_PREFIX));
+        let (dir, owner) = match Self::read_owner(&legacy, &key)? {
+            Some(owner) => (legacy, owner),
+            None => {
+                if Self::read_owner(&current, &key)?.is_none() {
+                    Self::create_checkpoint(&current, &key, |file| file.sync_all())?;
+                }
+                let owner = Self::read_owner(&current, &key)?.ok_or_else(|| {
+                    format!(
+                        "The bundle working folder is occupied: {}",
+                        current.display()
+                    )
+                })?;
+                (current, owner)
             }
-            fs::File::options()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .map_err(|err| err.to_string())?
         };
         owner
             .try_lock()
             .map_err(|err| format!("A bundle export is using {}: {err}", dir.display()))?;
         Ok(Self { dir, _owner: owner })
+    }
+
+    const OWNER: &str = ".snippit-bundle-owner";
+
+    fn read_owner(dir: &Path, key: &str) -> Result<Option<fs::File>, String> {
+        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Ok(None);
+        }
+        let path = dir.join(Self::OWNER);
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == key.len() as u64)
+        {
+            return Ok(None);
+        }
+        let mut file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| err.to_string())?;
+        let mut content = Vec::new();
+        (&mut file)
+            .take(key.len() as u64 + 1)
+            .read_to_end(&mut content)
+            .map_err(|err| err.to_string())?;
+        Ok((content == key.as_bytes()).then_some(file))
+    }
+
+    fn create_checkpoint(
+        dir: &Path,
+        key: &str,
+        sync_owner: impl FnOnce(&fs::File) -> io::Result<()>,
+    ) -> Result<(), String> {
+        let scratch = StagingDir::new(dir).map_err(|err| err.to_string())?;
+        let private = scratch.path().join("checkpoint");
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        builder.create(&private).map_err(|err| err.to_string())?;
+        let mut file =
+            fs::File::create_new(private.join(Self::OWNER)).map_err(|err| err.to_string())?;
+        file.write_all(key.as_bytes())
+            .and_then(|_| sync_owner(&file))
+            .map_err(|err| err.to_string())?;
+        drop(file);
+        reversible_trim::sync_directory(&private).map_err(|err| err.to_string())?;
+        match reversible_trim::rename_no_replace(&private, dir) {
+            Ok(()) => reversible_trim::sync_directory(dir.parent().unwrap())
+                .map_err(|err| err.to_string()),
+            // A concurrent export can win publication. The caller validates and
+            // locks its owner file. An unrelated occupant stays untouched.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
     }
 
     fn cleanup(self) {
@@ -1289,6 +1318,38 @@ mod tests {
             library::upsert_clip(&db, path.to_str().unwrap(), &meta, None).unwrap();
         }
         (db, clips)
+    }
+
+    #[test]
+    fn checkpoint_bootstrap_can_retry_without_claiming_unrelated_folders() {
+        let fixture = StagingDir::new(&std::env::temp_dir().join("snippit-checkpoint")).unwrap();
+        let target = fixture.path().join("backup.zip");
+        let key = format!(
+            "{:x}",
+            Sha256::digest(target.as_os_str().as_encoded_bytes())
+        );
+        let legacy =
+            target.with_file_name(format!("{}bundle-{key}", reversible_trim::STAGE_PREFIX));
+        let current =
+            target.with_file_name(format!("{}bundle-v2-{key}", reversible_trim::STAGE_PREFIX));
+
+        // The old publisher could leave this directory without an owner file.
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("keep.txt"), b"unrelated bytes").unwrap();
+        assert!(BundleCheckpoint::create_checkpoint(&current, &key, |_| {
+            Err(io::Error::other("interrupted during owner publication"))
+        })
+        .is_err());
+        assert!(!current.exists());
+        let checkpoint = BundleCheckpoint::open(&target).unwrap();
+        assert_eq!(checkpoint.dir, current);
+        assert!(BundleCheckpoint::open(&target).is_err());
+        assert_eq!(
+            fs::read(legacy.join("keep.txt")).unwrap(),
+            b"unrelated bytes"
+        );
+        drop(checkpoint);
+        assert_eq!(BundleCheckpoint::open(&target).unwrap().dir, current);
     }
 
     #[test]
