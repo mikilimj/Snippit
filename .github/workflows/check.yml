@@ -197,25 +197,22 @@ jobs:
           go-version: '1.26.3'
           cache: false
 
-      - name: Provision executable sidecars
+      - name: Cache pinned FFmpeg archive
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/snippit-ffmpeg
+          key: ffmpeg-archive-x86_64-unknown-linux-gnu-${{ hashFiles('scripts/ffmpeg/pins.sh') }}
+
+      - name: Verify and stage executable sidecars
         shell: bash
+        env:
+          SNIPPIT_FFMPEG_ARCHIVE_DIR: ${{ runner.temp }}/snippit-ffmpeg
         run: |
-          set -euo pipefail
-          work="$RUNNER_TEMP/snippit-sidecars"
-          mkdir -p "$work/media" "$work/bin" src-tauri/binaries
-          curl --fail --location --retry 3 -o "$work/ffmpeg.tar.xz"             https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
-          tar -xf "$work/ffmpeg.tar.xz" -C "$work/media" --strip-components=1
-          for tool in ffmpeg ffprobe; do
-            install -m 755 "$work/media/bin/$tool" "$work/bin/$tool"
-            "$work/bin/$tool" -version
-          done
-          bash scripts/rclone/build.sh
-          install -m 755 src-tauri/binaries/snippit-rclone-x86_64-unknown-linux-gnu "$work/bin/snippit-rclone"
-          "$work/bin/snippit-rclone" version
-          for tool in ffmpeg ffprobe; do
-            install -m 755 "$work/bin/$tool" "src-tauri/binaries/$tool-x86_64-unknown-linux-gnu"
-          done
-          echo "$work/bin" >> "$GITHUB_PATH"
+          bash scripts/ffmpeg/stage.sh x86_64-unknown-linux-gnu
+          bash scripts/rclone/build.sh x86_64-unknown-linux-gnu
+          src-tauri/binaries/ffmpeg-x86_64-unknown-linux-gnu -version
+          src-tauri/binaries/ffprobe-x86_64-unknown-linux-gnu -version
+          src-tauri/binaries/snippit-rclone-x86_64-unknown-linux-gnu version
 
       - name: Build frontend
         run: npm run build

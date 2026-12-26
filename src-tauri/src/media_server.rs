@@ -120,13 +120,13 @@ impl MediaAccess {
         Ok(())
     }
 
-    pub fn evict_preview(&self, path: &str) -> Result<(), String> {
+    pub fn evict_audio_preview(&self, path: &str) -> Result<(), String> {
         let mut files = self.generated.lock().unwrap();
         let Some(file) = files.get(path) else {
             return Ok(());
         };
-        if file.kind == GeneratedKind::Thumbnail {
-            return Err("Only generated audio and video previews can be discarded.".into());
+        if file.kind != GeneratedKind::Audio {
+            return Err("Only generated audio previews can be discarded.".into());
         }
         let source = file.source.as_deref().ok_or("Preview has no source.")?;
         self.source(source)?;
@@ -308,6 +308,32 @@ mod tests {
         )
         .await
         .into_response()
+    }
+
+    #[test]
+    fn audio_invalidation_cannot_remove_a_leased_video() {
+        let fixture = crate::reversible_trim::StagingDir::new(
+            &std::env::temp_dir().join("preview-retry-lease"),
+        )
+        .unwrap();
+        let original = fixture.path().join("input.mp4");
+        let preview = fixture.path().join("12.mp4");
+        std::fs::write(&original, b"source").unwrap();
+        std::fs::write(&preview, b"preview").unwrap();
+        let access = MediaAccess::new(fixture.path().to_owned());
+        access.select_video(original.to_str().unwrap()).unwrap();
+        access
+            .register_generated(
+                preview.to_str().unwrap(),
+                original.to_str(),
+                GeneratedKind::Video,
+            )
+            .unwrap();
+        let _lease = crate::cache::CompletedPreviews::prepare(&preview).unwrap();
+
+        let _ = access.evict_audio_preview(preview.to_str().unwrap());
+        assert_eq!(std::fs::read(&preview).unwrap(), b"preview");
+        assert!(access.video(preview.to_str().unwrap()).is_some());
     }
 
     #[test]

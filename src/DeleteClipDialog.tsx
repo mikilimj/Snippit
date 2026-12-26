@@ -1,6 +1,6 @@
 import { useDialogFocus } from "./useDialogFocus";
 import { useEffect, useState } from "react";
-import { clipDeleteOriginal, type ClipRow } from "./api";
+import { clipDeleteOriginal, type ClipDeleteCheck, type ClipRow } from "./api";
 
 /** How a clip leaves the app: index-only, or file-and-index. */
 export type DeleteMode = "index" | "file";
@@ -10,7 +10,7 @@ interface Props {
   /** False for the app's own `Clips/` copies — the watcher would re-index those. */
   canRemoveOnly: boolean;
   onCancel: () => void;
-  onConfirm: (mode: DeleteMode, original: string | null) => void;
+  onConfirm: (mode: DeleteMode, check: ClipDeleteCheck | null) => void;
 }
 
 /**
@@ -22,14 +22,17 @@ export default function DeleteClipDialog({ entry, canRemoveOnly, onCancel, onCon
   const dialogRef = useDialogFocus();
   const [mode, setMode] = useState<DeleteMode>(canRemoveOnly ? "index" : "file");
 
-  const [original, setOriginal] = useState<string | null | undefined>(undefined);
+  const [check, setCheck] = useState<ClipDeleteCheck | null>(null);
+  const missing = check?.state === "missing";
+  const canRemoveIndex = canRemoveOnly || missing;
+  const selection = missing ? "index" : mode;
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
-    setOriginal(undefined);
+    setCheck(null);
     setError(null);
     clipDeleteOriginal(entry.path)
-      .then(path => { if (active) setOriginal(path); })
+      .then(result => { if (active) setCheck(result); })
       .catch(error => { if (active) setError(String(error)); });
     return () => { active = false; };
   }, [entry.path]);
@@ -54,38 +57,41 @@ export default function DeleteClipDialog({ entry, canRemoveOnly, onCancel, onCon
         <div className="modal-body delete-body">
           <p className="delete-name" title={entry.path}>{entry.displayName}</p>
 
-          <label className={`delete-option${canRemoveOnly ? "" : " disabled"}`}>
+          <label className={`delete-option${canRemoveIndex ? "" : " disabled"}`}>
             <input
               type="radio"
               name="delete-mode"
               value="index"
-              checked={mode === "index"}
-              disabled={!canRemoveOnly}
+              checked={selection === "index"}
+              disabled={!canRemoveIndex}
               onChange={() => setMode("index")}
             />
             <span className="delete-option-text">
               <strong>Remove from Snippit only</strong>
               <span>
-                {canRemoveOnly
-                  ? "The file stays where it is on disk."
-                  : "Not available for clips in your Clips folder: Snippit would just index the file again."}
+                {missing
+                  ? "The file is missing. Remove its entry from your library."
+                  : canRemoveOnly
+                    ? "The file stays where it is on disk."
+                    : "Available for files outside Clips or recordings that are missing."}
               </span>
             </span>
           </label>
 
-          <label className="delete-option">
+          <label className={`delete-option${missing ? " disabled" : ""}`}>
             <input
               type="radio"
               name="delete-mode"
               value="file"
-              checked={mode === "file"}
+              checked={selection === "file"}
+              disabled={missing}
               onChange={() => setMode("file")}
             />
             <span className="delete-option-text">
               <strong>Delete the file from disk</strong>
               <span>Permanent: the video is erased and removed from Snippit.</span>
-              {original && <span>Also deletes the verified original backup at {original}.</span>}
-              {original === undefined && !error && <span>Checking for an original backup…</span>}
+              {check?.state === "present" && check.original && <span>Also deletes the verified original backup at {check.original}.</span>}
+              {!check && !error && <span>Checking the recording and its backup…</span>}
               {error && <span className="msg-error">{error}</span>}
             </span>
           </label>
@@ -93,9 +99,9 @@ export default function DeleteClipDialog({ entry, canRemoveOnly, onCancel, onCon
 
         <div className="delete-footer">
           <button className="btn-cancel" onClick={onCancel}>Cancel</button>
-          <button className="btn-danger" disabled={mode === "file" && original === undefined}
-            onClick={() => onConfirm(mode, original ?? null)}>
-            {mode === "file" ? "Delete file" : "Remove from Snippit"}
+          <button className="btn-danger" disabled={selection === "file" && check?.state !== "present"}
+            onClick={() => onConfirm(selection, check)}>
+            {selection === "file" ? "Delete file" : "Remove from Snippit"}
           </button>
         </div>
       </div>

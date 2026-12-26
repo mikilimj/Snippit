@@ -138,6 +138,94 @@ impl Drop for StagingDir {
     }
 }
 
+/// Probe recovery's hard-link requirement using only private disposable names.
+pub(crate) fn require_hard_links(staging: &Path, destination: &Path) -> Result<(), String> {
+    let probe = || -> io::Result<()> {
+        let source = StagingDir::new(&staging.join("probe"))?;
+        let target = StagingDir::new(&destination.join("probe"))?;
+        let input = source.path().join("source");
+        File::create_new(&input)?;
+        fs::hard_link(input, target.path().join("link"))
+    };
+    probe().map_err(|err| {
+        format!(
+            "Cannot publish files to {} with recoverable hard links: {err}. Choose another folder or drive.",
+            destination.display()
+        )
+    })
+}
+
+pub(crate) fn check_free_bytes(
+    directory: &Path,
+    required: u64,
+    available_bytes: impl FnOnce(&Path) -> io::Result<u64>,
+) -> Result<(), String> {
+    let available = available_bytes(directory)
+        .map_err(|err| format!("Cannot check free space at {}: {err}.", directory.display()))?;
+    if available < required {
+        return Err(format!(
+            "Not enough free space at {}: {required} bytes required, {available} available.",
+            directory.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+pub(crate) fn available_bytes(directory: &Path) -> io::Result<u64> {
+    use std::{ffi::CString, mem::MaybeUninit, os::unix::ffi::OsStrExt};
+    let path = CString::new(directory.as_os_str().as_bytes())?;
+    let mut usage = MaybeUninit::<libc::statvfs>::uninit();
+    // statvfs initializes the output structure on success.
+    if unsafe { libc::statvfs(path.as_ptr(), usage.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let usage = unsafe { usage.assume_init() };
+    Ok((usage.f_frsize as u64).saturating_mul(usage.f_bavail as u64))
+}
+
+#[cfg(windows)]
+pub(crate) fn available_bytes(directory: &Path) -> io::Result<u64> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            path: *const u16,
+            available: *mut u64,
+            total: *mut u64,
+            free: *mut u64,
+        ) -> i32;
+    }
+    let mut path: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    if path.last() != Some(&(b'\\' as u16)) {
+        path.push(b'\\' as u16);
+    }
+    path.push(0);
+    let mut available = 0;
+    // The UTF-16 path and requested output stay live throughout the call.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", target_env = "gnu"),
+    target_os = "macos",
+    windows
+)))]
+pub(crate) fn available_bytes(_directory: &Path) -> io::Result<u64> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Captures the destination selected by the user before expensive work starts.
 pub struct Publication {
     path: PathBuf,
@@ -534,6 +622,11 @@ pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
+    windows_rename(source, dest, false)
+}
+
+#[cfg(windows)]
+fn windows_rename(source: &Path, dest: &Path, replace: bool) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -547,10 +640,17 @@ pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
     };
     let from = wide(source)?;
     let to = wide(dest)?;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    // The paths are canonical absolute paths with live UTF-16 buffers.
-    // Request persistence without allowing replacement or cross-volume copying.
-    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+    let flags = MOVEFILE_WRITE_THROUGH
+        | if replace {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+    // These are canonical absolute paths with live UTF-16 buffers. Request
+    // persistence without allowing cross-volume copying.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) } != 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -564,6 +664,19 @@ pub(crate) fn rename_no_replace(source: &Path, dest: &Path) -> io::Result<()> {
 )))]
 pub(crate) fn rename_no_replace(_source: &Path, _dest: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Publish a synced settings snapshot before a recovery journal is retired.
+pub(crate) fn replace_settings_file(source: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        windows_rename(source, target, true)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(source, target)?;
+        sync_directory(target.parent().expect("settings has a parent"))
+    }
 }
 
 fn canonical_target(path: &Path) -> io::Result<PathBuf> {
@@ -905,10 +1018,38 @@ struct DeletionFile {
     digest: String,
 }
 
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub(crate) enum DeleteCheck {
+    Missing,
+    Present {
+        digest: String,
+        original: Option<PathBuf>,
+    },
+}
+
+pub(crate) fn check_delete_recording(conn: &Connection, path: &str) -> Result<DeleteCheck, String> {
+    let source = Path::new(path);
+    if !source.is_absolute()
+        || !crate::setup::is_video_extension(source)
+        || library::clip_id_by_path(conn, path)?.is_none()
+    {
+        return Err("The library entry changed. Select the recording again.".into());
+    }
+    let digest = match fingerprint(source) {
+        Ok(digest) => digest,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(DeleteCheck::Missing),
+        Err(err) => return Err(err.to_string()),
+    };
+    let original = verified_original(conn, path, &digest)?.map(|original| original.backup);
+    Ok(DeleteCheck::Present { digest, original })
+}
+
 pub(crate) fn delete_recording(
     conn: &Connection,
     id: i64,
     path: &str,
+    confirmed_digest: &str,
     confirmed_backup: Option<&Path>,
 ) -> Result<(), String> {
     let source = Path::new(path);
@@ -919,6 +1060,9 @@ pub(crate) fn delete_recording(
         return Err("The library entry changed. Select the recording again.".into());
     }
     let digest = fingerprint(source).map_err(|e| e.to_string())?;
+    if digest != confirmed_digest {
+        return Err("The recording changed. Review the delete confirmation again.".into());
+    }
     let original = verified_original(conn, path, &digest)?;
     if original.as_ref().map(|original| original.backup.as_path()) != confirmed_backup {
         return Err(
@@ -955,7 +1099,10 @@ pub(crate) fn delete_recording(
             if fingerprint(&file.source).map_err(|e| e.to_string())? != file.digest {
                 return Err("Recording changed before deletion.".into());
             }
-            fs::rename(&file.source, &file.staged).map_err(|e| e.to_string())?;
+            rename_no_replace(&file.source, &file.staged).map_err(|e| e.to_string())?;
+            if fingerprint(&file.staged).map_err(|e| e.to_string())? != file.digest {
+                return Err("Recording changed while it was staged for deletion.".into());
+            }
             #[cfg(unix)]
             {
                 File::open(file.source.parent().unwrap())
@@ -992,24 +1139,26 @@ fn settle_deletion(
 ) -> Result<(), String> {
     for file in files.iter().rev() {
         match fingerprint(&file.staged) {
-            Ok(digest) if digest == file.digest => {
-                if !committed
-                    && !same_file::is_same_file(&file.staged, &file.source).unwrap_or(false)
-                {
-                    fs::hard_link(&file.staged, &file.source).map_err(|e| {
-                        format!(
-                            "Could not restore {}. The recording remains at {}: {e}",
-                            file.source.display(),
-                            file.staged.display()
-                        )
-                    })?;
-                }
+            Ok(digest) if committed && digest == file.digest => {
                 fs::remove_file(&file.staged).map_err(|e| {
                     format!(
                         "A recoverable copy remains at {}: {e}",
                         file.staged.display()
                     )
                 })?;
+            }
+            Ok(_) if !committed => {
+                // A recorder can replace the source just before the staging rename.
+                // Restore even unexpected contents, without overwriting a new recording.
+                rename_no_replace(&file.staged, &file.source).map_err(|e| {
+                    format!(
+                        "Could not restore {}. The recording remains at {}: {e}",
+                        file.source.display(),
+                        file.staged.display()
+                    )
+                })?;
+                sync_directory(file.source.parent().unwrap()).map_err(|e| e.to_string())?;
+                sync_directory(file.staged.parent().unwrap()).map_err(|e| e.to_string())?;
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             _ => {
@@ -1393,14 +1542,53 @@ mod tests {
             trimmed_digest: fingerprint(&source).unwrap(),
         };
         register_original(&conn, path, row.id, &original).unwrap();
-        assert!(delete_recording(&conn, row.id, path, None).is_err());
+        assert!(delete_recording(&conn, row.id, path, &original.trimmed_digest, None).is_err());
         assert!(source.exists() && owned.exists());
-        delete_recording(&conn, row.id, path, Some(&owned)).unwrap();
+        delete_recording(&conn, row.id, path, &original.trimmed_digest, Some(&owned)).unwrap();
         assert!(!source.exists() && !owned.exists());
         assert_eq!(fs::read(legacy).unwrap(), b"unknown original");
         assert!(library::list_clips(&conn).unwrap().is_empty());
         drop(conn);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_deletion_restores_a_replacement_caught_in_staging() {
+        let root = StagingDir::new(&std::env::temp_dir().join("delete-race")).unwrap();
+        let source = root.path().join("clip.mp4");
+        fs::write(&source, b"recording reviewed").unwrap();
+        let digest = fingerprint(&source).unwrap();
+        let mut stage = StagingDir::new(&source).unwrap();
+        let staged = stage.output(&source);
+        fs::write(&source, b"late replacement").unwrap();
+        rename_no_replace(&source, &staged).unwrap();
+        let db_path = root.path().join("library.db");
+        let conn = library::open_db(&db_path).unwrap();
+        let files = [DeletionFile {
+            source: source.clone(),
+            staged: staged.clone(),
+            digest,
+        }];
+        conn.execute(
+            "INSERT INTO clip_deletions (path, files) VALUES (?1, ?2)",
+            params![
+                source.to_str().unwrap(),
+                serde_json::to_string(&files).unwrap()
+            ],
+        )
+        .unwrap();
+        stage.retain();
+        drop(conn);
+
+        let conn = library::open_db(&db_path).unwrap();
+        fs::write(&source, b"another new recording").unwrap();
+        assert!(recover_deletions(&conn).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"another new recording");
+        assert_eq!(fs::read(&staged).unwrap(), b"late replacement");
+        fs::rename(&source, root.path().join("keep.mp4")).unwrap();
+        recover_deletions(&conn).unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"late replacement");
+        assert!(!staged.exists());
     }
 
     #[test]

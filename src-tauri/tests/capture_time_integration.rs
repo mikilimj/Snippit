@@ -4,26 +4,43 @@
 //! ffmpeg actually writes, which is what decides whether a recorder's footage
 //! sorts by recording date or falls back to file mtime.
 
-use std::process::Command;
+mod support;
 
 use snippit_lib::probe::{parse_capture_time, parse_ffprobe_json};
 
 /// Runs real ffprobe on `path` and parses the result the way `probe_path` does.
 fn probe(path: &str) -> snippit_lib::probe::ClipMeta {
-    let out = Command::new("ffprobe")
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path])
+    let out = support::sidecar("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+            path,
+        ])
         .output()
         .expect("ffprobe runs");
-    assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "ffprobe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     parse_ffprobe_json(&String::from_utf8_lossy(&out.stdout)).expect("parses")
 }
 
 /// Generates a clip, optionally stamping it with `creation_time`.
 fn make_clip(path: &str, creation_time: Option<&str>) {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = support::sidecar("ffmpeg");
     cmd.args([
-        "-y", "-v", "error",
-        "-f", "lavfi", "-i", "testsrc=duration=1:size=64x64:rate=5",
+        "-y",
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=1:size=64x64:rate=5",
     ]);
     if let Some(ct) = creation_time {
         cmd.args(["-metadata", &format!("creation_time={ct}")]);
@@ -58,7 +75,10 @@ fn a_clip_without_creation_time_reports_none_so_mtime_can_take_over() {
     // Not an error: this is the common screen-recorder case, and the library
     // falls back to the file's mtime for ordering.
     assert_eq!(meta.captured_at, None);
-    assert!(meta.duration_secs > 0.0, "the rest of the metadata still parses");
+    assert!(
+        meta.duration_secs > 0.0,
+        "the rest of the metadata still parses"
+    );
 
     let _ = std::fs::remove_file(&path);
 }

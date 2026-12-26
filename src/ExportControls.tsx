@@ -1,6 +1,6 @@
 import type { Ref } from "react";
 import type { ExportMode, TrackConfig } from "./api";
-import { fastExportLabel, TARGET_SIZE_PRESETS } from "./exportOptions";
+import { fastExportLabel, TARGET_SIZE_PRESETS, type ExportResolution } from "./exportOptions";
 
 interface Props {
   tracks: TrackConfig[];
@@ -11,6 +11,8 @@ interface Props {
   onCustomMbChange: (mb: string) => void;
   mode: ExportMode;
   onModeChange: (mode: ExportMode) => void;
+  resolution: ExportResolution;
+  onResolutionChange: (resolution: ExportResolution) => void;
   invalidCustomSize: boolean;
   customSizeRef: Ref<HTMLInputElement>;
 }
@@ -24,6 +26,8 @@ export default function ExportControls({
   onCustomMbChange,
   mode,
   onModeChange,
+  resolution,
+  onResolutionChange,
   invalidCustomSize,
   customSizeRef,
 }: Props) {
@@ -71,6 +75,19 @@ export default function ExportControls({
           >
             <option value="fast">{fastExportLabel(tracks)}</option>
             <option value="compatible">Compatible (H.264)</option>
+          </select>
+        </label>
+      )}
+      {size !== "original" && (
+        <label className="export-size">
+          <span className="export-size-label">Resolution</span>
+          <select
+            value={resolution}
+            onChange={e => onResolutionChange(e.target.value as ExportResolution)}
+            className="export-size-select"
+          >
+            <option value="original">Original dimensions</option>
+            <option value="half">half the resolution</option>
           </select>
         </label>
       )}

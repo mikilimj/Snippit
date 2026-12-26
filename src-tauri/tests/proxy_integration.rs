@@ -1,4 +1,4 @@
-use std::process::Command;
+mod support;
 
 use snippit_lib::media::build_proxy_args;
 
@@ -14,19 +14,30 @@ fn builds_a_playable_720p_h264_proxy() {
     let _ = std::fs::remove_file(&out);
 
     // A 2s 1920x1080 source to prove the proxy downscales.
-    let gen = Command::new("ffmpeg")
+    let gen = support::sidecar("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=2:size=1920x1080:rate=30",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=1920x1080:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             src_s,
         ])
         .status()
         .expect("ffmpeg generate runs");
     assert!(gen.success(), "source generation failed");
 
-    let make = Command::new("ffmpeg")
+    let make = support::sidecar("ffmpeg")
         .args(build_proxy_args(src_s, out_s))
         .status()
         .expect("ffmpeg proxy runs");
@@ -38,18 +49,25 @@ fn builds_a_playable_720p_h264_proxy() {
     assert_eq!(&bytes[4..8], b"ftyp", "not an MP4 container");
 
     // Confirm the encoded stream is 720p H.264.
-    let probe = Command::new("ffprobe")
+    let probe = support::sidecar("ffprobe")
         .args([
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name,height",
-            "-of", "default=noprint_wrappers=1",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,height",
+            "-of",
+            "default=noprint_wrappers=1",
             out_s,
         ])
         .output()
         .expect("ffprobe runs");
     let info = String::from_utf8_lossy(&probe.stdout);
-    assert!(info.contains("codec_name=h264"), "proxy is not H.264: {info}");
+    assert!(
+        info.contains("codec_name=h264"),
+        "proxy is not H.264: {info}"
+    );
     assert!(info.contains("height=720"), "proxy is not 720p: {info}");
 
     let _ = std::fs::remove_file(&src);

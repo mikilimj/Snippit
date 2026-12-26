@@ -9,8 +9,12 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
+use sha2::{Digest, Sha256};
 
-use crate::reversible_trim::{Publication, StagingDir};
+use crate::reversible_trim::{
+    self, available_bytes, check_free_bytes, fingerprint, require_hard_links, Publication,
+    StagingDir,
+};
 
 /// Whether `p` is an absolute path (unix `/…`, or Windows `C:\…` / `C:/…`).
 /// Absolute paths are left untouched by re-rooting.
@@ -78,6 +82,26 @@ pub fn write_bundle(
     cancelled: &dyn Fn() -> bool,
     on_file: &mut dyn FnMut(usize, usize),
 ) -> Result<bool, String> {
+    write_bundle_with_fingerprints(
+        dest_zip,
+        db_path,
+        settings_json,
+        clip_files,
+        None,
+        cancelled,
+        on_file,
+    )
+}
+
+fn write_bundle_with_fingerprints(
+    dest_zip: &Path,
+    db_path: &Path,
+    settings_json: &str,
+    clip_files: &[(String, PathBuf)],
+    fingerprints: Option<&HashMap<String, String>>,
+    cancelled: &dyn Fn() -> bool,
+    on_file: &mut dyn FnMut(usize, usize),
+) -> Result<bool, String> {
     let target = Publication::new(
         dest_zip,
         std::iter::once(db_path).chain(clip_files.iter().map(|(_, path)| path.as_path())),
@@ -93,11 +117,16 @@ pub fn write_bundle(
     let opts: zip::write::FileOptions<()> =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-    zip.start_file("library.db", opts).map_err(|e| e.to_string())?;
-    io::copy(&mut fs::File::open(db_path).map_err(|e| e.to_string())?, &mut zip)
+    zip.start_file("library.db", opts)
         .map_err(|e| e.to_string())?;
+    io::copy(
+        &mut fs::File::open(db_path).map_err(|e| e.to_string())?,
+        &mut zip,
+    )
+    .map_err(|e| e.to_string())?;
 
-    zip.start_file("settings.json", opts).map_err(|e| e.to_string())?;
+    zip.start_file("settings.json", opts)
+        .map_err(|e| e.to_string())?;
     io::copy(&mut settings_json.as_bytes(), &mut zip).map_err(|e| e.to_string())?;
 
     let mut names = std::collections::HashSet::new();
@@ -117,7 +146,9 @@ pub fn write_bundle(
         }
         zip.start_file(format!("clips/{name}"), opts.large_file(true))
             .map_err(|e| e.to_string())?;
-        let mut src_file = fs::File::open(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+        let mut src_file =
+            fs::File::open(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+        let mut digest = fingerprints.map(|_| Sha256::new());
         loop {
             if cancelled() {
                 return Ok(false);
@@ -129,6 +160,15 @@ pub fn write_bundle(
                 break;
             }
             zip.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
+            if let Some(digest) = &mut digest {
+                digest.update(&buffer[..count]);
+            }
+        }
+        if let Some(digest) = digest {
+            let hash = format!("{:x}", digest.finalize());
+            if fingerprints.and_then(|expected| expected.get(&name)) != Some(&hash) {
+                return Err(format!("The bundle checkpoint changed for {name}."));
+            }
         }
         crate::reversible_trim::check_unchanged(src, &before).map_err(|e| e.to_string())?;
         on_file(i + 1, total);
@@ -144,10 +184,342 @@ pub fn write_bundle(
     if cancelled() {
         return Ok(false);
     }
-    let recovery = target.path().parent().unwrap().join(".snippit-export-recovery");
+    let recovery = target
+        .path()
+        .parent()
+        .unwrap()
+        .join(".snippit-export-recovery");
     target
-        .publish_export_if(&output, &recovery, || !cancelled(), |warning| eprintln!("{warning}"))
+        .publish_export_if(
+            &output,
+            &recovery,
+            || !cancelled(),
+            |warning| eprintln!("{warning}"),
+        )
         .map_err(|e| e.to_string())
+}
+
+/// Export through a private, resumable media snapshot. The final ZIP remains
+/// a regular portable bundle, and the selected output changes only on publish.
+pub(crate) fn export_library(
+    conn: &rusqlite::Connection,
+    target: &Publication,
+    relativize_root: &str,
+    include_files: bool,
+    settings_json: &str,
+    journal_root: &Path,
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(bool, Option<String>), String> {
+    let scratch = StagingDir::new(target.path()).map_err(|e| e.to_string())?;
+    let bundle_db = scratch.path().join("library.db");
+    let files =
+        crate::library::export_bundle_index(conn, &bundle_db, relativize_root, include_files)?;
+    let clips: Vec<_> = files
+        .into_iter()
+        .map(|(name, path)| (name, PathBuf::from(path)))
+        .collect();
+    target
+        .check_inputs(clips.iter().map(|(_, path)| path.as_path()))
+        .map_err(|e| e.to_string())?;
+    if cancelled() {
+        return Ok((false, None));
+    }
+    let directory = target
+        .path()
+        .parent()
+        .ok_or("The bundle path has no folder.")?;
+    let media = if include_files { clips.as_slice() } else { &[] };
+    let checkpoint = if media.is_empty() {
+        None
+    } else {
+        Some(BundleCheckpoint::open(target.path())?)
+    };
+    let Some(copies) = prepare_export_copies(
+        checkpoint.as_ref(),
+        directory,
+        &bundle_db,
+        settings_json,
+        media,
+        cancelled,
+        progress,
+        &available_bytes,
+    )?
+    else {
+        return Ok((false, None));
+    };
+    let archive = scratch.path().join("bundle.zip");
+    let fingerprints = export_manifest(&bundle_db)?;
+    if !write_bundle_with_fingerprints(
+        &archive,
+        &bundle_db,
+        settings_json,
+        &copies,
+        Some(&fingerprints),
+        cancelled,
+        &mut |done, total| progress(total + done, total * 2),
+    )? || (include_files && !verify_export_snapshot(&bundle_db, &clips, cancelled)?)
+    {
+        return Ok((false, None));
+    }
+    let mut warning = None;
+    let published = target
+        .publish_export_if(
+            &archive,
+            journal_root,
+            || !cancelled(),
+            |message| {
+                warning = Some(message);
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    if published {
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.cleanup();
+        }
+    }
+    Ok((published, warning))
+}
+
+struct BundleCheckpoint {
+    dir: PathBuf,
+    _owner: fs::File,
+}
+
+impl BundleCheckpoint {
+    fn open(target: &Path) -> Result<Self, String> {
+        let key = format!(
+            "{:x}",
+            Sha256::digest(target.as_os_str().as_encoded_bytes())
+        );
+        let legacy =
+            target.with_file_name(format!("{}bundle-{key}", reversible_trim::STAGE_PREFIX));
+        let current =
+            target.with_file_name(format!("{}bundle-v2-{key}", reversible_trim::STAGE_PREFIX));
+        let (dir, owner) = match Self::read_owner(&legacy, &key)? {
+            Some(owner) => (legacy, owner),
+            None => {
+                if Self::read_owner(&current, &key)?.is_none() {
+                    Self::create_checkpoint(&current, &key, |file| file.sync_all())?;
+                }
+                let owner = Self::read_owner(&current, &key)?.ok_or_else(|| {
+                    format!(
+                        "The bundle working folder is occupied: {}",
+                        current.display()
+                    )
+                })?;
+                (current, owner)
+            }
+        };
+        owner
+            .try_lock()
+            .map_err(|err| format!("A bundle export is using {}: {err}", dir.display()))?;
+        Ok(Self { dir, _owner: owner })
+    }
+
+    const OWNER: &str = ".snippit-bundle-owner";
+
+    fn read_owner(dir: &Path, key: &str) -> Result<Option<fs::File>, String> {
+        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Ok(None);
+        }
+        let path = dir.join(Self::OWNER);
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == key.len() as u64)
+        {
+            return Ok(None);
+        }
+        let mut file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| err.to_string())?;
+        let mut content = Vec::new();
+        (&mut file)
+            .take(key.len() as u64 + 1)
+            .read_to_end(&mut content)
+            .map_err(|err| err.to_string())?;
+        Ok((content == key.as_bytes()).then_some(file))
+    }
+
+    fn create_checkpoint(
+        dir: &Path,
+        key: &str,
+        sync_owner: impl FnOnce(&fs::File) -> io::Result<()>,
+    ) -> Result<(), String> {
+        let scratch = StagingDir::new(dir).map_err(|err| err.to_string())?;
+        let private = scratch.path().join("checkpoint");
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+        };
+        #[cfg(not(unix))]
+        let builder = fs::DirBuilder::new();
+        builder.create(&private).map_err(|err| err.to_string())?;
+        let mut file =
+            fs::File::create_new(private.join(Self::OWNER)).map_err(|err| err.to_string())?;
+        file.write_all(key.as_bytes())
+            .and_then(|_| sync_owner(&file))
+            .map_err(|err| err.to_string())?;
+        drop(file);
+        reversible_trim::sync_directory(&private).map_err(|err| err.to_string())?;
+        match reversible_trim::rename_no_replace(&private, dir) {
+            Ok(()) => reversible_trim::sync_directory(dir.parent().unwrap())
+                .map_err(|err| err.to_string()),
+            // A concurrent export can win publication. The caller validates and
+            // locks its owner file. An unrelated occupant stays untouched.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn cleanup(self) {
+        let _ = self.prune(&HashSet::new());
+        // Keep the lock inode stable across processes retrying the same target.
+    }
+
+    fn prune(&self, retained: &HashSet<PathBuf>) -> Result<(), String> {
+        for entry in fs::read_dir(&self.dir).map_err(|err| err.to_string())? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            let name = entry.file_name();
+            let is_copy = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".copy"))
+                .is_some_and(|id| {
+                    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            if is_copy
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
+                && !retained.contains(&entry.path())
+            {
+                fs::remove_file(entry.path()).map_err(|err| err.to_string())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn prepare_export_copies(
+    checkpoint: Option<&BundleCheckpoint>,
+    directory: &Path,
+    bundle_db: &Path,
+    settings_json: &str,
+    clips: &[(String, PathBuf)],
+    cancelled: &dyn Fn() -> bool,
+    progress: &mut dyn FnMut(usize, usize),
+    free_bytes: &dyn Fn(&Path) -> io::Result<u64>,
+) -> Result<Option<Vec<(String, PathBuf)>>, String> {
+    // Deflate can expand already-compressed data. Allow 1% plus a per-entry
+    // header allowance and fixed headroom for ZIP64 index and settings.
+    let zip_bound = |size: u64| size.saturating_add(size / 100).saturating_add(4096);
+    let mut needed = zip_bound(fs::metadata(bundle_db).map_err(|e| e.to_string())?.len())
+        .saturating_add(zip_bound(settings_json.len() as u64));
+    let Some(checkpoint) = checkpoint else {
+        check_free_bytes(directory, needed, free_bytes)?;
+        return Ok(Some(Vec::new()));
+    };
+    let expected = export_manifest(bundle_db)?;
+    let mut copies = Vec::new();
+    let mut retained = HashSet::new();
+    for (name, source) in clips {
+        if cancelled() {
+            return Ok(None);
+        }
+        let digest = expected
+            .get(name)
+            .ok_or("A bundle recording has no fingerprint.")?;
+        let key = format!(
+            "{:x}",
+            Sha256::digest(format!("{name}\0{digest}").as_bytes())
+        );
+        let path = checkpoint.dir.join(format!("{key}.copy"));
+        let size = source.symlink_metadata().map_err(|e| e.to_string())?.len();
+        let reusable = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => {
+                if fingerprint(&path).is_ok_and(|actual| actual == *digest) {
+                    true
+                } else {
+                    fs::remove_file(&path).map_err(|err| err.to_string())?;
+                    false
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.to_string()),
+            Ok(_) => {
+                return Err(format!(
+                    "The bundle checkpoint is occupied: {}",
+                    path.display()
+                ))
+            }
+        };
+        needed = needed
+            .saturating_add(zip_bound(size))
+            .saturating_add(2 * name.len() as u64);
+        if !reusable {
+            needed = needed.saturating_add(size);
+        }
+        retained.insert(path.clone());
+        copies.push((name, source, digest, path, reusable));
+    }
+    checkpoint.prune(&retained)?;
+    check_free_bytes(directory, needed, free_bytes)?;
+
+    let mut prepared = Vec::new();
+    for (name, source, digest, path, reusable) in copies {
+        if cancelled() {
+            return Ok(None);
+        }
+        if !reusable && !copy_export_recording(source, &path, digest, cancelled)? {
+            return Ok(None);
+        }
+        prepared.push((name.clone(), path));
+        progress(prepared.len(), clips.len() * 2);
+    }
+    Ok(Some(prepared))
+}
+
+fn copy_export_recording(
+    source: &Path,
+    target: &Path,
+    digest: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let result = (|| -> io::Result<bool> {
+        let before = source.symlink_metadata()?;
+        if !before.is_file() {
+            return Err(io::Error::other("Expected a regular recording."));
+        }
+        let mut input = fs::File::open(source)?;
+        let mut output = fs::File::create_new(target)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0; 128 * 1024];
+        loop {
+            if cancelled() {
+                return Ok(false);
+            }
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+            hasher.update(&buffer[..count]);
+        }
+        reversible_trim::check_unchanged(source, &before)?;
+        if format!("{:x}", hasher.finalize()) != digest {
+            return Err(io::Error::other(
+                "The recording changed during bundle export.",
+            ));
+        }
+        output.sync_all()?;
+        reversible_trim::sync_directory(target.parent().unwrap())?;
+        Ok(true)
+    })();
+    // Incomplete copies are rejected by digest and replaced on the next run.
+    result.map_err(|err| format!("Could not checkpoint {}: {err}", source.display()))
 }
 
 /// Extract a validated bundle into a private directory.
@@ -228,7 +600,11 @@ fn extract_bundle(
         // for its staged filename, outside the unpacked archive tree.
         if let Some((dir, absolute)) = legacy_dir.zip(name.strip_prefix("clips/")) {
             if !entry.is_dir() && is_absolute_path(absolute) {
-                let drive = if absolute.starts_with('/') { "" } else { &absolute[..2] };
+                let drive = if absolute.starts_with('/') {
+                    ""
+                } else {
+                    &absolute[..2]
+                };
                 let tail = safe_relative(&absolute[drive.len() + 1..])?;
                 let key = format!("{drive}/{tail}");
                 if !legacy_names.insert(key.to_lowercase()) {
@@ -553,12 +929,7 @@ fn plan_import(
     Ok(Some(plan))
 }
 
-pub(crate) fn verify_export_snapshot(
-    db: &Path,
-    files: &[(String, PathBuf)],
-    cancelled: &dyn Fn() -> bool,
-) -> Result<bool, String> {
-    use std::collections::HashMap;
+fn export_manifest(db: &Path) -> Result<HashMap<String, String>, String> {
     let conn = crate::library::open_portable_db(db)?;
     let manifest = crate::library::bundle_manifest(&conn)?.ok_or("Missing bundle manifest.")?;
     let mut expected = HashMap::new();
@@ -570,6 +941,15 @@ pub(crate) fn verify_export_snapshot(
             expected.insert(path, digest);
         }
     }
+    Ok(expected)
+}
+
+pub(crate) fn verify_export_snapshot(
+    db: &Path,
+    files: &[(String, PathBuf)],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let mut expected = export_manifest(db)?;
     for (name, path) in files {
         if cancelled() {
             return Ok(false);
@@ -605,7 +985,39 @@ pub(crate) fn import_library(
     cancelled: &dyn Fn() -> bool,
     on_file: &mut dyn FnMut(usize, usize),
 ) -> Result<Option<crate::library::ImportStats>, String> {
+    import_with_links(
+        conn,
+        archive,
+        root,
+        replace,
+        cancelled,
+        on_file,
+        &require_hard_links,
+    )
+}
+
+fn import_with_links(
+    conn: &rusqlite::Connection,
+    archive: &Path,
+    root: &Path,
+    replace: bool,
+    cancelled: &dyn Fn() -> bool,
+    on_file: &mut dyn FnMut(usize, usize),
+    check_links: &dyn Fn(&Path, &Path) -> Result<(), String>,
+) -> Result<Option<crate::library::ImportStats>, String> {
     let root = dunce::canonicalize(root).map_err(|e| e.to_string())?;
+    if cancelled() {
+        return Ok(None);
+    }
+    let input = fs::File::open(archive).map_err(|err| err.to_string())?;
+    let listing = zip::ZipArchive::new(input).map_err(|err| err.to_string())?;
+    if listing
+        .file_names()
+        .any(|name| name.starts_with("clips/") && !name.ends_with('/'))
+    {
+        check_links(&root, &root)?;
+    }
+    drop(listing);
     let mut stage = StagingDir::new(&root.join("library.zip")).map_err(|e| e.to_string())?;
     let unpacked = stage.path().join("unpacked");
     let legacy_dir = stage.path().join("legacy-media");
@@ -620,11 +1032,27 @@ pub(crate) fn import_library(
         &bundle.legacy_media,
         &root,
         cancelled,
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
     if cancelled() {
         return Ok(None);
+    }
+
+    let mut probed = HashSet::new();
+    for file in &plan.files {
+        let parent = file
+            .target
+            .parent()
+            .ok_or("Invalid bundle publication path.")?;
+        let ancestor = parent
+            .ancestors()
+            .find(|ancestor| ancestor.is_dir())
+            .ok_or("No destination folder exists.")?;
+        if ancestor != root && probed.insert(ancestor) {
+            check_links(stage.path(), ancestor)?;
+        }
     }
 
     let stage_key = stage
@@ -763,7 +1191,10 @@ fn rollback_import(
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(format!("Could not sync {} after import rollback: {err}", dir.display()));
+                return Err(format!(
+                    "Could not sync {} after import rollback: {err}",
+                    dir.display()
+                ));
             }
         }
     }
@@ -862,6 +1293,266 @@ pub(crate) fn recover_imports(conn: &rusqlite::Connection) -> Result<(), String>
 mod tests {
     use super::*;
 
+    fn export_fixture(root: &Path) -> (rusqlite::Connection, PathBuf) {
+        use crate::{library, probe::ClipMeta};
+        let clips = root.join("Clips");
+        fs::create_dir(&clips).unwrap();
+        let db = library::open_db(&root.join("library.db")).unwrap();
+        let meta = ClipMeta {
+            duration_secs: 1.0,
+            width: 10,
+            height: 10,
+            container: "mp4".into(),
+            video_codec: "h264".into(),
+            audio_tracks: vec![],
+            captured_at: None,
+            file_mtime: None,
+        };
+        for (name, bytes) in [
+            ("a.mp4", b"first clip".as_slice()),
+            ("b.mp4", b"second clip".as_slice()),
+            ("c.mp4", b"third clip".as_slice()),
+        ] {
+            let path = clips.join(name);
+            fs::write(&path, bytes).unwrap();
+            library::upsert_clip(&db, path.to_str().unwrap(), &meta, None).unwrap();
+        }
+        (db, clips)
+    }
+
+    #[test]
+    fn checkpoint_bootstrap_can_retry_without_claiming_unrelated_folders() {
+        let fixture = StagingDir::new(&std::env::temp_dir().join("snippit-checkpoint")).unwrap();
+        let target = fixture.path().join("backup.zip");
+        let key = format!(
+            "{:x}",
+            Sha256::digest(target.as_os_str().as_encoded_bytes())
+        );
+        let legacy =
+            target.with_file_name(format!("{}bundle-{key}", reversible_trim::STAGE_PREFIX));
+        let current =
+            target.with_file_name(format!("{}bundle-v2-{key}", reversible_trim::STAGE_PREFIX));
+
+        // The old publisher could leave this directory without an owner file.
+        fs::create_dir(&legacy).unwrap();
+        fs::write(legacy.join("keep.txt"), b"unrelated bytes").unwrap();
+        assert!(BundleCheckpoint::create_checkpoint(&current, &key, |_| {
+            Err(io::Error::other("interrupted during owner publication"))
+        })
+        .is_err());
+        assert!(!current.exists());
+        let checkpoint = BundleCheckpoint::open(&target).unwrap();
+        assert_eq!(checkpoint.dir, current);
+        assert!(BundleCheckpoint::open(&target).is_err());
+        assert_eq!(
+            fs::read(legacy.join("keep.txt")).unwrap(),
+            b"unrelated bytes"
+        );
+        drop(checkpoint);
+        assert_eq!(BundleCheckpoint::open(&target).unwrap().dir, current);
+    }
+
+    #[test]
+    fn cancelled_bundle_reuses_verified_media_and_publishes_only_a_complete_zip() {
+        use std::cell::Cell;
+        let fixture = StagingDir::new(&std::env::temp_dir().join("snippit-export")).unwrap();
+        let root = fixture.path();
+        let (db, clips) = export_fixture(root);
+        let path = root.join("movie-library.zip");
+        let target = Publication::new(&path, []).unwrap();
+        let target_root = root.join("restored");
+        fs::create_dir(&target_root).unwrap();
+        let recovery = root.join("recovery");
+        let cancelled = Cell::new(false);
+        let done = export_library(
+            &db,
+            &target,
+            clips.to_str().unwrap(),
+            true,
+            "{}",
+            &recovery,
+            &|| cancelled.get(),
+            &mut |done, total| {
+                assert_eq!(total, 6);
+                if done == 2 {
+                    cancelled.set(true);
+                }
+            },
+        )
+        .unwrap()
+        .0;
+        assert!(!done);
+        assert!(!path.exists());
+
+        let checkpoint = BundleCheckpoint::open(target.path()).unwrap();
+        let mut copies: Vec<_> = fs::read_dir(&checkpoint.dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "copy"))
+            .collect();
+        assert_eq!(copies.len(), 2);
+        let copy = copies.pop().unwrap();
+        let stale_copy = copies.pop().unwrap();
+        let copied_before = copy.metadata().unwrap().modified().unwrap();
+        drop(checkpoint);
+        // Keep one verified checkpoint, and change another whose old digest was saved.
+        let changed = match fs::read(&stale_copy).unwrap().as_slice() {
+            b"first clip" => "a.mp4",
+            b"second clip" => "b.mp4",
+            b"third clip" => "c.mp4",
+            _ => panic!("unexpected checkpoint"),
+        };
+        fs::write(clips.join(changed), b"revised clip").unwrap();
+
+        let mut observed = false;
+        assert!(
+            export_library(
+                &db,
+                &target,
+                clips.to_str().unwrap(),
+                true,
+                "{}",
+                &recovery,
+                &|| false,
+                &mut |done, _| {
+                    if done == 3 {
+                        assert!(!stale_copy.exists());
+                        assert_eq!(copy.metadata().unwrap().modified().unwrap(), copied_before);
+                        observed = true;
+                        assert!(!path.exists());
+                    }
+                },
+            )
+            .unwrap()
+            .0
+        );
+        assert!(observed);
+        assert!(!copy.exists());
+        let installed = crate::library::open_db(&root.join("restored.db")).unwrap();
+        let result = import_library(
+            &installed,
+            &path,
+            &target_root,
+            false,
+            &|| false,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(result.unwrap().added, 3);
+        assert_eq!(
+            fs::read(target_root.join(changed)).unwrap(),
+            b"revised clip"
+        );
+    }
+
+    #[test]
+    fn bundle_preflight_rejects_low_space_and_unsupported_import_links() {
+        let fixture = StagingDir::new(&std::env::temp_dir().join("snippit-export")).unwrap();
+        let root = fixture.path();
+        let (db, clips) = export_fixture(root);
+        let path = root.join("export.zip");
+        let target = Publication::new(&path, []).unwrap();
+        let snapshot = root.join("portable.db");
+        let files =
+            crate::library::export_bundle_index(&db, &snapshot, clips.to_str().unwrap(), true)
+                .unwrap()
+                .into_iter()
+                .map(|(name, path)| (name, PathBuf::from(path)))
+                .collect::<Vec<_>>();
+        let checkpoint = BundleCheckpoint::open(target.path()).unwrap();
+        let err = prepare_export_copies(
+            Some(&checkpoint),
+            root,
+            &snapshot,
+            "{}",
+            &files,
+            &|| false,
+            &mut |_, _| panic!("copy started despite low space"),
+            &|_| Ok(0),
+        )
+        .unwrap_err();
+        assert!(err.contains("Not enough free space"));
+        assert!(!path.exists());
+        drop(checkpoint);
+
+        assert!(
+            export_library(
+                &db,
+                &target,
+                clips.to_str().unwrap(),
+                true,
+                "{}",
+                &root.join("recovery"),
+                &|| false,
+                &mut |_, _| {},
+            )
+            .unwrap()
+            .0
+        );
+        let target_root = root.join("restored");
+        fs::create_dir(&target_root).unwrap();
+        let installed = crate::library::open_db(&root.join("restored.db")).unwrap();
+        let err = import_with_links(
+            &installed,
+            &path,
+            &target_root,
+            false,
+            &|| false,
+            &mut |_, _| panic!("published before checking recovery support"),
+            &|_, _| Err("fixture: hard links unsupported".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("hard links unsupported"));
+        assert!(fs::read_dir(&target_root).unwrap().next().is_none());
+        let pending: u32 = installed
+            .query_row("SELECT COUNT(*) FROM bundle_imports", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn settings_only_bundle_has_no_media_checkpoints_or_link_requirement() {
+        let fixture = StagingDir::new(&std::env::temp_dir().join("snippit-export")).unwrap();
+        let root = fixture.path();
+        let (db, clips) = export_fixture(root);
+        fs::remove_dir_all(&clips).unwrap();
+        let path = root.join("settings-only.zip");
+        let target = Publication::new(&path, []).unwrap();
+        assert!(
+            export_library(
+                &db,
+                &target,
+                clips.to_str().unwrap(),
+                false,
+                "{}",
+                &root.join("recovery"),
+                &|| false,
+                &mut |_, _| {},
+            )
+            .unwrap()
+            .0
+        );
+        let installed = crate::library::open_db(&root.join("restored.db")).unwrap();
+        let target_root = root.join("restored");
+        fs::create_dir(&target_root).unwrap();
+        assert!(import_with_links(
+            &installed,
+            &path,
+            &target_root,
+            false,
+            &|| false,
+            &mut |_, _| {},
+            &|_, _| panic!("settings-only archive has no hard-link publications"),
+        )
+        .unwrap()
+        .is_some());
+        assert!(crate::library::list_clips(&installed)
+            .unwrap()
+            .iter()
+            .all(|clip| clip.missing));
+    }
+
     #[test]
     fn recovery_rolls_back_an_abandoned_import() {
         let root_target = std::env::temp_dir().join("snippit-recovery");
@@ -942,12 +1633,18 @@ mod tests {
     fn relativize_strips_root_and_normalizes_separators() {
         assert_eq!(relativize_path("/root/sub/a.mp4", "/root"), "sub/a.mp4");
         assert_eq!(relativize_path("/root/a.mp4", "/root/"), "a.mp4");
-        assert_eq!(relativize_path("C:\\root\\sub\\a.mp4", "C:\\root"), "sub/a.mp4");
+        assert_eq!(
+            relativize_path("C:\\root\\sub\\a.mp4", "C:\\root"),
+            "sub/a.mp4"
+        );
     }
 
     #[test]
     fn relativize_leaves_paths_outside_the_root_untouched() {
-        assert_eq!(relativize_path("/elsewhere/a.mp4", "/root"), "/elsewhere/a.mp4");
+        assert_eq!(
+            relativize_path("/elsewhere/a.mp4", "/root"),
+            "/elsewhere/a.mp4"
+        );
     }
 
     #[test]
@@ -989,7 +1686,10 @@ mod tests {
         let out = dir.join("unpacked");
         let extracted_db = read_bundle(&zip_path, &out).unwrap();
         assert_eq!(fs::read(&extracted_db).unwrap(), b"SQLITE-BYTES");
-        assert_eq!(fs::read(out.join("settings.json")).unwrap(), b"{\"ingestionMode\":\"watch\"}");
+        assert_eq!(
+            fs::read(out.join("settings.json")).unwrap(),
+            b"{\"ingestionMode\":\"watch\"}"
+        );
         assert_eq!(fs::read(out.join("clips/games/a.mp4")).unwrap(), b"VIDEO");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1089,7 +1789,8 @@ mod tests {
                 zip.write_all(bytes).unwrap();
             }
         }
-        zip.start_file("clips//unrelated/absent.mp4", options).unwrap();
+        zip.start_file("clips//unrelated/absent.mp4", options)
+            .unwrap();
         zip.write_all(b"orphaned media").unwrap();
         zip.finish().unwrap();
 
@@ -1134,7 +1835,10 @@ mod tests {
             b"primary"
         );
         assert_eq!(fs::read_dir(&target_root).unwrap().count(), 2);
-        assert_eq!(fs::read_dir(target_root.join("_external")).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_dir(target_root.join("_external")).unwrap().count(),
+            2
+        );
     }
 
     #[test]
@@ -1149,10 +1853,26 @@ mod tests {
         for (names, symlink, expected_error) in [
             (&["/absolute.mp4"][..], false, "Unsafe bundle path"),
             (&[r"C:\absolute.mp4"][..], false, "Unsafe bundle path"),
-            (&["clips//recordings/../traversal.mp4"][..], false, "Unsafe bundle path"),
-            (&[r"clips/C:\recordings\..\traversal.mp4"][..], false, "Unsafe bundle path"),
-            (&[r"clips/C:\extra\clip.mp4", "clips/c:/extra/CLIP.mp4"][..], false, "Duplicate legacy bundle entry"),
-            (&["clips//recordings/link.mp4"][..], true, "Unsupported bundle entry"),
+            (
+                &["clips//recordings/../traversal.mp4"][..],
+                false,
+                "Unsafe bundle path",
+            ),
+            (
+                &[r"clips/C:\recordings\..\traversal.mp4"][..],
+                false,
+                "Unsafe bundle path",
+            ),
+            (
+                &[r"clips/C:\extra\clip.mp4", "clips/c:/extra/CLIP.mp4"][..],
+                false,
+                "Duplicate legacy bundle entry",
+            ),
+            (
+                &["clips//recordings/link.mp4"][..],
+                true,
+                "Unsupported bundle entry",
+            ),
         ] {
             let archive = stage.path().join("unsafe.zip");
             let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
@@ -1168,15 +1888,8 @@ mod tests {
             }
             zip.finish().unwrap();
 
-            let error = import_library(
-                &dest,
-                &archive,
-                &target,
-                false,
-                &|| false,
-                &mut |_, _| {},
-            )
-            .unwrap_err();
+            let error = import_library(&dest, &archive, &target, false, &|| false, &mut |_, _| {})
+                .unwrap_err();
             assert!(error.contains(expected_error), "{names:?}: {error}");
             assert!(crate::library::list_clips(&dest).unwrap().is_empty());
             assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
@@ -1394,7 +2107,8 @@ mod tests {
 
     #[test]
     fn write_bundle_cancel_removes_partial_zip() {
-        let dir = std::env::temp_dir().join(format!("snippit_bundle_cancel_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("snippit_bundle_cancel_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let db = dir.join("library.db");

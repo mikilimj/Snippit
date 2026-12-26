@@ -17,10 +17,82 @@ pub struct Segment {
     pub in_secs: f64,
     pub out_secs: f64,
     /// Per-track audio config for this clip, snapshotted from the preview when the
-    /// segment was added. Empty = no config (legacy callers): map the default audio
-    /// stream. Configured-but-all-muted = silence.
-    #[serde(default)]
-    pub tracks: Vec<TrackConfig>,
+    /// segment was added. Omitted legacy settings use default audio. An explicit
+    /// empty mix or a fully muted mix contributes silence.
+    pub tracks: Option<Vec<TrackConfig>>,
+}
+
+pub fn build_device_probe_args(device: ExportDevice) -> Vec<String> {
+    let mut args = vec!["-v".into(), "error".into()];
+    args.extend(device.global_args());
+    args.extend(["-f", "lavfi", "-i", "color=black:s=128x128:d=0.1"].map(String::from));
+    if let Some(suffix) = device.filter_suffix() {
+        args.extend(["-vf", suffix].map(String::from));
+    }
+    args.extend(["-c:v", device.encoder(), "-f", "null", "-"].map(String::from));
+    args
+}
+
+pub fn with_progress_args(args: Vec<String>) -> Vec<String> {
+    let mut full = Vec::with_capacity(args.len() + 3);
+    full.extend(["-progress", "pipe:1", "-nostats"].map(String::from));
+    full.extend(args);
+    full
+}
+
+#[derive(Debug, PartialEq)]
+pub struct ExportPass {
+    pub number: u8,
+    pub base: f64,
+    pub span: f64,
+}
+
+impl ExportPass {
+    pub fn phase<'a>(&self, final_phase: &'a str) -> &'a str {
+        if self.number == 1 {
+            "Analyzing"
+        } else {
+            final_phase
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    Done,
+    Cancelled,
+}
+
+pub async fn run_export_passes<F>(
+    device: ExportDevice,
+    size_target: bool,
+    mut run: impl FnMut(ExportPass) -> F,
+) -> Result<RunOutcome, String>
+where
+    F: std::future::Future<Output = Result<RunOutcome, String>>,
+{
+    for pass in export_passes(device, size_target) {
+        if run(pass).await? == RunOutcome::Cancelled {
+            return Ok(RunOutcome::Cancelled);
+        }
+    }
+    Ok(RunOutcome::Done)
+}
+
+pub fn export_passes(device: ExportDevice, size_target: bool) -> impl Iterator<Item = ExportPass> {
+    let first = if size_target && device.supports_two_pass() {
+        1
+    } else {
+        2
+    };
+    let span = 1.0 / f64::from(3 - first);
+    (first..=2)
+        .enumerate()
+        .map(move |(index, number)| ExportPass {
+            number,
+            base: index as f64 * span,
+            span,
+        })
 }
 
 /// A music file overlaid across the whole sequence at `volume`, optionally looped
@@ -125,7 +197,9 @@ impl ExportDevice {
             Self::Vaapi => &["-qp", "22"],
             Self::Nvenc => &["-preset", "p5", "-cq", "23"],
             Self::Qsv => &["-global_quality", "23"],
-            Self::Amf => &["-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "24"],
+            Self::Amf => &[
+                "-quality", "balanced", "-rc", "cqp", "-qp_i", "22", "-qp_p", "24",
+            ],
             Self::VideoToolbox => &["-q:v", "60"],
         };
         let mut args = vec!["-c:v".to_string(), self.encoder().to_string()];
@@ -230,8 +304,7 @@ pub fn build_trim_args(
         return args;
     }
 
-    let single_track_unity =
-        enabled.len() == 1 && (enabled[0].volume - 1.0).abs() < 0.001;
+    let single_track_unity = enabled.len() == 1 && (enabled[0].volume - 1.0).abs() < 0.001;
 
     if single_track_unity {
         // Fast path: only one audio stream in the output, so stream-copy is safe —
@@ -264,7 +337,10 @@ pub fn build_trim_args(
 
 fn amix_filter(enabled: &[&TrackConfig]) -> String {
     if enabled.len() == 1 {
-        return format!("[0:{}]volume={:.3}[aout]", enabled[0].stream_index, enabled[0].volume);
+        return format!(
+            "[0:{}]volume={:.3}[aout]",
+            enabled[0].stream_index, enabled[0].volume
+        );
     }
     let mut parts: Vec<String> = enabled
         .iter()
@@ -278,6 +354,28 @@ fn amix_filter(enabled: &[&TrackConfig]) -> String {
         enabled.len()
     ));
     parts.join(";")
+}
+
+/// Map audio for re-encoded trims, including the video-only result for a muted mix.
+fn map_trim_audio(args: &mut Vec<String>, tracks: &[TrackConfig]) -> bool {
+    if tracks.is_empty() {
+        // Legacy callers let FFmpeg select its default streams.
+        return false;
+    }
+
+    let enabled: Vec<&TrackConfig> = tracks.iter().filter(|track| track.enabled).collect();
+    let needs_mix =
+        enabled.len() > 1 || (enabled.len() == 1 && (enabled[0].volume - 1.0).abs() >= 0.001);
+    if needs_mix {
+        args.extend(["-filter_complex".into(), amix_filter(&enabled)]);
+    }
+    args.extend(["-map".into(), "0:v:0".into()]);
+    if needs_mix {
+        args.extend(["-map".into(), "[aout]".into()]);
+    } else if let Some(track) = enabled.first() {
+        args.extend(["-map".into(), format!("0:{}", track.stream_index)]);
+    }
+    enabled.is_empty()
 }
 
 /// Legacy wrapper kept for tests. Equivalent to build_trim_args with no track overrides
@@ -311,31 +409,7 @@ pub fn build_trim_compatible_args(
         format!("{:.3}", duration),
     ]);
 
-    let enabled: Vec<&TrackConfig> = tracks.iter().filter(|t| t.enabled).collect();
-    let needs_mix =
-        enabled.len() > 1 || (enabled.len() == 1 && (enabled[0].volume - 1.0).abs() >= 0.001);
-
-    if needs_mix {
-        args.extend([
-            "-filter_complex".to_string(),
-            amix_filter(&enabled),
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            "[aout]".to_string(),
-        ]);
-    } else if enabled.len() == 1 {
-        args.extend([
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            format!("0:{}", enabled[0].stream_index),
-        ]);
-    } else if !tracks.is_empty() {
-        // Tracks configured but all muted → video only.
-        args.extend(["-map".to_string(), "0:v:0".to_string()]);
-    }
-    // (empty `tracks` = no audio config → let ffmpeg map defaults)
+    let audio_silenced = map_trim_audio(&mut args, tracks);
 
     // VAAPI's encoder only accepts hardware frames; the simple -vf graph coexists
     // with the audio-only -filter_complex above.
@@ -344,7 +418,6 @@ pub fn build_trim_compatible_args(
     }
     args.extend(device.video_quality_args());
 
-    let audio_silenced = !tracks.is_empty() && enabled.is_empty();
     if audio_silenced {
         args.push("-an".to_string());
     } else {
@@ -386,17 +459,21 @@ const SEQ_AUDIO_NORM: &str =
 /// enabled tracks are volume-scaled and mixed into one stream; a configured-but-
 /// fully-muted (or audioless) clip contributes silence so concat stays fed.
 fn sequence_segment_audio(fc: &mut String, i: usize, s: &Segment) {
-    let enabled: Vec<&TrackConfig> = s.tracks.iter().filter(|t| t.enabled).collect();
-    if s.tracks.is_empty() {
-        // No config (legacy caller) — take the default audio stream as before.
+    let Some(tracks) = &s.tracks else {
         fc.push_str(&format!("[{i}:a]{SEQ_AUDIO_NORM}[a{i}];"));
-    } else if enabled.is_empty() {
+        return;
+    };
+    let enabled: Vec<&TrackConfig> = tracks.iter().filter(|t| t.enabled).collect();
+    if enabled.is_empty() {
         let dur = s.out_secs - s.in_secs;
         fc.push_str(&format!(
             "anullsrc=r=48000:cl=stereo,atrim=0:{dur:.3},asetpts=PTS-STARTPTS[a{i}];"
         ));
     } else if enabled.len() == 1 && (enabled[0].volume - 1.0).abs() < 0.001 {
-        fc.push_str(&format!("[{i}:{}]{SEQ_AUDIO_NORM}[a{i}];", enabled[0].stream_index));
+        fc.push_str(&format!(
+            "[{i}:{}]{SEQ_AUDIO_NORM}[a{i}];",
+            enabled[0].stream_index
+        ));
     } else {
         for (k, t) in enabled.iter().enumerate() {
             fc.push_str(&format!(
@@ -554,7 +631,12 @@ pub fn parse_progress_line(line: &str, total_secs: f64) -> Option<f64> {
     Some(((micros as f64 / 1_000_000.0) / total_secs).clamp(0.0, 1.0))
 }
 
-pub fn validate_trim(source: &str, output: &str, in_secs: f64, out_secs: f64) -> Result<(), String> {
+pub fn validate_trim(
+    source: &str,
+    output: &str,
+    in_secs: f64,
+    out_secs: f64,
+) -> Result<(), String> {
     if output == source {
         return Err("Output path must differ from the source file.".into());
     }
@@ -576,14 +658,48 @@ const SIZE_SAFETY: f64 = 0.97;
 ///
 /// `target_total_bits = target_mb × 8 × 1024 × 1024 × safety`; audio gets a fixed
 /// bitrate (stepped down for tight budgets) and video gets the remainder. Errors
-/// when the remainder falls below MIN_VIDEO_KBPS — the pre-flight warning from the
-/// design spec — so the user can shorten the clip or pick a larger target instead
-/// of burning a two-pass encode on an unwatchable file.
+/// when the remainder falls below the video bitrate floor.
 pub fn compute_target_bitrates(target_mb: f64, duration_secs: f64) -> Result<(u32, u32), String> {
-    if target_mb <= 0.0 {
+    compute_export_bitrates(target_mb, duration_secs, ExportResolution::Original)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportResolution {
+    #[default]
+    Original,
+    Half,
+}
+
+impl ExportResolution {
+    pub fn dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        match self {
+            Self::Original => (width, height),
+            Self::Half => (half_even(width), half_even(height)),
+        }
+    }
+
+    fn filter(self) -> Option<&'static str> {
+        match self {
+            Self::Original => None,
+            Self::Half => Some("scale=max(2\\,trunc(iw/4)*2):max(2\\,trunc(ih/4)*2)"),
+        }
+    }
+}
+
+fn half_even(dimension: u32) -> u32 {
+    (dimension / 4 * 2).max(2)
+}
+
+pub fn compute_export_bitrates(
+    target_mb: f64,
+    duration_secs: f64,
+    resolution: ExportResolution,
+) -> Result<(u32, u32), String> {
+    if !target_mb.is_finite() || target_mb <= 0.0 {
         return Err("Target size must be greater than zero.".into());
     }
-    if duration_secs <= 0.0 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
         return Err("Clip duration must be greater than zero.".into());
     }
     let total_kbps = target_mb * 8.0 * 1024.0 * 1024.0 * SIZE_SAFETY / 1000.0 / duration_secs;
@@ -595,10 +711,25 @@ pub fn compute_target_bitrates(target_mb: f64, duration_secs: f64) -> Result<(u3
         64
     };
     let video_kbps = total_kbps - audio_kbps as f64;
-    if video_kbps < MIN_VIDEO_KBPS as f64 {
+    // At half width and height there are a quarter as many pixels to encode.
+    let minimum = match resolution {
+        ExportResolution::Original => MIN_VIDEO_KBPS,
+        ExportResolution::Half => MIN_VIDEO_KBPS / 4,
+    };
+    if video_kbps < minimum as f64 {
+        let advice = if resolution == ExportResolution::Original
+            && video_kbps >= f64::from(MIN_VIDEO_KBPS / 4)
+        {
+            "Choose half resolution, shorten the clip, or choose a bigger target."
+        } else {
+            "Shorten the clip or choose a bigger target."
+        };
         return Err(format!(
-            "{target_mb} MB is too small for a {duration_secs:.1}s clip — video would drop below {MIN_VIDEO_KBPS} kbps. Shorten the clip or choose a bigger target."
+            "{target_mb} MB is too small for a {duration_secs:.1}s clip — video would drop below {minimum} kbps. {advice}"
         ));
+    }
+    if !video_kbps.is_finite() || video_kbps > f64::from(u32::MAX / 2) {
+        return Err("Target video bitrate is too large.".into());
     }
     Ok((video_kbps.floor() as u32, audio_kbps))
 }
@@ -631,6 +762,34 @@ pub fn build_compress_pass_args(
     passlog: &str,
     device: &ExportDevice,
 ) -> Vec<String> {
+    build_compress_pass_args_at_resolution(
+        input,
+        in_secs,
+        out_secs,
+        output,
+        tracks,
+        video_kbps,
+        audio_kbps,
+        pass,
+        passlog,
+        device,
+        ExportResolution::Original,
+    )
+}
+
+pub fn build_compress_pass_args_at_resolution(
+    input: &str,
+    in_secs: f64,
+    out_secs: f64,
+    output: &str,
+    tracks: &[TrackConfig],
+    video_kbps: u32,
+    audio_kbps: u32,
+    pass: u8,
+    passlog: &str,
+    device: &ExportDevice,
+    resolution: ExportResolution,
+) -> Vec<String> {
     let duration = out_secs - in_secs;
     let mut args = vec!["-y".to_string()];
     args.extend(device.global_args());
@@ -644,10 +803,17 @@ pub fn build_compress_pass_args(
         format!("{:.3}", duration),
     ]);
 
-    let enabled: Vec<&TrackConfig> = tracks.iter().filter(|t| t.enabled).collect();
+    let video_filter = [resolution.filter(), device.filter_suffix()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(",");
 
     if pass == 1 {
         args.extend(["-map".to_string(), "0:v:0".to_string()]);
+        if !video_filter.is_empty() {
+            args.extend(["-vf".to_string(), video_filter]);
+        }
         args.extend(device.video_bitrate_args(video_kbps));
         args.extend([
             "-pass:v".to_string(),
@@ -662,33 +828,9 @@ pub fn build_compress_pass_args(
         return args;
     }
 
-    // Pass 2: audio mapping mirrors build_trim_args' mix/single-track semantics.
-    let needs_mix = enabled.len() > 1
-        || (enabled.len() == 1 && (enabled[0].volume - 1.0).abs() >= 0.001);
-    if needs_mix {
-        args.extend([
-            "-filter_complex".to_string(),
-            amix_filter(&enabled),
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            "[aout]".to_string(),
-        ]);
-    } else if enabled.len() == 1 {
-        args.extend([
-            "-map".to_string(),
-            "0:v:0".to_string(),
-            "-map".to_string(),
-            format!("0:{}", enabled[0].stream_index),
-        ]);
-    } else if !tracks.is_empty() {
-        // Tracks were configured but every one is muted → video only.
-        args.extend(["-map".to_string(), "0:v:0".to_string()]);
-    }
-    // (empty `tracks` = clip with no audio config → let ffmpeg pick defaults)
-
-    if let Some(suffix) = device.filter_suffix() {
-        args.extend(["-vf".to_string(), suffix.to_string()]);
+    let audio_silenced = map_trim_audio(&mut args, tracks);
+    if !video_filter.is_empty() {
+        args.extend(["-vf".to_string(), video_filter]);
     }
     args.extend(device.video_bitrate_args(video_kbps));
     if device.supports_two_pass() {
@@ -700,7 +842,6 @@ pub fn build_compress_pass_args(
         ]);
     }
 
-    let audio_silenced = !tracks.is_empty() && enabled.is_empty();
     if audio_silenced {
         args.push("-an".to_string());
     } else {
@@ -725,6 +866,142 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ffmpeg_global_device_and_progress_flags_precede_inputs() {
+        assert_eq!(
+            build_device_probe_args(ExportDevice::Cpu),
+            [
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=black:s=128x128:d=0.1",
+                "-c:v",
+                "libx264",
+                "-f",
+                "null",
+                "-",
+            ]
+        );
+        let probe = build_device_probe_args(ExportDevice::Vaapi);
+        assert_eq!(
+            &probe[..8],
+            [
+                "-v",
+                "error",
+                "-init_hw_device",
+                "vaapi=hw",
+                "-filter_hw_device",
+                "hw",
+                "-f",
+                "lavfi"
+            ]
+        );
+        assert!(probe
+            .windows(2)
+            .any(|args| args == ["-vf", "format=nv12,hwupload"]));
+        assert_eq!(&probe[probe.len() - 3..], ["-f", "null", "-"]);
+        assert_eq!(
+            with_progress_args(vec!["-i".into(), "in.mp4".into()]),
+            ["-progress", "pipe:1", "-nostats", "-i", "in.mp4"]
+        );
+    }
+
+    #[test]
+    fn pass_schedule_covers_the_progress_bar_once() {
+        let passes = export_passes(ExportDevice::Cpu, true).collect::<Vec<_>>();
+        assert_eq!(
+            passes,
+            [
+                ExportPass {
+                    number: 1,
+                    base: 0.0,
+                    span: 0.5
+                },
+                ExportPass {
+                    number: 2,
+                    base: 0.5,
+                    span: 0.5
+                },
+            ]
+        );
+        for (device, target) in [(ExportDevice::Nvenc, true), (ExportDevice::Cpu, false)] {
+            assert_eq!(
+                export_passes(device, target).collect::<Vec<_>>(),
+                [ExportPass {
+                    number: 2,
+                    base: 0.0,
+                    span: 1.0
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn cancelled_analysis_never_starts_the_final_export_pass() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut called = Vec::new();
+        let outcome = runtime.block_on(run_export_passes(ExportDevice::Cpu, true, |pass| {
+            called.push(pass.number);
+            std::future::ready(Ok(RunOutcome::Cancelled))
+        }));
+        assert_eq!(outcome, Ok(RunOutcome::Cancelled));
+        assert_eq!(called, [1]);
+    }
+
+    #[test]
+    fn half_resolution_uses_a_lower_video_floor_and_the_same_filter_on_both_passes() {
+        assert!(
+            compute_export_bitrates(1.0, 60.0, ExportResolution::Original)
+                .unwrap_err()
+                .contains("half resolution")
+        );
+        let (video, audio) = compute_export_bitrates(1.0, 60.0, ExportResolution::Half).unwrap();
+        assert_eq!(ExportResolution::Half.dimensions(641, 361), (320, 180));
+        for pass in export_passes(ExportDevice::Cpu, true) {
+            let args = build_compress_pass_args_at_resolution(
+                "in.mp4",
+                0.0,
+                60.0,
+                "out.mp4",
+                &[],
+                video,
+                audio,
+                pass.number,
+                "passlog",
+                &ExportDevice::Cpu,
+                ExportResolution::Half,
+            );
+            assert!(args
+                .windows(2)
+                .any(|args| args[0] == "-vf" && args[1].starts_with("scale=")));
+        }
+    }
+
+    #[test]
+    fn sequence_empty_audio_config_is_silence_while_omitted_maps_default_audio() {
+        let mut segment = serde_json::json!({"input": "clip.mp4", "inSecs": 0.0, "outSecs": 2.0});
+        let legacy = serde_json::from_value::<Segment>(segment.clone()).unwrap();
+        segment["tracks"] = serde_json::json!([]);
+        let silent = serde_json::from_value::<Segment>(segment).unwrap();
+        let args = build_sequence_args(
+            &[silent, legacy],
+            640,
+            480,
+            None,
+            "out.mp4",
+            &ExportDevice::Cpu,
+            None,
+        );
+        let filter = sequence_fc(&args);
+        assert!(filter.contains("anullsrc=r=48000:cl=stereo,atrim=0:2.000"));
+        assert!(!filter.contains("[0:a]"));
+        assert!(filter.contains("[1:a]"));
+    }
+
+    #[test]
     fn builds_input_seek_copy_args() {
         let args = build_trim_copy_args("in.mp4", 1.0, 3.5, "out.mp4");
         assert_eq!(
@@ -735,7 +1012,11 @@ mod tests {
 
     #[test]
     fn build_trim_args_single_enabled_track_at_unity_uses_stream_copy() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 1.0 }];
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: true,
+            volume: 1.0,
+        }];
         let args = build_trim_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks);
         assert!(args.contains(&"0:v:0".to_string()));
         assert!(args.contains(&"0:1".to_string()));
@@ -749,8 +1030,16 @@ mod tests {
         // audio stream via amix — a multi-map stream-copy would leave every
         // track but the first silent in players that don't expose track pickers.
         let tracks = vec![
-            TrackConfig { stream_index: 1, enabled: true, volume: 1.0 },
-            TrackConfig { stream_index: 2, enabled: true, volume: 1.0 },
+            TrackConfig {
+                stream_index: 1,
+                enabled: true,
+                volume: 1.0,
+            },
+            TrackConfig {
+                stream_index: 2,
+                enabled: true,
+                volume: 1.0,
+            },
         ];
         let args = build_trim_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks);
         assert!(args.contains(&"-filter_complex".to_string()));
@@ -766,8 +1055,16 @@ mod tests {
     #[test]
     fn build_trim_args_non_unity_volume_uses_amix() {
         let tracks = vec![
-            TrackConfig { stream_index: 1, enabled: true, volume: 1.0 },
-            TrackConfig { stream_index: 2, enabled: true, volume: 0.5 },
+            TrackConfig {
+                stream_index: 1,
+                enabled: true,
+                volume: 1.0,
+            },
+            TrackConfig {
+                stream_index: 2,
+                enabled: true,
+                volume: 0.5,
+            },
         ];
         let args = build_trim_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks);
         assert!(args.contains(&"-filter_complex".to_string()));
@@ -780,7 +1077,11 @@ mod tests {
 
     #[test]
     fn build_trim_args_single_track_non_unity_no_amix() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 0.7 }];
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: true,
+            volume: 0.7,
+        }];
         let args = build_trim_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks);
         let fc_idx = args.iter().position(|a| a == "-filter_complex").unwrap();
         let filter = &args[fc_idx + 1];
@@ -791,8 +1092,16 @@ mod tests {
     #[test]
     fn build_trim_args_muted_track_excluded() {
         let tracks = vec![
-            TrackConfig { stream_index: 1, enabled: false, volume: 1.0 },
-            TrackConfig { stream_index: 2, enabled: true, volume: 1.0 },
+            TrackConfig {
+                stream_index: 1,
+                enabled: false,
+                volume: 1.0,
+            },
+            TrackConfig {
+                stream_index: 2,
+                enabled: true,
+                volume: 1.0,
+            },
         ];
         let args = build_trim_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks);
         assert!(!args.contains(&"0:1".to_string()));
@@ -838,6 +1147,7 @@ mod tests {
         // 8 MB over an hour is hopeless — must refuse, not encode garbage.
         let err = compute_target_bitrates(8.0, 3600.0).unwrap_err();
         assert!(err.contains("too small"), "unexpected message: {err}");
+        assert!(!err.contains("half resolution"));
     }
 
     #[test]
@@ -848,9 +1158,22 @@ mod tests {
 
     #[test]
     fn compress_pass1_analyzes_video_only_into_null_sink() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 1.0 }];
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: true,
+            volume: 1.0,
+        }];
         let args = build_compress_pass_args(
-            "in.mp4", 1.0, 11.0, "out.mp4", &tracks, 1200, 128, 1, "/tmp/log", &ExportDevice::Cpu,
+            "in.mp4",
+            1.0,
+            11.0,
+            "out.mp4",
+            &tracks,
+            1200,
+            128,
+            1,
+            "/tmp/log",
+            &ExportDevice::Cpu,
         );
         assert!(args.contains(&"-pass:v".to_string()));
         let p = args.iter().position(|a| a == "-pass:v").unwrap();
@@ -863,15 +1186,30 @@ mod tests {
 
     #[test]
     fn compress_pass2_single_unity_track_maps_stream_and_reencodes_aac() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 1.0 }];
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: true,
+            volume: 1.0,
+        }];
         let args = build_compress_pass_args(
-            "in.mp4", 1.0, 11.0, "out.mp4", &tracks, 1200, 128, 2, "/tmp/log", &ExportDevice::Cpu,
+            "in.mp4",
+            1.0,
+            11.0,
+            "out.mp4",
+            &tracks,
+            1200,
+            128,
+            2,
+            "/tmp/log",
+            &ExportDevice::Cpu,
         );
         assert!(args.contains(&"0:1".to_string()));
         assert!(!args.contains(&"-filter_complex".to_string()));
         assert!(args.contains(&"aac".to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-pass:v" && w[1] == "2"));
-        assert!(args.windows(2).any(|w| w[0] == "-passlogfile:v" && w[1] == "/tmp/log"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-passlogfile:v" && w[1] == "/tmp/log"));
         assert!(args.contains(&"128k".to_string()));
         assert!(args.contains(&"+faststart".to_string()));
         assert_eq!(args.last().unwrap(), "out.mp4");
@@ -883,11 +1221,28 @@ mod tests {
     #[test]
     fn compress_pass2_multiple_tracks_use_amix() {
         let tracks = vec![
-            TrackConfig { stream_index: 1, enabled: true, volume: 1.0 },
-            TrackConfig { stream_index: 2, enabled: true, volume: 0.5 },
+            TrackConfig {
+                stream_index: 1,
+                enabled: true,
+                volume: 1.0,
+            },
+            TrackConfig {
+                stream_index: 2,
+                enabled: true,
+                volume: 0.5,
+            },
         ];
         let args = build_compress_pass_args(
-            "in.mp4", 0.0, 10.0, "out.mp4", &tracks, 900, 96, 2, "/tmp/log", &ExportDevice::Cpu,
+            "in.mp4",
+            0.0,
+            10.0,
+            "out.mp4",
+            &tracks,
+            900,
+            96,
+            2,
+            "/tmp/log",
+            &ExportDevice::Cpu,
         );
         let fc = args.iter().position(|a| a == "-filter_complex").unwrap();
         assert!(args[fc + 1].contains("amix=inputs=2"));
@@ -897,9 +1252,22 @@ mod tests {
 
     #[test]
     fn compress_pass2_all_tracks_muted_drops_audio() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: false, volume: 1.0 }];
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: false,
+            volume: 1.0,
+        }];
         let args = build_compress_pass_args(
-            "in.mp4", 0.0, 10.0, "out.mp4", &tracks, 900, 128, 2, "/tmp/log", &ExportDevice::Cpu,
+            "in.mp4",
+            0.0,
+            10.0,
+            "out.mp4",
+            &tracks,
+            900,
+            128,
+            2,
+            "/tmp/log",
+            &ExportDevice::Cpu,
         );
         assert!(args.contains(&"-an".to_string()));
         assert!(!args.contains(&"aac".to_string()));
@@ -909,13 +1277,20 @@ mod tests {
 
     #[test]
     fn compatible_reencodes_video_to_h264_with_faststart() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 1.0 }];
-        let args = build_trim_compatible_args("in.mkv", 1.0, 6.0, "out.mp4", &tracks, &ExportDevice::Cpu);
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: true,
+            volume: 1.0,
+        }];
+        let args =
+            build_trim_compatible_args("in.mkv", 1.0, 6.0, "out.mp4", &tracks, &ExportDevice::Cpu);
         // Even a single unity track must re-encode video for universal playback.
         assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
         assert!(!args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "copy"));
         assert!(args.contains(&"aac".to_string())); // audio re-encoded too
-        assert!(args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
         assert_eq!(args.last().unwrap(), "out.mp4");
         // Trim window preserved.
         let ss = args.iter().position(|a| a == "-ss").unwrap();
@@ -926,10 +1301,19 @@ mod tests {
     #[test]
     fn compatible_mixes_multiple_tracks() {
         let tracks = vec![
-            TrackConfig { stream_index: 1, enabled: true, volume: 1.0 },
-            TrackConfig { stream_index: 2, enabled: true, volume: 0.5 },
+            TrackConfig {
+                stream_index: 1,
+                enabled: true,
+                volume: 1.0,
+            },
+            TrackConfig {
+                stream_index: 2,
+                enabled: true,
+                volume: 0.5,
+            },
         ];
-        let args = build_trim_compatible_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks, &ExportDevice::Cpu);
+        let args =
+            build_trim_compatible_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks, &ExportDevice::Cpu);
         let fc = args.iter().position(|a| a == "-filter_complex").unwrap();
         assert!(args[fc + 1].contains("amix=inputs=2"));
         assert!(args.contains(&"[aout]".to_string()));
@@ -938,8 +1322,13 @@ mod tests {
 
     #[test]
     fn compatible_all_muted_drops_audio_but_still_reencodes_video() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: false, volume: 1.0 }];
-        let args = build_trim_compatible_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks, &ExportDevice::Cpu);
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: false,
+            volume: 1.0,
+        }];
+        let args =
+            build_trim_compatible_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks, &ExportDevice::Cpu);
         assert!(args.contains(&"-an".to_string()));
         assert!(!args.contains(&"aac".to_string()));
         assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
@@ -971,11 +1360,21 @@ mod tests {
     // ── Sequence stitching + music overlay (spec §4.3) ───────────────────────────
 
     fn seg(input: &str, in_s: f64, out_s: f64) -> Segment {
-        Segment { input: input.to_string(), in_secs: in_s, out_secs: out_s, tracks: vec![] }
+        Segment {
+            input: input.to_string(),
+            in_secs: in_s,
+            out_secs: out_s,
+            tracks: None,
+        }
     }
 
     fn seg_tracks(input: &str, in_s: f64, out_s: f64, tracks: Vec<TrackConfig>) -> Segment {
-        Segment { input: input.to_string(), in_secs: in_s, out_secs: out_s, tracks }
+        Segment {
+            input: input.to_string(),
+            in_secs: in_s,
+            out_secs: out_s,
+            tracks: Some(tracks),
+        }
     }
 
     #[test]
@@ -994,14 +1393,22 @@ mod tests {
         assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "[ca]"));
         assert!(!fc.contains("amix"));
         assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
-        assert!(args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
         assert_eq!(args.last().unwrap(), "out.mp4");
     }
 
     #[test]
     fn sequence_single_segment_still_valid() {
         let args = build_sequence_args(
-            &[seg("a.mp4", 0.5, 3.5)], 1920, 1080, None, "out.mp4", &ExportDevice::Cpu, None,
+            &[seg("a.mp4", 0.5, 3.5)],
+            1920,
+            1080,
+            None,
+            "out.mp4",
+            &ExportDevice::Cpu,
+            None,
         );
         assert_eq!(args.iter().filter(|a| *a == "-i").count(), 1);
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
@@ -1011,11 +1418,24 @@ mod tests {
     #[test]
     fn sequence_with_looped_music_mixes_and_stream_loops() {
         let segs = vec![seg("a.mp4", 0.0, 2.0)];
-        let music = MusicOverlay { path: "song.mp3".into(), volume: 0.4, loop_to_length: true };
-        let args =
-            build_sequence_args(&segs, 1280, 720, Some(&music), "out.mp4", &ExportDevice::Cpu, None);
+        let music = MusicOverlay {
+            path: "song.mp3".into(),
+            volume: 0.4,
+            loop_to_length: true,
+        };
+        let args = build_sequence_args(
+            &segs,
+            1280,
+            720,
+            Some(&music),
+            "out.mp4",
+            &ExportDevice::Cpu,
+            None,
+        );
         // Music is a third input, looped so it fills the whole sequence.
-        assert!(args.windows(2).any(|w| w[0] == "-stream_loop" && w[1] == "-1"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-stream_loop" && w[1] == "-1"));
         assert_eq!(args.iter().filter(|a| *a == "-i").count(), 2); // 1 clip + music
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(fc.contains("[1:a]volume=0.400")); // music input index = segments.len()
@@ -1027,9 +1447,20 @@ mod tests {
     #[test]
     fn sequence_with_unlooped_music_has_no_stream_loop() {
         let segs = vec![seg("a.mp4", 0.0, 2.0)];
-        let music = MusicOverlay { path: "song.mp3".into(), volume: 1.0, loop_to_length: false };
-        let args =
-            build_sequence_args(&segs, 1280, 720, Some(&music), "out.mp4", &ExportDevice::Cpu, None);
+        let music = MusicOverlay {
+            path: "song.mp3".into(),
+            volume: 1.0,
+            loop_to_length: false,
+        };
+        let args = build_sequence_args(
+            &segs,
+            1280,
+            720,
+            Some(&music),
+            "out.mp4",
+            &ExportDevice::Cpu,
+            None,
+        );
         assert!(!args.contains(&"-stream_loop".to_string()));
         let fc = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
         assert!(fc.contains("amix=inputs=2:duration=first"));
@@ -1038,7 +1469,11 @@ mod tests {
     // ── Per-segment audio tracks in sequences (2026-07-05 design) ────────────────
 
     fn track(idx: u32, enabled: bool, volume: f64) -> TrackConfig {
-        TrackConfig { stream_index: idx, enabled, volume }
+        TrackConfig {
+            stream_index: idx,
+            enabled,
+            volume,
+        }
     }
 
     fn sequence_fc(args: &[String]) -> String {
@@ -1050,7 +1485,9 @@ mod tests {
         // The reported bug: two tracks audible in preview, but only stream 1 made
         // it into the exported sequence. Both must be mixed per segment.
         let segs = vec![seg_tracks(
-            "a.mp4", 0.0, 2.0,
+            "a.mp4",
+            0.0,
+            2.0,
             vec![track(1, true, 1.0), track(2, true, 1.0)],
         )];
         let args = build_sequence_args(&segs, 1280, 720, None, "out.mp4", &ExportDevice::Cpu, None);
@@ -1058,12 +1495,20 @@ mod tests {
         assert!(fc.contains("[0:1]volume=1.000[s0t0]"), "fc: {fc}");
         assert!(fc.contains("[0:2]volume=1.000[s0t1]"), "fc: {fc}");
         assert!(fc.contains("[s0t0][s0t1]amix=inputs=2"), "fc: {fc}");
-        assert!(!fc.contains("[0:a]"), "must not fall back to the default stream: {fc}");
+        assert!(
+            !fc.contains("[0:a]"),
+            "must not fall back to the default stream: {fc}"
+        );
     }
 
     #[test]
     fn sequence_segment_single_unity_track_maps_that_stream_directly() {
-        let segs = vec![seg_tracks("a.mp4", 0.0, 2.0, vec![track(2, true, 1.0), track(1, false, 1.0)])];
+        let segs = vec![seg_tracks(
+            "a.mp4",
+            0.0,
+            2.0,
+            vec![track(2, true, 1.0), track(1, false, 1.0)],
+        )];
         let args = build_sequence_args(&segs, 1280, 720, None, "out.mp4", &ExportDevice::Cpu, None);
         let fc = sequence_fc(&args);
         assert!(fc.contains("[0:2]aresample=48000"), "fc: {fc}");
@@ -1087,18 +1532,27 @@ mod tests {
         ];
         let args = build_sequence_args(&segs, 1280, 720, None, "out.mp4", &ExportDevice::Cpu, None);
         let fc = sequence_fc(&args);
-        assert!(fc.contains("anullsrc=r=48000:cl=stereo,atrim=0:2.500"), "fc: {fc}");
+        assert!(
+            fc.contains("anullsrc=r=48000:cl=stereo,atrim=0:2.500"),
+            "fc: {fc}"
+        );
         assert!(fc.contains("concat=n=2:v=1:a=1"), "fc: {fc}");
     }
 
     #[test]
     fn sequence_normalizes_audio_before_concat() {
         // concat needs identical sample rate/format/layout across segments.
-        let segs = vec![seg("a.mp4", 0.0, 2.0), seg_tracks("b.mp4", 0.0, 1.0, vec![track(1, true, 1.0)])];
+        let segs = vec![
+            seg("a.mp4", 0.0, 2.0),
+            seg_tracks("b.mp4", 0.0, 1.0, vec![track(1, true, 1.0)]),
+        ];
         let args = build_sequence_args(&segs, 1280, 720, None, "out.mp4", &ExportDevice::Cpu, None);
         let fc = sequence_fc(&args);
         assert_eq!(fc.matches("aresample=48000").count(), 2, "fc: {fc}");
-        assert!(fc.contains("aformat=sample_fmts=fltp:channel_layouts=stereo"), "fc: {fc}");
+        assert!(
+            fc.contains("aformat=sample_fmts=fltp:channel_layouts=stereo"),
+            "fc: {fc}"
+        );
     }
 
     // ── Export devices (GPU encode/decode, 2026-07-05 design) ────────────────────
@@ -1114,13 +1568,31 @@ mod tests {
 
     #[test]
     fn compatible_vaapi_inits_device_uploads_frames_and_hw_decodes() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 1.0 }];
-        let args =
-            build_trim_compatible_args("in.mp4", 0.0, 5.0, "out.mp4", &tracks, &ExportDevice::Vaapi);
-        assert!(args.windows(2).any(|w| w[0] == "-init_hw_device" && w[1] == "vaapi=hw"));
-        assert!(args.windows(2).any(|w| w[0] == "-hwaccel" && w[1] == "vaapi"));
-        assert!(args.windows(2).any(|w| w[0] == "-vf" && w[1] == "format=nv12,hwupload"));
-        assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_vaapi"));
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: true,
+            volume: 1.0,
+        }];
+        let args = build_trim_compatible_args(
+            "in.mp4",
+            0.0,
+            5.0,
+            "out.mp4",
+            &tracks,
+            &ExportDevice::Vaapi,
+        );
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-init_hw_device" && w[1] == "vaapi=hw"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-hwaccel" && w[1] == "vaapi"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-vf" && w[1] == "format=nv12,hwupload"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-c:v" && w[1] == "h264_vaapi"));
         assert!(!args.contains(&"libx264".to_string()));
         // hwaccel is an input option — it must precede the -i.
         let hw = args.iter().position(|a| a == "-hwaccel").unwrap();
@@ -1130,14 +1602,33 @@ mod tests {
 
     #[test]
     fn compress_on_gpu_is_single_pass_with_vbv_cap() {
-        let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 1.0 }];
+        let tracks = vec![TrackConfig {
+            stream_index: 1,
+            enabled: true,
+            volume: 1.0,
+        }];
         let args = build_compress_pass_args(
-            "in.mp4", 0.0, 10.0, "out.mp4", &tracks, 1200, 128, 2, "/tmp/log", &ExportDevice::Nvenc,
+            "in.mp4",
+            0.0,
+            10.0,
+            "out.mp4",
+            &tracks,
+            1200,
+            128,
+            2,
+            "/tmp/log",
+            &ExportDevice::Nvenc,
         );
-        assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_nvenc"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-c:v" && w[1] == "h264_nvenc"));
         assert!(args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "1200k"));
-        assert!(args.windows(2).any(|w| w[0] == "-maxrate" && w[1] == "1200k"));
-        assert!(args.windows(2).any(|w| w[0] == "-bufsize" && w[1] == "2400k"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-maxrate" && w[1] == "1200k"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-bufsize" && w[1] == "2400k"));
         assert!(!args.contains(&"-pass:v".to_string()));
         assert!(!args.contains(&"-passlogfile:v".to_string()));
     }
@@ -1145,12 +1636,22 @@ mod tests {
     #[test]
     fn sequence_vaapi_uploads_concat_output_and_maps_it() {
         let segs = vec![seg("a.mp4", 0.0, 2.0)];
-        let args = build_sequence_args(&segs, 1280, 720, None, "out.mp4", &ExportDevice::Vaapi, None);
+        let args = build_sequence_args(
+            &segs,
+            1280,
+            720,
+            None,
+            "out.mp4",
+            &ExportDevice::Vaapi,
+            None,
+        );
         let fc = sequence_fc(&args);
         assert!(fc.contains(";[cv]format=nv12,hwupload[cvhw]"), "fc: {fc}");
         assert!(args.windows(2).any(|w| w[0] == "-map" && w[1] == "[cvhw]"));
         assert!(!args.windows(2).any(|w| w[0] == "-map" && w[1] == "[cv]"));
-        assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_vaapi"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-c:v" && w[1] == "h264_vaapi"));
     }
 
     // ── Sequence target size (same Size dropdown as single clips) ────────────────
@@ -1158,12 +1659,25 @@ mod tests {
     #[test]
     fn sequence_target_cpu_pass1_analyzes_video_only() {
         let segs = vec![seg("a.mp4", 0.0, 2.0), seg("b.mp4", 0.0, 3.0)];
-        let music = MusicOverlay { path: "song.mp3".into(), volume: 0.5, loop_to_length: true };
+        let music = MusicOverlay {
+            path: "song.mp3".into(),
+            volume: 0.5,
+            loop_to_length: true,
+        };
         let target = SequenceTarget {
-            video_kbps: 1000, audio_kbps: 128, pass: 1, passlog: "/tmp/log".into(),
+            video_kbps: 1000,
+            audio_kbps: 128,
+            pass: 1,
+            passlog: "/tmp/log".into(),
         };
         let args = build_sequence_args(
-            &segs, 1280, 720, Some(&music), "out.mp4", &ExportDevice::Cpu, Some(&target),
+            &segs,
+            1280,
+            720,
+            Some(&music),
+            "out.mp4",
+            &ExportDevice::Cpu,
+            Some(&target),
         );
         let fc = sequence_fc(&args);
         assert!(fc.contains("concat=n=2:v=1:a=0"), "fc: {fc}");
@@ -1179,10 +1693,20 @@ mod tests {
     fn sequence_target_cpu_pass2_writes_real_output_at_bitrate() {
         let segs = vec![seg("a.mp4", 0.0, 2.0)];
         let target = SequenceTarget {
-            video_kbps: 1000, audio_kbps: 96, pass: 2, passlog: "/tmp/log".into(),
+            video_kbps: 1000,
+            audio_kbps: 96,
+            pass: 2,
+            passlog: "/tmp/log".into(),
         };
-        let args =
-            build_sequence_args(&segs, 1280, 720, None, "out.mp4", &ExportDevice::Cpu, Some(&target));
+        let args = build_sequence_args(
+            &segs,
+            1280,
+            720,
+            None,
+            "out.mp4",
+            &ExportDevice::Cpu,
+            Some(&target),
+        );
         assert!(args.windows(2).any(|w| w[0] == "-b:v" && w[1] == "1000k"));
         assert!(args.windows(2).any(|w| w[0] == "-pass:v" && w[1] == "2"));
         assert!(args.windows(2).any(|w| w[0] == "-b:a" && w[1] == "96k"));
@@ -1194,13 +1718,26 @@ mod tests {
     fn sequence_target_on_gpu_is_single_pass() {
         let segs = vec![seg("a.mp4", 0.0, 2.0)];
         let target = SequenceTarget {
-            video_kbps: 1000, audio_kbps: 128, pass: 2, passlog: "/tmp/log".into(),
+            video_kbps: 1000,
+            audio_kbps: 128,
+            pass: 2,
+            passlog: "/tmp/log".into(),
         };
         let args = build_sequence_args(
-            &segs, 1280, 720, None, "out.mp4", &ExportDevice::Nvenc, Some(&target),
+            &segs,
+            1280,
+            720,
+            None,
+            "out.mp4",
+            &ExportDevice::Nvenc,
+            Some(&target),
         );
-        assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "h264_nvenc"));
-        assert!(args.windows(2).any(|w| w[0] == "-maxrate" && w[1] == "1000k"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-c:v" && w[1] == "h264_nvenc"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-maxrate" && w[1] == "1000k"));
         assert!(!args.contains(&"-pass:v".to_string()));
         assert_eq!(args.last().unwrap(), "out.mp4");
     }

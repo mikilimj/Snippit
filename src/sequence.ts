@@ -49,6 +49,7 @@ export function toBackendSegments(list: SequenceSegment[]): Segment[] {
     input: s.path,
     inSecs: s.inSecs,
     outSecs: s.outSecs,
+    // Keep an empty array explicit so video-only clips contribute silence.
     tracks: s.tracks.map(t => ({ ...t })),
   }));
 }
