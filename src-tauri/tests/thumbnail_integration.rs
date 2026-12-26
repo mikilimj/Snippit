@@ -15,8 +15,14 @@ fn generates_a_real_jpeg_thumbnail_from_a_clip() {
     let gen = Command::new("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=3:size=320x240:rate=30",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=3:size=320x240:rate=30",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
             src_s,
         ])
         .status()

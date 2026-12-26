@@ -8,9 +8,16 @@ fn generate_tone_m4a(path: &str, secs: u32) {
     let gen = Command::new("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate=48000:duration={secs}"),
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:sample_rate=48000:duration={secs}"),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
             path,
         ])
         .status()
@@ -111,7 +118,10 @@ fn adjacent_audio_chunks_join_gaplessly() {
     }
     // A misaligned seam on a 440Hz tone produces deltas in the thousands; the
     // decoder's rounding jitter stays within a couple of LSBs.
-    assert!(max_delta <= 2, "chunk seam deviates audibly: max sample delta {max_delta}");
+    assert!(
+        max_delta <= 2,
+        "chunk seam deviates audibly: max sample delta {max_delta}"
+    );
 
     let _ = std::fs::remove_file(&src);
 }

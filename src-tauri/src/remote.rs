@@ -52,8 +52,11 @@ pub fn create_sftp_args(
         args.push("--obscure".into());
     }
     args.extend([
-        REMOTE_NAME.into(), "sftp".into(),
-        format!("host={host}"), format!("port={port}"), format!("user={user}"),
+        REMOTE_NAME.into(),
+        "sftp".into(),
+        format!("host={host}"),
+        format!("port={port}"),
+        format!("user={user}"),
     ]);
     match auth {
         SftpAuth::Password(p) => args.push(format!("pass={p}")),
@@ -68,7 +71,10 @@ pub fn create_sftp_args(
 pub fn create_oauth_args(config_path: &Path, provider: &str) -> Vec<String> {
     let mut args = base_args(config_path);
     args.extend([
-        "config".into(), "create".into(), REMOTE_NAME.into(), provider.into(),
+        "config".into(),
+        "create".into(),
+        REMOTE_NAME.into(),
+        provider.into(),
     ]);
     args
 }
@@ -110,7 +116,12 @@ pub fn lsd_check_args(config_path: &Path, dir: &str) -> Vec<String> {
 
 pub fn lsjson_args(config_path: &Path, dir: &str) -> Vec<String> {
     let mut args = base_args(config_path);
-    args.extend(["lsjson".into(), "-R".into(), "--files-only".into(), dir.into()]);
+    args.extend([
+        "lsjson".into(),
+        "-R".into(),
+        "--files-only".into(),
+        dir.into(),
+    ]);
     args
 }
 
@@ -148,13 +159,22 @@ fn probe_args(config_path: &Path) -> Vec<String> {
 
 pub(crate) fn account_args(config_path: &Path) -> Vec<String> {
     let mut args = probe_args(config_path);
-    args.extend(["config".into(), "userinfo".into(), format!("{REMOTE_NAME}:"), "--json".into()]);
+    args.extend([
+        "config".into(),
+        "userinfo".into(),
+        format!("{REMOTE_NAME}:"),
+        "--json".into(),
+    ]);
     args
 }
 
 pub(crate) fn folder_identity_args(config_path: &Path, dir: &str) -> Vec<String> {
     let mut args = probe_args(config_path);
-    args.extend(["lsjson".into(), "--drive-skip-shortcuts=false".into(), dir.into()]);
+    args.extend([
+        "lsjson".into(),
+        "--drive-skip-shortcuts=false".into(),
+        dir.into(),
+    ]);
     args
 }
 
@@ -197,10 +217,14 @@ pub(crate) fn folder_id(json: &str, name: &str) -> Result<Option<String>, String
         return Ok(None);
     };
     // Drive represents resolved shortcuts as a composite ID separated by a tab.
-    if matches.next().is_some() || !item.is_dir || !valid_id(&item.id)
+    if matches.next().is_some()
+        || !item.is_dir
+        || !valid_id(&item.id)
         || item.mime_type == "application/vnd.google-apps.shortcut"
     {
-        return Err(format!("The remote {name} must be a unique folder with a verifiable ID."));
+        return Err(format!(
+            "The remote {name} must be a unique folder with a verifiable ID."
+        ));
     }
     Ok(Some(item.id))
 }
@@ -217,11 +241,21 @@ pub(crate) struct OAuthIdentity {
 impl OAuthIdentity {
     const PREFIX: &'static str = "oauth:v1:";
 
-    pub(crate) fn new(provider: &str, base: Option<&str>, principal: String, snippit: String, clips: String) -> Self {
+    pub(crate) fn new(
+        provider: &str,
+        base: Option<&str>,
+        principal: String,
+        snippit: String,
+        clips: String,
+    ) -> Self {
         let base = base.unwrap_or("").trim_matches('/');
         Self {
             provider: provider.to_owned(),
-            base: if provider == "dropbox" { base.to_lowercase() } else { base.to_owned() },
+            base: if provider == "dropbox" {
+                base.to_lowercase()
+            } else {
+                base.to_owned()
+            },
             principal,
             snippit,
             clips,
@@ -250,7 +284,8 @@ impl OAuthIdentity {
     }
 
     pub(crate) fn same_target_other_principal(&self, other: &Self) -> bool {
-        self.provider == other.provider && self.snippit == other.snippit
+        self.provider == other.provider
+            && self.snippit == other.snippit
             && self.principal != other.principal
     }
 }
@@ -341,7 +376,9 @@ pub fn contains_recording(json: &str, provider: &str, relative: &str) -> Result<
     let files = file_listing(json)?;
     if provider == "dropbox" {
         let relative = relative.to_lowercase();
-        return Ok(files.into_iter().any(|entry| entry.path.to_lowercase() == relative));
+        return Ok(files
+            .into_iter()
+            .any(|entry| entry.path.to_lowercase() == relative));
     }
     Ok(files.into_iter().any(|entry| entry.path == relative))
 }
@@ -354,7 +391,9 @@ pub fn contains_recording(json: &str, provider: &str, relative: &str) -> Result<
 /// (treats it as UTC). Mod-time is display-only (diff window date column),
 /// never a sync decision.
 fn rfc3339_to_unix(s: &str) -> i64 {
-    fn num(s: &str, a: usize, b: usize) -> Option<i64> { s.get(a..b)?.parse().ok() }
+    fn num(s: &str, a: usize, b: usize) -> Option<i64> {
+        s.get(a..b)?.parse().ok()
+    }
     let (y, mo, d) = match (num(s, 0, 4), num(s, 5, 7), num(s, 8, 10)) {
         (Some(y), Some(mo), Some(d)) => (y, mo, d),
         _ => return 0,
@@ -398,15 +437,19 @@ fn rfc3339_to_unix(s: &str) -> i64 {
             // Try parsing HH:MM, HHMM, or HH
             let (hours, mins) = if let Some(colon_pos) = tz.find(':') {
                 // Format: HH:MM
-                match (tz.get(..colon_pos).and_then(|s| s.parse::<i64>().ok()),
-                       tz.get(colon_pos + 1..).and_then(|s| s.parse::<i64>().ok())) {
+                match (
+                    tz.get(..colon_pos).and_then(|s| s.parse::<i64>().ok()),
+                    tz.get(colon_pos + 1..).and_then(|s| s.parse::<i64>().ok()),
+                ) {
                     (Some(h), Some(m)) => (h, m),
                     _ => (0, 0), // Invalid; treat as UTC
                 }
             } else if tz.len() >= 4 {
                 // Format: HHMM
-                match (tz.get(..2).and_then(|s| s.parse::<i64>().ok()),
-                       tz.get(2..4).and_then(|s| s.parse::<i64>().ok())) {
+                match (
+                    tz.get(..2).and_then(|s| s.parse::<i64>().ok()),
+                    tz.get(2..4).and_then(|s| s.parse::<i64>().ok()),
+                ) {
                     (Some(h), Some(m)) => (h, m),
                     _ => (0, 0),
                 }
@@ -451,19 +494,44 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    fn cfg() -> &'static Path { Path::new("/cfg/rclone.conf") }
+    fn cfg() -> &'static Path {
+        Path::new("/cfg/rclone.conf")
+    }
 
     #[test]
     fn account_and_both_folders_bind_the_storage_identity() {
         let account = account_id("drive", r#"{"provider":"drive","account_id":"user-a"}"#).unwrap();
-        let parent = folder_id(r#"[{"Path":"Snippit","IsDir":true,"ID":"parent"}]"#, "Snippit")
-            .unwrap().unwrap();
+        let parent = folder_id(
+            r#"[{"Path":"Snippit","IsDir":true,"ID":"parent"}]"#,
+            "Snippit",
+        )
+        .unwrap()
+        .unwrap();
         let clips = folder_id(r#"[{"Path":"Clips","IsDir":true,"ID":"clips"}]"#, "Clips")
-            .unwrap().unwrap();
+            .unwrap()
+            .unwrap();
         let identity = OAuthIdentity::new("drive", Some("/archive/"), account, parent, clips);
-        let same = OAuthIdentity::new("drive", Some("archive"), "user-a".into(), "parent".into(), "clips".into());
-        let replaced = OAuthIdentity::new("drive", Some("archive"), "user-a".into(), "parent".into(), "new-clips".into());
-        let shared = OAuthIdentity::new("drive", None, "user-b".into(), "parent".into(), "clips".into());
+        let same = OAuthIdentity::new(
+            "drive",
+            Some("archive"),
+            "user-a".into(),
+            "parent".into(),
+            "clips".into(),
+        );
+        let replaced = OAuthIdentity::new(
+            "drive",
+            Some("archive"),
+            "user-a".into(),
+            "parent".into(),
+            "new-clips".into(),
+        );
+        let shared = OAuthIdentity::new(
+            "drive",
+            None,
+            "user-b".into(),
+            "parent".into(),
+            "clips".into(),
+        );
         let key = identity.key().unwrap();
         assert_eq!(key, same.key().unwrap());
         assert_ne!(key, replaced.key().unwrap());
@@ -498,13 +566,27 @@ mod tests {
     #[test]
     fn base_args_pin_config_and_noninteractive_flags() {
         let args = base_args(cfg());
-        assert_eq!(args, vec!["--config", "/cfg/rclone.conf", "--auto-confirm", "--log-level", "ERROR"]);
+        assert_eq!(
+            args,
+            vec![
+                "--config",
+                "/cfg/rclone.conf",
+                "--auto-confirm",
+                "--log-level",
+                "ERROR"
+            ]
+        );
     }
 
     #[test]
     fn create_sftp_args_with_password_obscures_it() {
-        let args = create_sftp_args(cfg(), "nas.local", 22, "milosz",
-            &SftpAuth::Password("s3cret".into()));
+        let args = create_sftp_args(
+            cfg(),
+            "nas.local",
+            22,
+            "milosz",
+            &SftpAuth::Password("s3cret".into()),
+        );
         let joined = args.join(" ");
         // --obscure is a `config create` flag, not a global one: placed before
         // the subcommand, rclone consumes "config" as its value and fails with
@@ -518,8 +600,13 @@ mod tests {
 
     #[test]
     fn create_sftp_args_with_key_file_has_no_pass() {
-        let args = create_sftp_args(cfg(), "nas.local", 2222, "milosz",
-            &SftpAuth::KeyFile("/home/m/.ssh/id_ed25519".into()));
+        let args = create_sftp_args(
+            cfg(),
+            "nas.local",
+            2222,
+            "milosz",
+            &SftpAuth::KeyFile("/home/m/.ssh/id_ed25519".into()),
+        );
         let joined = args.join(" ");
         assert!(joined.contains("key_file=/home/m/.ssh/id_ed25519"));
         assert!(!joined.contains("pass="));
@@ -534,18 +621,26 @@ mod tests {
 
     #[test]
     fn remote_dir_joins_base_path_and_defaults_to_root() {
-        assert_eq!(remote_dir(Some("backups"), "Clips"), "snippit:backups/Snippit/Clips");
+        assert_eq!(
+            remote_dir(Some("backups"), "Clips"),
+            "snippit:backups/Snippit/Clips"
+        );
         assert_eq!(remote_dir(None, "Clips"), "snippit:Snippit/Clips");
         assert_eq!(remote_dir(Some("a/"), ""), "snippit:a/Snippit");
     }
 
     #[test]
     fn copyto_lsjson_deletefile_args_shape() {
-        assert_eq!(copyto_args(cfg(), "/tmp/a.mp4", "snippit:Snippit/Clips/a.mp4")[..3].to_vec(),
-            vec!["--config", "/cfg/rclone.conf", "--auto-confirm"]);
+        assert_eq!(
+            copyto_args(cfg(), "/tmp/a.mp4", "snippit:Snippit/Clips/a.mp4")[..3].to_vec(),
+            vec!["--config", "/cfg/rclone.conf", "--auto-confirm"]
+        );
         let ls = lsjson_args(cfg(), "snippit:Snippit/Clips");
-        assert!(ls.contains(&"lsjson".to_string()) && ls.contains(&"-R".to_string())
-            && ls.contains(&"--files-only".to_string()));
+        assert!(
+            ls.contains(&"lsjson".to_string())
+                && ls.contains(&"-R".to_string())
+                && ls.contains(&"--files-only".to_string())
+        );
         let del = deletefile_args(cfg(), "snippit:Snippit/Clips/a.mp4");
         assert!(del.contains(&"deletefile".to_string()));
     }
@@ -567,7 +662,10 @@ mod tests {
         assert_eq!(rfc3339_to_unix("2026-07-06T10:00:00Z"), 1783332000);
         assert_eq!(rfc3339_to_unix("2026-07-06T12:00:00+02:00"), 1783332000);
         assert_eq!(rfc3339_to_unix("2026-07-06T05:00:00-05:00"), 1783332000);
-        assert_eq!(rfc3339_to_unix("2026-07-06T10:00:00.123456789Z"), 1783332000);
+        assert_eq!(
+            rfc3339_to_unix("2026-07-06T10:00:00.123456789Z"),
+            1783332000
+        );
         assert_eq!(rfc3339_to_unix("2026-07-06T12:00:00+0200"), 1783332000);
         assert_eq!(rfc3339_to_unix("2026-07-06T12:00:00+02"), 1783332000);
         // Without offset suffix, assume UTC
@@ -590,8 +688,14 @@ mod tests {
     #[test]
     fn identity_formats_per_provider() {
         assert_eq!(
-            identity("sftp", Some("nas.local:22"), Some("milosz"), Some("backups")),
-            "sftp:milosz@nas.local:22/backups");
+            identity(
+                "sftp",
+                Some("nas.local:22"),
+                Some("milosz"),
+                Some("backups")
+            ),
+            "sftp:milosz@nas.local:22/backups"
+        );
         assert_eq!(identity("dropbox", None, None, None), "dropbox/");
     }
 }

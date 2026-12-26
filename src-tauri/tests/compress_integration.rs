@@ -18,10 +18,20 @@ fn two_pass_compress_lands_at_or_under_the_target_size() {
     let gen = Command::new("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=10:size=640x360:rate=30",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=10",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=10:size=640x360:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=10",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             src_s,
         ])
         .status()
@@ -30,14 +40,29 @@ fn two_pass_compress_lands_at_or_under_the_target_size() {
 
     let target_mb = 1.0;
     let (video_kbps, audio_kbps) = compute_target_bitrates(target_mb, 8.0).unwrap();
-    let tracks = vec![TrackConfig { stream_index: 1, enabled: true, volume: 1.0 }];
+    let tracks = vec![TrackConfig {
+        stream_index: 1,
+        enabled: true,
+        volume: 1.0,
+    }];
 
     for pass in [1u8, 2u8] {
         let args = build_compress_pass_args(
-            src_s, 1.0, 9.0, dst_s, &tracks, video_kbps, audio_kbps, pass, passlog_s,
+            src_s,
+            1.0,
+            9.0,
+            dst_s,
+            &tracks,
+            video_kbps,
+            audio_kbps,
+            pass,
+            passlog_s,
             &ExportDevice::Cpu,
         );
-        let status = Command::new("ffmpeg").args(&args).status().expect("ffmpeg pass runs");
+        let status = Command::new("ffmpeg")
+            .args(&args)
+            .status()
+            .expect("ffmpeg pass runs");
         assert!(status.success(), "pass {pass} failed");
     }
 

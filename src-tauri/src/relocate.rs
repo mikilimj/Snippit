@@ -802,8 +802,11 @@ mod tests {
         assert_eq!(seen, vec![1, 2]); // progress reported per file
 
         // Index now points at the new locations.
-        let paths: Vec<String> =
-            library::list_clips(&conn).unwrap().into_iter().map(|c| c.path).collect();
+        let paths: Vec<String> = library::list_clips(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
         assert!(paths.contains(&dest_root.join("a.mp4").to_string_lossy().to_string()));
         assert!(paths.contains(&dest_root.join("sub/b.mp4").to_string_lossy().to_string()));
     }
@@ -840,8 +843,11 @@ mod tests {
         // Only b moves. Existing destination bytes are not proof that a moved.
         assert!(dest_root.join("b.mp4").exists());
         assert!(!b.exists());
-        let paths: Vec<String> =
-            library::list_clips(&conn).unwrap().into_iter().map(|c| c.path).collect();
+        let paths: Vec<String> = library::list_clips(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
         assert!(paths.contains(&a.to_string_lossy().to_string()));
         assert!(paths.contains(&dest_root.join("b.mp4").to_string_lossy().to_string()));
     }
@@ -896,8 +902,14 @@ mod tests {
 
         assert!(!src_root.exists());
         assert!(dest_root.join("a.mp4").exists());
-        let paths: Vec<String> =
-            library::list_clips(&conn).unwrap().into_iter().map(|c| c.path).collect();
-        assert_eq!(paths, vec![dest_root.join("a.mp4").to_string_lossy().to_string()]);
+        let paths: Vec<String> = library::list_clips(&conn)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        assert_eq!(
+            paths,
+            vec![dest_root.join("a.mp4").to_string_lossy().to_string()]
+        );
     }
 }

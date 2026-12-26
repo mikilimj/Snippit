@@ -69,8 +69,7 @@ pub(crate) fn may_upload(exclusion: Option<bool>, explicit: bool) -> bool {
 /// Local files needing upload: not in sync_state, or size/mtime changed since
 /// the recorded upload. Order follows `local` input order.
 pub fn plan_uploads(local: &[(String, u64, i64)], state: &[SyncRow]) -> Vec<String> {
-    let by_path: HashMap<&str, &SyncRow> =
-        state.iter().map(|r| (r.path.as_str(), r)).collect();
+    let by_path: HashMap<&str, &SyncRow> = state.iter().map(|r| (r.path.as_str(), r)).collect();
     local
         .iter()
         .filter(|(path, size, mtime)| match by_path.get(path.as_str()) {
@@ -109,15 +108,26 @@ mod tests {
     use std::path::Path;
 
     fn row(path: &str, size: u64, mtime: i64) -> SyncRow {
-        SyncRow { path: path.into(), size_bytes: size, mtime,
-                  remote_name: "x".into(), uploaded_at: 1 }
+        SyncRow {
+            path: path.into(),
+            size_bytes: size,
+            mtime,
+            remote_name: "x".into(),
+            uploaded_at: 1,
+        }
     }
 
     #[test]
     fn rel_name_strips_clips_dir_and_uses_forward_slashes() {
         let clips = Path::new("/root/Clips");
-        assert_eq!(rel_name(clips, Path::new("/root/Clips/a.mp4")).unwrap(), "a.mp4");
-        assert_eq!(rel_name(clips, Path::new("/root/Clips/sub/b.mp4")).unwrap(), "sub/b.mp4");
+        assert_eq!(
+            rel_name(clips, Path::new("/root/Clips/a.mp4")).unwrap(),
+            "a.mp4"
+        );
+        assert_eq!(
+            rel_name(clips, Path::new("/root/Clips/sub/b.mp4")).unwrap(),
+            "sub/b.mp4"
+        );
         assert_eq!(rel_name(clips, Path::new("/elsewhere/c.mp4")), None);
     }
 
@@ -128,9 +138,18 @@ mod tests {
             ("/r/Clips/grown.mp4".to_string(), 300, 10),
             ("/r/Clips/new.mp4".to_string(), 50, 5),
         ];
-        let state = vec![row("/r/Clips/same.mp4", 100, 10), row("/r/Clips/grown.mp4", 100, 10)];
+        let state = vec![
+            row("/r/Clips/same.mp4", 100, 10),
+            row("/r/Clips/grown.mp4", 100, 10),
+        ];
         let planned = plan_uploads(&local, &state);
-        assert_eq!(planned, vec!["/r/Clips/grown.mp4".to_string(), "/r/Clips/new.mp4".to_string()]);
+        assert_eq!(
+            planned,
+            vec![
+                "/r/Clips/grown.mp4".to_string(),
+                "/r/Clips/new.mp4".to_string()
+            ]
+        );
     }
 
     #[test]
@@ -149,10 +168,21 @@ mod tests {
 
     #[test]
     fn diff_groups_by_relative_path() {
-        let local = vec![("both.mp4".to_string(), 1u64, 1i64), ("localonly.mp4".to_string(), 2, 2)];
+        let local = vec![
+            ("both.mp4".to_string(), 1u64, 1i64),
+            ("localonly.mp4".to_string(), 2, 2),
+        ];
         let remote = vec![
-            RemoteFile { path: "both.mp4".into(), size: 1, mod_time: 1 },
-            RemoteFile { path: "sub/remoteonly.mp4".into(), size: 3, mod_time: 3 },
+            RemoteFile {
+                path: "both.mp4".into(),
+                size: 1,
+                mod_time: 1,
+            },
+            RemoteFile {
+                path: "sub/remoteonly.mp4".into(),
+                size: 3,
+                mod_time: 3,
+            },
         ];
         let d = diff(&local, &remote);
         assert_eq!(d.remote_only.len(), 1);

@@ -3,10 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn unique_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "snippit_setup_it_{name}_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("snippit_setup_it_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

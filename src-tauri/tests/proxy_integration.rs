@@ -17,9 +17,20 @@ fn builds_a_playable_720p_h264_proxy() {
     let gen = Command::new("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=2:size=1920x1080:rate=30",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=1920x1080:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             src_s,
         ])
         .status()
@@ -40,16 +51,23 @@ fn builds_a_playable_720p_h264_proxy() {
     // Confirm the encoded stream is 720p H.264.
     let probe = Command::new("ffprobe")
         .args([
-            "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name,height",
-            "-of", "default=noprint_wrappers=1",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,height",
+            "-of",
+            "default=noprint_wrappers=1",
             out_s,
         ])
         .output()
         .expect("ffprobe runs");
     let info = String::from_utf8_lossy(&probe.stdout);
-    assert!(info.contains("codec_name=h264"), "proxy is not H.264: {info}");
+    assert!(
+        info.contains("codec_name=h264"),
+        "proxy is not H.264: {info}"
+    );
     assert!(info.contains("height=720"), "proxy is not 720p: {info}");
 
     let _ = std::fs::remove_file(&src);

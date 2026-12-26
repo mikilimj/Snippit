@@ -8,14 +8,20 @@ use snippit_lib::export::{
 fn probe_duration(path: &str) -> f64 {
     let out = Command::new("ffprobe")
         .args([
-            "-v", "quiet",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
+            "-v",
+            "quiet",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
             path,
         ])
         .output()
         .expect("ffprobe runs");
-    String::from_utf8_lossy(&out.stdout).trim().parse().expect("duration parses")
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("duration parses")
 }
 
 #[test]
@@ -30,10 +36,22 @@ fn trims_a_generated_clip_to_requested_span() {
     let gen = Command::new("ffmpeg")
         .args([
             "-y",
-            "-f", "lavfi", "-i", "testsrc=duration=6:size=320x240:rate=30",
-            "-f", "lavfi", "-i", "sine=frequency=1000:duration=6",
-            "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=6:size=320x240:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=1000:duration=6",
+            "-c:v",
+            "libx264",
+            "-g",
+            "15",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
             src_s,
         ])
         .status()

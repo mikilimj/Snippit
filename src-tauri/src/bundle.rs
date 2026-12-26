@@ -93,11 +93,16 @@ pub fn write_bundle(
     let opts: zip::write::FileOptions<()> =
         zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
-    zip.start_file("library.db", opts).map_err(|e| e.to_string())?;
-    io::copy(&mut fs::File::open(db_path).map_err(|e| e.to_string())?, &mut zip)
+    zip.start_file("library.db", opts)
         .map_err(|e| e.to_string())?;
+    io::copy(
+        &mut fs::File::open(db_path).map_err(|e| e.to_string())?,
+        &mut zip,
+    )
+    .map_err(|e| e.to_string())?;
 
-    zip.start_file("settings.json", opts).map_err(|e| e.to_string())?;
+    zip.start_file("settings.json", opts)
+        .map_err(|e| e.to_string())?;
     io::copy(&mut settings_json.as_bytes(), &mut zip).map_err(|e| e.to_string())?;
 
     let mut names = std::collections::HashSet::new();
@@ -117,7 +122,8 @@ pub fn write_bundle(
         }
         zip.start_file(format!("clips/{name}"), opts.large_file(true))
             .map_err(|e| e.to_string())?;
-        let mut src_file = fs::File::open(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+        let mut src_file =
+            fs::File::open(src).map_err(|e| format!("read {}: {e}", src.display()))?;
         loop {
             if cancelled() {
                 return Ok(false);
@@ -144,9 +150,18 @@ pub fn write_bundle(
     if cancelled() {
         return Ok(false);
     }
-    let recovery = target.path().parent().unwrap().join(".snippit-export-recovery");
+    let recovery = target
+        .path()
+        .parent()
+        .unwrap()
+        .join(".snippit-export-recovery");
     target
-        .publish_export_if(&output, &recovery, || !cancelled(), |warning| eprintln!("{warning}"))
+        .publish_export_if(
+            &output,
+            &recovery,
+            || !cancelled(),
+            |warning| eprintln!("{warning}"),
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -228,7 +243,11 @@ fn extract_bundle(
         // for its staged filename, outside the unpacked archive tree.
         if let Some((dir, absolute)) = legacy_dir.zip(name.strip_prefix("clips/")) {
             if !entry.is_dir() && is_absolute_path(absolute) {
-                let drive = if absolute.starts_with('/') { "" } else { &absolute[..2] };
+                let drive = if absolute.starts_with('/') {
+                    ""
+                } else {
+                    &absolute[..2]
+                };
                 let tail = safe_relative(&absolute[drive.len() + 1..])?;
                 let key = format!("{drive}/{tail}");
                 if !legacy_names.insert(key.to_lowercase()) {
@@ -620,7 +639,8 @@ pub(crate) fn import_library(
         &bundle.legacy_media,
         &root,
         cancelled,
-    )? else {
+    )?
+    else {
         return Ok(None);
     };
     if cancelled() {
@@ -763,7 +783,10 @@ fn rollback_import(
             Ok(()) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(format!("Could not sync {} after import rollback: {err}", dir.display()));
+                return Err(format!(
+                    "Could not sync {} after import rollback: {err}",
+                    dir.display()
+                ));
             }
         }
     }
@@ -942,12 +965,18 @@ mod tests {
     fn relativize_strips_root_and_normalizes_separators() {
         assert_eq!(relativize_path("/root/sub/a.mp4", "/root"), "sub/a.mp4");
         assert_eq!(relativize_path("/root/a.mp4", "/root/"), "a.mp4");
-        assert_eq!(relativize_path("C:\\root\\sub\\a.mp4", "C:\\root"), "sub/a.mp4");
+        assert_eq!(
+            relativize_path("C:\\root\\sub\\a.mp4", "C:\\root"),
+            "sub/a.mp4"
+        );
     }
 
     #[test]
     fn relativize_leaves_paths_outside_the_root_untouched() {
-        assert_eq!(relativize_path("/elsewhere/a.mp4", "/root"), "/elsewhere/a.mp4");
+        assert_eq!(
+            relativize_path("/elsewhere/a.mp4", "/root"),
+            "/elsewhere/a.mp4"
+        );
     }
 
     #[test]
@@ -989,7 +1018,10 @@ mod tests {
         let out = dir.join("unpacked");
         let extracted_db = read_bundle(&zip_path, &out).unwrap();
         assert_eq!(fs::read(&extracted_db).unwrap(), b"SQLITE-BYTES");
-        assert_eq!(fs::read(out.join("settings.json")).unwrap(), b"{\"ingestionMode\":\"watch\"}");
+        assert_eq!(
+            fs::read(out.join("settings.json")).unwrap(),
+            b"{\"ingestionMode\":\"watch\"}"
+        );
         assert_eq!(fs::read(out.join("clips/games/a.mp4")).unwrap(), b"VIDEO");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1089,7 +1121,8 @@ mod tests {
                 zip.write_all(bytes).unwrap();
             }
         }
-        zip.start_file("clips//unrelated/absent.mp4", options).unwrap();
+        zip.start_file("clips//unrelated/absent.mp4", options)
+            .unwrap();
         zip.write_all(b"orphaned media").unwrap();
         zip.finish().unwrap();
 
@@ -1134,7 +1167,10 @@ mod tests {
             b"primary"
         );
         assert_eq!(fs::read_dir(&target_root).unwrap().count(), 2);
-        assert_eq!(fs::read_dir(target_root.join("_external")).unwrap().count(), 2);
+        assert_eq!(
+            fs::read_dir(target_root.join("_external")).unwrap().count(),
+            2
+        );
     }
 
     #[test]
@@ -1149,10 +1185,26 @@ mod tests {
         for (names, symlink, expected_error) in [
             (&["/absolute.mp4"][..], false, "Unsafe bundle path"),
             (&[r"C:\absolute.mp4"][..], false, "Unsafe bundle path"),
-            (&["clips//recordings/../traversal.mp4"][..], false, "Unsafe bundle path"),
-            (&[r"clips/C:\recordings\..\traversal.mp4"][..], false, "Unsafe bundle path"),
-            (&[r"clips/C:\extra\clip.mp4", "clips/c:/extra/CLIP.mp4"][..], false, "Duplicate legacy bundle entry"),
-            (&["clips//recordings/link.mp4"][..], true, "Unsupported bundle entry"),
+            (
+                &["clips//recordings/../traversal.mp4"][..],
+                false,
+                "Unsafe bundle path",
+            ),
+            (
+                &[r"clips/C:\recordings\..\traversal.mp4"][..],
+                false,
+                "Unsafe bundle path",
+            ),
+            (
+                &[r"clips/C:\extra\clip.mp4", "clips/c:/extra/CLIP.mp4"][..],
+                false,
+                "Duplicate legacy bundle entry",
+            ),
+            (
+                &["clips//recordings/link.mp4"][..],
+                true,
+                "Unsupported bundle entry",
+            ),
         ] {
             let archive = stage.path().join("unsafe.zip");
             let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
@@ -1168,15 +1220,8 @@ mod tests {
             }
             zip.finish().unwrap();
 
-            let error = import_library(
-                &dest,
-                &archive,
-                &target,
-                false,
-                &|| false,
-                &mut |_, _| {},
-            )
-            .unwrap_err();
+            let error = import_library(&dest, &archive, &target, false, &|| false, &mut |_, _| {})
+                .unwrap_err();
             assert!(error.contains(expected_error), "{names:?}: {error}");
             assert!(crate::library::list_clips(&dest).unwrap().is_empty());
             assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
@@ -1394,7 +1439,8 @@ mod tests {
 
     #[test]
     fn write_bundle_cancel_removes_partial_zip() {
-        let dir = std::env::temp_dir().join(format!("snippit_bundle_cancel_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("snippit_bundle_cancel_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let db = dir.join("library.db");

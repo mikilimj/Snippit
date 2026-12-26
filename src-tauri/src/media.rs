@@ -113,7 +113,12 @@ pub fn build_audio_track_args(source: &str, index: u32, output: &str) -> Vec<Str
 /// The WAV goes to a temp file, never to stdout: the shell plugin's `output()`
 /// collects stdout line by line and re-joins with `\n`, which mangles binary
 /// PCM (every 0x0A byte is a "line break") into loud static.
-pub fn build_audio_chunk_args(track_path: &str, start: f64, dur: f64, out_path: &str) -> Vec<String> {
+pub fn build_audio_chunk_args(
+    track_path: &str,
+    start: f64,
+    dur: f64,
+    out_path: &str,
+) -> Vec<String> {
     let pre = (start - AUDIO_CHUNK_PREROLL).max(0.0);
     let out_ss = start - pre;
     vec![
@@ -259,9 +264,12 @@ pub fn preview_tail_args(file: &str, duration: f64, kind: PreviewKind) -> Vec<St
     };
     let start = format!("{:.6}", (duration - 0.35).max(0.0));
     [
-        "-v", "error", "-xerror", "-ss", &start, "-i", file, "-map", stream,
-        "-t", "0.35", "-f", "null", "-",
-    ].into_iter().map(str::to_owned).collect()
+        "-v", "error", "-xerror", "-ss", &start, "-i", file, "-map", stream, "-t", "0.35", "-f",
+        "null", "-",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 pub fn reencode_container(path: &std::path::Path) -> Option<&'static str> {
@@ -292,7 +300,12 @@ pub fn build_size_reencode_args(
         args.extend(["-vf".to_string(), suffix.to_string()]);
     }
     args.extend(device.video_bitrate_args(video_kbps));
-    args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), format!("{audio_kbps}k")]);
+    args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{audio_kbps}k"),
+    ]);
     if let Some(format) = reencode_container(std::path::Path::new(output)) {
         args.extend(["-f".into(), format.into()]);
         if format == "mp4" {
@@ -351,12 +364,16 @@ mod tests {
         let i = args.iter().position(|a| a == "-i").unwrap();
         assert_eq!(args[i + 1], "/v/a.mkv");
         // Downscale to 720 lines (width auto, kept even for H.264).
-        assert!(args.iter().any(|a| a.contains("scale=") && a.contains("720")));
+        assert!(args
+            .iter()
+            .any(|a| a.contains("scale=") && a.contains("720")));
         // H.264 video + AAC audio so the WebView can always decode it.
         assert!(args.windows(2).any(|w| w[0] == "-c:v" && w[1] == "libx264"));
         assert!(args.windows(2).any(|w| w[0] == "-c:a" && w[1] == "aac"));
         // faststart => progressive playback while still generating/serving.
-        assert!(args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
         assert!(args.iter().any(|a| a == "-y")); // overwrite partial files
         assert_eq!(args.last().unwrap(), "/c/a.mp4");
     }
@@ -387,7 +404,9 @@ mod tests {
         let t = args.iter().position(|a| a == "-t").unwrap();
         assert!(t > i);
         assert_eq!(args[t + 1], "20");
-        assert!(args.windows(2).any(|w| w[0] == "-acodec" && w[1] == "pcm_s16le"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-acodec" && w[1] == "pcm_s16le"));
         assert!(args.windows(2).any(|w| w[0] == "-f" && w[1] == "wav"));
         // A temp file, NEVER stdout — the shell plugin line-splits stdout and
         // corrupts binary PCM.
@@ -459,7 +478,9 @@ mod tests {
     #[test]
     fn video_only_args_mp4_gets_faststart() {
         let args = build_video_only_args("/v/a.mp4", "/c/a-vo.mp4");
-        assert!(args.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
     }
 
     #[test]
@@ -468,7 +489,10 @@ mod tests {
         let p = video_only_path(dir, "/v/a.MKV", 111);
         assert_eq!(p.extension().and_then(|e| e.to_str()), Some("mkv"));
         // same clip, same cache dir: proxy and video-only remux are distinct files
-        assert_ne!(video_only_path(dir, "/v/a.mp4", 111), proxy_path(dir, "/v/a.mp4", 111));
+        assert_ne!(
+            video_only_path(dir, "/v/a.mp4", 111),
+            proxy_path(dir, "/v/a.mp4", 111)
+        );
         // extensionless sources fall back to mp4 instead of an empty extension
         let none = video_only_path(dir, "/v/noext", 111);
         assert_eq!(none.extension().and_then(|e| e.to_str()), Some("mp4"));
@@ -478,7 +502,10 @@ mod tests {
     fn proxy_path_differs_from_thumbnail_for_same_clip() {
         // Proxy (.mp4) and thumbnail (.jpg) must never collide in the cache dir.
         let dir = Path::new("/cache");
-        assert_ne!(proxy_path(dir, "/v/a.mkv", 111), thumbnail_path(dir, "/v/a.mkv", 111));
+        assert_ne!(
+            proxy_path(dir, "/v/a.mkv", 111),
+            thumbnail_path(dir, "/v/a.mkv", 111)
+        );
     }
 
     #[test]
@@ -491,18 +518,34 @@ mod tests {
     #[test]
     fn build_size_reencode_args_with_vaapi_includes_hwupload_filter() {
         let args = build_size_reencode_args(
-            "/c/in.mp4", "/c/out.mp4", 2500, 128, &crate::export::ExportDevice::Vaapi);
+            "/c/in.mp4",
+            "/c/out.mp4",
+            2500,
+            128,
+            &crate::export::ExportDevice::Vaapi,
+        );
         let joined = args.join(" ");
         // VAAPI requires hwupload filter to convert software frames to hardware.
         assert!(joined.contains("-vf"), "Missing -vf flag for VAAPI filter");
-        assert!(joined.contains("hwupload"), "Missing hwupload filter for VAAPI");
-        assert!(joined.contains("format=nv12"), "Missing format=nv12 for VAAPI");
+        assert!(
+            joined.contains("hwupload"),
+            "Missing hwupload filter for VAAPI"
+        );
+        assert!(
+            joined.contains("format=nv12"),
+            "Missing format=nv12 for VAAPI"
+        );
     }
 
     #[test]
     fn build_size_reencode_args_includes_faststart() {
         let args = build_size_reencode_args(
-            "/c/in.mp4", "/c/out.mp4", 2500, 128, &crate::export::ExportDevice::Cpu);
+            "/c/in.mp4",
+            "/c/out.mp4",
+            2500,
+            128,
+            &crate::export::ExportDevice::Cpu,
+        );
         let joined = args.join(" ");
         // faststart puts the moov atom at the start for streaming/upload.
         assert!(joined.contains("-movflags"), "Missing -movflags flag");
@@ -513,7 +556,12 @@ mod tests {
     #[test]
     fn build_size_reencode_args_maps_all_streams_and_sets_bitrates() {
         let args = build_size_reencode_args(
-            "/c/in.mp4", "/c/out.mp4", 2500, 128, &crate::export::ExportDevice::Cpu);
+            "/c/in.mp4",
+            "/c/out.mp4",
+            2500,
+            128,
+            &crate::export::ExportDevice::Cpu,
+        );
         let joined = args.join(" ");
         assert!(joined.contains("-i /c/in.mp4"));
         assert!(joined.contains("-map 0:v:0"));
