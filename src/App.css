@@ -285,11 +285,14 @@ video {
 
 /* ─── Video player ──────────────────────────────────────────────────────────── */
 .video-player {
-  width: 100%;
-  max-height: var(--video-max-height, 34vh);
+  align-self: center;
+  width: auto;
+  max-width: 100%;
+  /* The handle chooses the player box height directly; the persisted vh value
+     scales with the window and the inline editor caps it to its viewport. */
+  height: var(--video-height, 34vh);
   background: var(--stage);
-  /* Contain, not cover: if the reserved ratio is ever clamped by max-height the
-     picture letterboxes instead of stretching. */
+  /* The intrinsic width keeps tall clips at their aspect ratio within the pane. */
   object-fit: contain;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
@@ -327,6 +330,8 @@ video {
 
 .player-shell:fullscreen .video-player,
 .player-shell.player-shell-expanded .video-player {
+  width: 100%;
+  height: auto;
   max-height: none;
   flex: 1;
   min-height: 0;

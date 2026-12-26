@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } fr
 import { listen } from "@tauri-apps/api/event";
 import { confirm as confirmFileEdit, open, save } from "@tauri-apps/plugin-dialog";
 import { probeClip, exportTrim, exportCompressed, cancelExport, prepareAudioTracks, prepareVideoOnly, evictAudioPreview, advancePreviewSession, type PreviewAudioTrack, getAppRoot, libraryRecoveryWarnings, addToLibrary, listLibrary, removeFromLibrary, deleteClipFile, type ClipDeleteCheck, rescanLibrary, setClipFavorite, renameLibraryClip, createFolder, listFolders, deleteFolder, addClipToFolder, removeClipFromFolder, listClipsInFolder, listUnsortedLibrary, ensureProxy, storageStatus, storageSyncedRelNames, storageDeleteRemote, type ClipMeta, type ClipRow, type ExportMode, type ExportProgress, type StorageStatus, type Folder, type TrackConfig, type SetupResult } from "./api";
-import { editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove } from "./api";
+import { claimImportDrop, editClipFile, clipOriginalStatus, recoverClipOriginal, exportSequence, getMediaEndpoint, mediaUrl, pickVideoFile, type MusicOverlay, type FolderMove, type ImportDrop } from "./api";
 import { createLibraryRequestGate, createLibraryRefresh, newClipBelongsInView, applyFavorite, applyRename, upsertByCapture, type LibraryView } from "./libraryView";
 import { basename, canRemoveIndexOnly, clipRelName } from "./libraryPaths";
 import { hasPreviewAudio, nativePreviewAudio, PreviewSession, type PreviewRequest } from "./preview";
@@ -13,6 +13,8 @@ import { setIn, setOut } from "./trim";
 import { Timeline } from "./Timeline";
 import { PlayerControls } from "./PlayerControls";
 import { useResizable } from "./useResizable";
+import { fitPreviewHeightVh, previewHeightBudgetPx, snapPreviewHeightVh } from "./resizable";
+import { canAcceptImportDrop, unsupportedDropNotice } from "./importDrop";
 import { FirstRunWizard } from "./FirstRunWizard";
 import { SettingsModal } from "./SettingsModal";
 import { SyncDiffModal } from "./SyncDiffModal";
@@ -32,7 +34,9 @@ function audioPreviewRetryKey(streamIndex: number) {
 }
 
 const MIN_PREVIEW_HEIGHT = 16;
-const MAX_PREVIEW_HEIGHT = 42;
+const DEFAULT_PREVIEW_HEIGHT = 34;
+// Storage ceiling only; the inline editor viewport caps the visible height.
+const MAX_PREVIEW_HEIGHT = 100;
 const wideEditor = window.matchMedia("(min-width: 760px)");
 
 function subscribeWideEditor(onChange: () => void) {
@@ -61,6 +65,7 @@ function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   // The player block (picture + timetable + transport) — the fullscreen target.
   const playerShellRef = useRef<HTMLDivElement>(null);
+  const modalBodyRef = useRef<HTMLDivElement>(null);
   const [inPoint, setInPoint] = useState<number | null>(null);
   const [outPoint, setOutPoint] = useState<number | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -94,7 +99,7 @@ function App() {
   const [music, setMusic] = useState<MusicOverlay | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
-  const [addOpen, setAddOpen] = useState(false);
+  const [addDialog, setAddDialog] = useState<{ paths: string[]; notice: string | null } | null>(null);
   const [storageProvider, setStorageProvider] = useState<string | null>(null);
   const [syncedRels, setSyncedRels] = useState<Set<string>>(new Set());
   // Playback state for the transport bar. Toggled on play/pause only, so
@@ -107,12 +112,23 @@ function App() {
   // the in-window fallback for WebViews that refuse the request.
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [playerExpanded, setPlayerExpanded] = useState(false);
+  // Initialized to the storage ceiling so the persisted vh preference survives
+  // until the inline editor viewport is measured.
+  const [previewMaxVh, setPreviewMaxVh] = useState(MAX_PREVIEW_HEIGHT);
   const videoHeight = useResizable({
     axis: "y",
-    defaultSize: 34,
+    defaultSize: DEFAULT_PREVIEW_HEIGHT,
     min: MIN_PREVIEW_HEIGHT,
-    max: MAX_PREVIEW_HEIGHT,
+    max: previewMaxVh,
     storageKey: "snippit:videoMaxHeightVh",
+    snapSize: size => {
+      const video = videoRef.current;
+      const shell = playerShellRef.current;
+      if (!video?.videoWidth || !shell) return size;
+      const contentWidth = shell.getBoundingClientRect().width - 2 * video.clientLeft;
+      const fullWidthHeight = contentWidth * (video.videoHeight / video.videoWidth) + 2 * video.clientTop;
+      return snapPreviewHeightVh(size, fullWidthHeight, window.innerHeight, MIN_PREVIEW_HEIGHT, previewMaxVh);
+    },
   });
   // `undefined` = still checking, `null` = needs first-run setup, string = configured root
   const [appRoot, setAppRoot] = useState<string | null | undefined>(undefined);
@@ -319,6 +335,93 @@ function App() {
   const nativeAudio = nativePreviewAudio(
     trackConfigs, masterVolume, masterMuted, strictPreviewMix || trackConfigs.length > 1, preview.audioReady,
   );
+  // Native window drops open the Add dialog with Rust-authorized picks, but only
+  // on the plain library view — never over onboarding, the clip editor or another
+  // modal. Rust stages the drop without authorizing it; only an accepted drop is
+  // claimed here (by opaque id), so ignored drops never enter ImportPicks. The
+  // ref lets the listener stay mounted while reading current UI state.
+  const dropScope = useRef({ appRoot, path, settingsOpen, diffOpen, deleteTarget, addDialog });
+  useLayoutEffect(() => {
+    dropScope.current = { appRoot, path, settingsOpen, diffOpen, deleteTarget, addDialog };
+  });
+  useEffect(() => {
+    let active = true;
+    const unlisten = listen<ImportDrop>("import-drop", event => {
+      if (!active) return;
+      const scope = dropScope.current;
+      if (!canAcceptImportDrop(scope)) return;
+      const notice = unsupportedDropNotice(event.payload.rejected);
+      if (event.payload.paths.length === 0) {
+        if (notice) setGridNotice(notice);
+        return;
+      }
+      void claimImportDrop(event.payload.id)
+        .then(() => {
+          if (!active || !canAcceptImportDrop(dropScope.current)) return;
+          setGridNotice(null);
+          setAddDialog({ paths: event.payload.paths, notice });
+        })
+        .catch(() => {});
+    });
+    return () => {
+      active = false;
+      unlisten.then(f => f());
+    };
+  }, []);
+
+  // Keep the preview's maximum height inside the inline editor viewport; the
+  // existing pane/body overflow scrolling then keeps the timeline and controls
+  // reachable at the maximum size.
+  useLayoutEffect(() => {
+    if (!path || isFullscreen || playerExpanded) return;
+    const body = modalBodyRef.current;
+    const modal = body?.closest<HTMLElement>(".clip-modal");
+    const backdrop = modal?.parentElement;
+    if (!body || !modal || !backdrop) return;
+    const bodyEl = body;
+    const modalEl = modal;
+    const backdropEl = backdrop;
+    const header = Array.from(modalEl.children).find(
+      (el): el is HTMLElement => el instanceof HTMLElement && el.classList.contains("clip-modal-header"),
+    );
+    function footer() {
+      // In side-by-side layout the footer lives inside the settings pane, so
+      // look through the whole modal tree rather than only its direct children.
+      return modalEl.querySelector<HTMLElement>(".clip-export-footer");
+    }
+    function updateMax() {
+      const backdropStyle = getComputedStyle(backdropEl);
+      const modalStyle = getComputedStyle(modalEl);
+      const bodyStyle = getComputedStyle(bodyEl);
+      const px = (value: string) => parseFloat(value) || 0;
+      const backdropPadding = px(backdropStyle.paddingTop) + px(backdropStyle.paddingBottom);
+      const modalBorder = px(modalStyle.borderTopWidth) + px(modalStyle.borderBottomWidth);
+      const bodyPadding = px(bodyStyle.paddingTop) + px(bodyStyle.paddingBottom);
+      const available = previewHeightBudgetPx(
+        window.innerHeight,
+        backdropPadding,
+        modalBorder,
+        header?.offsetHeight ?? 0,
+        footer()?.offsetHeight ?? 0,
+        bodyPadding,
+      );
+      setPreviewMaxVh(fitPreviewHeightVh(available, window.innerHeight, MIN_PREVIEW_HEIGHT, MAX_PREVIEW_HEIGHT));
+    }
+    updateMax();
+    const observer = new ResizeObserver(updateMax);
+    observer.observe(backdropEl);
+    if (header) observer.observe(header);
+    const currentFooter = footer();
+    if (currentFooter) observer.observe(currentFooter);
+    window.addEventListener("resize", updateMax);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", updateMax);
+    };
+  }, [path, sideBySide, isFullscreen, playerExpanded]);
+
+  // Until Web Audio takes over, apply the transport to the element itself.
+  // Source swaps remount it even if neither volume nor mute changed.
   useLayoutEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -1278,7 +1381,13 @@ function App() {
           mediaEndpoint={mediaEndpoint}
         />
       )}
-      {addOpen && <AddClipsDialog onClose={() => setAddOpen(false)} />}
+      {addDialog && (
+        <AddClipsDialog
+          initialPaths={addDialog.paths}
+          initialNotice={addDialog.notice}
+          onClose={() => setAddDialog(null)}
+        />
+      )}
       <LibraryGrid
         library={library}
         loading={libraryState === "loading"}
@@ -1309,7 +1418,7 @@ function App() {
         onRescan={() => rescanLibrary().catch(err => console.error("Rescan failed:", err))}
         onSettings={() => setSettingsOpen(true)}
         onPickClip={pickClip}
-        onAddClips={() => setAddOpen(true)}
+        onAddClips={() => setAddDialog({ paths: [], notice: null })}
       />
 
       {!path && gridNotice && (
@@ -1375,7 +1484,7 @@ function App() {
               </button>
             </div>
 
-            <div className="clip-modal-body" data-side-by-side={sideBySide}>
+            <div ref={modalBodyRef} className="clip-modal-body" data-side-by-side={sideBySide}>
               <div className="clip-preview-pane">
                 {/* The player block: picture, then the timetable (scrub + trim
                     handles) directly under it, then the transport buttons. This
@@ -1399,10 +1508,7 @@ function App() {
                     draggable={false}
                     style={
                       {
-                        "--video-max-height": `${videoHeight.size}vh`,
-                        /* Reserve the clip's real shape from the probe, so opening
-                           the popup does not reflow the stage or the panels below it. */
-                        ...(meta ? { aspectRatio: `${meta.width} / ${meta.height}` } : {}),
+                        "--video-height": `${videoHeight.size}vh`,
                       } as React.CSSProperties
                     }
                     onClick={togglePlay}
@@ -1425,7 +1531,7 @@ function App() {
                     aria-label="Preview height"
                     aria-orientation="vertical"
                     aria-valuemin={MIN_PREVIEW_HEIGHT}
-                    aria-valuemax={MAX_PREVIEW_HEIGHT}
+                    aria-valuemax={Math.round(previewMaxVh)}
                     aria-valuenow={videoHeight.size}
                     aria-valuetext={`${Math.round(videoHeight.size)}% of window height`}
                     title="Drag to resize the preview"
